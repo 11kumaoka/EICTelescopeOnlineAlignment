@@ -22,6 +22,11 @@ from research_common import REPO, digest, write_json, prefix
 from calibration.queue_manager import exclusive, recover_guard
 from calibration.runner import stage as supervised_stage
 
+DATA_REUSE_POLICY = 'replay_frozen_events_across_geometry'
+PEDE_EXECUTION_CONDITION = 'durable_complete_batch'
+GEOMETRY_TRANSITION_POLICY = 'restart_eicrecon_for_new_geometry'
+SELECTED_BATCH_SCHEMA = 'telescope-selected-alignment-batch-v1'
+
 
 def atomic_json(path, value):
     """Publish once, atomically; retain any interrupted temporary file."""
@@ -77,7 +82,8 @@ def source_identity():
     for name in sorted(set(names)):
         path = REPO / name
         if not path.is_file() or name.startswith(('result/', 'results/', 'build/', 'external/')): continue
-        if path.suffix in ('.py', '.cc', '.cpp', '.h', '.hpp', '.json', '.fbs', '.sh', '.cmake') or path.name == 'CMakeLists.txt':
+        if path.suffix in ('.py', '.cc', '.cpp', '.h', '.hpp', '.json', '.fbs',
+                           '.sh', '.cmake', '.html', '.css', '.js') or path.name == 'CMakeLists.txt':
             selected[str(path)] = digest(path)
     if not selected: raise RuntimeError('No maintained implementation sources found')
     return selected
@@ -157,6 +163,25 @@ def selected_mode(config):
 
 def validate_run_inputs(manifest):
     for item in manifest['input'].values(): check_identity(item)
+    if 'accepted_tracks_per_batch' in manifest:
+        if (manifest['accepted_tracks_per_batch'] != manifest['events'] or
+                manifest.get('data_reuse_policy') != DATA_REUSE_POLICY or
+                manifest.get('pede_execution_condition') != PEDE_EXECUTION_CONDITION or
+                manifest.get('geometry_transition_policy') != GEOMETRY_TRANSITION_POLICY):
+            raise RuntimeError('Frozen Alignment Batch policy changed')
+        selection=manifest['input_selection']
+        expected_data_id=hashlib.sha256(json.dumps({
+            'event_identities':selection['event_identities'],
+            'selected_channel_payload_sha256':selection['selected_channel_payload_sha256']},
+            sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        if (manifest.get('batch_data_id')!=expected_data_id or
+                selection.get('batch_data_id')!=expected_data_id):
+            raise RuntimeError('Frozen Alignment Batch data identity changed')
+        expected_event_identity=hashlib.sha256(json.dumps([
+            [item['run_number'],item['event_number']] for item in selection['event_identities']],
+            sort_keys=True,separators=(',',':')).encode()).hexdigest()
+        if manifest.get('batch_event_identity_sha256')!=expected_event_identity:
+            raise RuntimeError('Frozen Alignment Batch event identity changed')
     if source_identity() != manifest['sources']:
         raise RuntimeError('Implementation source set or contents changed since run creation')
     for path, sha in manifest['build']['files'].items():
@@ -174,6 +199,10 @@ def checkpoints(run):
     items.sort(key=lambda item: item['sequence'])
     previous = None
     parent = manifest['input']['geometry']; corrections = 0; terminal = False
+    batch_event_identity = None
+    batch_data_id = manifest.get('batch_data_id')
+    batch_model_id = None
+    batch_contract = 'accepted_tracks_per_batch' in manifest
     for index, item in enumerate(items):
         if item['sequence'] != index or item['previous_marker'] != previous:
             raise RuntimeError('Broken or duplicate Geometry checkpoint chain')
@@ -182,6 +211,52 @@ def checkpoints(run):
             raise RuntimeError('Geometry checkpoint parent/child mismatch')
         if item['termination'] not in ('continue', 'converged', 'iteration_limit'):
             raise RuntimeError('Unknown checkpoint termination')
+        evaluated_corrections = corrections
+        if batch_contract:
+            required = ('batch_id', 'batch_marker', 'batch_geometry_id',
+                        'batch_configuration_id', 'batch_model_id',
+                        'batch_event_identity_sha256', 'batch_data_id',
+                        'batch_transport', 'data_reuse_policy',
+                        'geometry_transition_policy', 'correction_index',
+                        'accepted_tracks_per_batch')
+            if any(key not in item for key in required):
+                raise RuntimeError('Alignment Batch checkpoint metadata is incomplete')
+            check_identity(item['batch_marker'])
+            selected_batch=json.loads(Path(item['batch_marker']['path']).read_text())
+            if (selected_batch.get('passed') is not True or
+                    selected_batch.get('batch_id')!=item['batch_id'] or
+                    selected_batch.get('geometry_id')!=item['batch_geometry_id'] or
+                    selected_batch.get('configuration_id')!=item['batch_configuration_id'] or
+                    selected_batch.get('model_id')!=item['batch_model_id'] or
+                    selected_batch.get('event_identity_sha256')!=item['batch_event_identity_sha256'] or
+                    selected_batch.get('data_id')!=item['batch_data_id'] or
+                    selected_batch.get('transport')!=item['batch_transport'] or
+                    selected_batch.get('data_reuse_policy')!=item['data_reuse_policy'] or
+                    selected_batch.get('geometry_transition_policy')!=item['geometry_transition_policy'] or
+                    selected_batch.get('correction_index')!=item['correction_index'] or
+                    selected_batch.get('maximum_corrections')!=manifest['maximum_corrections'] or
+                    selected_batch.get('accepted_tracks_per_batch')!=item['accepted_tracks_per_batch']):
+                raise RuntimeError('Alignment Batch checkpoint differs from its selected Batch marker')
+            if (item['batch_geometry_id'] != item['geometry']['sha256'] or
+                    item['batch_configuration_id'] != manifest['input']['config']['sha256'] or
+                    item['batch_data_id'] != batch_data_id or
+                    item['batch_event_identity_sha256'] != manifest['batch_event_identity_sha256'] or
+                    item['batch_transport'] != manifest.get('mille_transport', 'file') or
+                    item['data_reuse_policy'] != manifest['data_reuse_policy'] or
+                    item['geometry_transition_policy'] != manifest['geometry_transition_policy'] or
+                    item['correction_index'] != evaluated_corrections or
+                    item['accepted_tracks_per_batch'] !=
+                    manifest['accepted_tracks_per_batch']):
+                raise RuntimeError('Alignment Batch checkpoint contract mismatch')
+            if batch_event_identity is None:
+                batch_event_identity = item['batch_event_identity_sha256']
+            elif (manifest['data_reuse_policy'] == DATA_REUSE_POLICY and
+                  item['batch_event_identity_sha256'] != batch_event_identity):
+                raise RuntimeError('Frozen event identities changed across Geometry versions')
+            if batch_model_id is None:
+                batch_model_id = item['batch_model_id']
+            elif item['batch_model_id'] != batch_model_id:
+                raise RuntimeError('Mille model identity changed across Geometry versions')
         if item['termination'] == 'continue':
             corrections += 1
         elif item['next_geometry'] != item['geometry']:
@@ -210,12 +285,20 @@ def worker(request_path):
                                Path(request['config']), request['events'], request['chi2_cut'],
                                input_origin=request.get('input_origin', 'synthetic'),
                                geometry_aware_holes=request.get('geometry_aware_holes', False),
-                               mille_transport=request.get('mille_transport', 'file'))
+                               mille_transport=request.get('mille_transport', 'file'),
+                               accepted_tracks_per_batch=request.get('accepted_tracks_per_batch'),
+                               correction_index=request.get('correction_index', 0),
+                               maximum_corrections=request.get('maximum_corrections', 3),
+                               data_id=request.get('data_id'),
+                               data_reuse_policy=request.get('data_reuse_policy', DATA_REUSE_POLICY),
+                               pede_execution_condition=request.get('pede_execution_condition', PEDE_EXECUTION_CONDITION),
+                               geometry_transition_policy=request.get('geometry_transition_policy', GEOMETRY_TRANSITION_POLICY))
     elif action == 'derivatives':
         derivatives.physical_derivatives(build, output, Path(request['reconstruction']),
             Path(request['geometry']), request['sensors'], request['mode'])
     elif action == 'solve':
-        alignment_operations.solve(build, output, Path(request['reconstruction']), request['mode'], request['events'],
+        alignment_operations.solve(build, output, Path(request['reconstruction']), request['mode'],
+                         request.get('accepted_tracks_per_batch', request.get('events')),
                          diagnostic=request.get('validation_mode', 'strict') == 'diagnostic')
     elif action == 'correct':
         output.mkdir()
@@ -405,6 +488,15 @@ def initialize(args):
     from calibration.alignment.sensors import references
     if type(args.events) is not int or args.events < 5:
         raise ValueError('Requested event count must be an integer >=5')
+    accepted_tracks_per_batch = getattr(args, 'accepted_tracks_per_batch', None)
+    if accepted_tracks_per_batch is None:
+        accepted_tracks_per_batch = args.events
+    if (type(accepted_tracks_per_batch) is not int or
+            accepted_tracks_per_batch != args.events):
+        raise ValueError('Current automatic correction requires accepted_tracks_per_batch to equal events')
+    data_reuse_policy = getattr(args, 'data_reuse_policy', DATA_REUSE_POLICY)
+    if data_reuse_policy != DATA_REUSE_POLICY:
+        raise ValueError('Current automatic correction requires ' + DATA_REUSE_POLICY)
     raw = args.raw.resolve(); geometry = args.geometry.resolve(); config = args.config.resolve()
     raw_sha256 = digest(raw)
     mode, configuration = selected_mode(config)
@@ -431,6 +523,14 @@ def initialize(args):
         'first_entry_inclusive': 0, 'last_entry_exclusive': args.events,
         'event_identities': headers[:args.events],
         'selected_channel_payload_sha256': channel_digest(payload[:args.events])}
+    batch_data_id = hashlib.sha256(json.dumps({
+        'event_identities': selection['event_identities'],
+        'selected_channel_payload_sha256': selection['selected_channel_payload_sha256']},
+        sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    selection['batch_data_id'] = batch_data_id
+    batch_event_identity_sha256 = hashlib.sha256(json.dumps([
+        [item['run_number'],item['event_number']] for item in selection['event_identities']],
+        sort_keys=True,separators=(',',':')).encode()).hexdigest()
     provenance = getattr(args, 'input_provenance', None)
     if provenance is not None:
         provenance = provenance.resolve()
@@ -460,6 +560,12 @@ def initialize(args):
         raise ValueError('Unsupported Mille transport: ' + str(mille_transport))
     manifest = {'schema': 'native-calibration-v1', 'mode': mode, 'events': args.events,
         'mille_transport': mille_transport,
+        'accepted_tracks_per_batch': accepted_tracks_per_batch,
+        'batch_data_id': batch_data_id,
+        'batch_event_identity_sha256': batch_event_identity_sha256,
+        'data_reuse_policy': data_reuse_policy,
+        'pede_execution_condition': PEDE_EXECUTION_CONDITION,
+        'geometry_transition_policy': GEOMETRY_TRANSITION_POLICY,
         'chi2_cut': args.chi2_cut, 'minimum_corrections': args.minimum_corrections,
         'maximum_corrections': args.maximum_corrections,
         'policy': {'policy_label': 'demonstration same-data consistency; no accuracy/coverage certification',
@@ -582,14 +688,70 @@ def calibrate(run):
                     geometry=str(current), raw=manifest['input']['raw']['path'], config=manifest['input']['config']['path'],
                     events=manifest['events'], chi2_cut=manifest['chi2_cut'],
                     mille_transport=manifest.get('mille_transport', 'file'),
+                    accepted_tracks_per_batch=manifest.get('accepted_tracks_per_batch', manifest['events']),
+                    correction_index=applied, maximum_corrections=manifest['maximum_corrections'],
+                    data_id=manifest.get('batch_data_id', manifest['input_selection']['selected_channel_payload_sha256']),
+                    data_reuse_policy=manifest.get('data_reuse_policy', DATA_REUSE_POLICY),
+                    pede_execution_condition=manifest.get('pede_execution_condition', PEDE_EXECUTION_CONDITION),
+                    geometry_transition_policy=manifest.get('geometry_transition_policy', GEOMETRY_TRANSITION_POLICY),
                     **({'input_origin': manifest['input_origin']} if 'input_origin' in manifest else {}),
                     **({'geometry_aware_holes': True} if manifest.get('geometry_aware_holes') else {}))
+                selected_batch_path = reconstruction / 'selected-batch.json'
+                selected_batch = json.loads(selected_batch_path.read_text())
+                gate_report = json.loads(
+                    (reconstruction / 'gate/derivatives.json').read_text())
+                if (selected_batch.get('schema') != SELECTED_BATCH_SCHEMA or
+                        selected_batch.get('passed') is not True or
+                        selected_batch.get('transport') !=
+                        manifest.get('mille_transport', 'file') or
+                        selected_batch.get('batch_sequence') != 0 or
+                        selected_batch.get('pede_gate',{}).get('passed') is not True or
+                        selected_batch.get('pede_gate',{}).get('condition') !=
+                        manifest.get('pede_execution_condition', PEDE_EXECUTION_CONDITION) or
+                        selected_batch.get('accepted_tracks') !=
+                        manifest.get('accepted_tracks_per_batch', manifest['events']) or
+                        selected_batch.get('accepted_tracks_per_batch') !=
+                        manifest.get('accepted_tracks_per_batch', manifest['events']) or
+                        selected_batch.get('geometry_id') != digest(current) or
+                        selected_batch.get('configuration_id') !=
+                        manifest['input']['config']['sha256'] or
+                        gate_report.get('passed') is not True or
+                        selected_batch.get('model_id') != gate_report.get('model_sha256') or
+                        selected_batch.get('data_id') != manifest.get('batch_data_id',
+                            manifest['input_selection']['selected_channel_payload_sha256']) or
+                        selected_batch.get('data_reuse_policy') !=
+                        manifest.get('data_reuse_policy', DATA_REUSE_POLICY) or
+                        selected_batch.get('geometry_transition_policy') !=
+                        manifest.get('geometry_transition_policy', GEOMETRY_TRANSITION_POLICY) or
+                        ('batch_event_identity_sha256' in manifest and
+                         selected_batch.get('event_identity_sha256') !=
+                         manifest['batch_event_identity_sha256']) or
+                        selected_batch.get('correction_index') != applied or
+                        selected_batch.get('maximum_corrections') != manifest['maximum_corrections']):
+                    raise RuntimeError('Reconstruction did not publish the expected Pede-ready Alignment Batch')
                 run_stage(directory, 'derivatives', manifest, lock_fd, reconstruction=str(reconstruction),
                           geometry=str(current), sensors=sensors)
                 diagnostic = manifest.get('validation_mode', 'strict') == 'diagnostic'
-                solution = run_stage(directory, 'solve', manifest, lock_fd, reconstruction=str(reconstruction), events=manifest['events'],
+                solution = run_stage(directory, 'solve', manifest, lock_fd, reconstruction=str(reconstruction),
+                    accepted_tracks_per_batch=manifest.get('accepted_tracks_per_batch', manifest['events']),
                     **({'validation_mode': 'diagnostic'} if diagnostic else {}))
                 independent = json.loads((solution / 'independent.json').read_text())
+                expected_batch_input = {
+                    'batch_id': selected_batch['batch_id'],
+                    'selected_batch': {'path': str(selected_batch_path),
+                        'sha256': digest(selected_batch_path)},
+                    'geometry_id': selected_batch['geometry_id'],
+                    'data_id': selected_batch['data_id'],
+                    'event_identity_sha256': selected_batch['event_identity_sha256'],
+                    'accepted_tracks_per_batch': selected_batch['accepted_tracks_per_batch'],
+                    'data_reuse_policy': selected_batch['data_reuse_policy'],
+                    'correction_index': selected_batch['correction_index'],
+                    'pede_execution_condition': manifest.get(
+                        'pede_execution_condition', PEDE_EXECUTION_CONDITION),
+                    'mille_binary': selected_batch['mille_binary']}
+                if independent.get('batch_input') != expected_batch_input:
+                    raise RuntimeError(
+                        'Pede solution input differs from the selected Alignment Batch')
                 import numpy as np
                 atomic_json(directory / 'parameter_information.json', {
                     'selected_labels': selected, 'parameter_units': independent['parameter_units'],
@@ -633,7 +795,19 @@ def calibrate(run):
                     'initial_metrics': str(initial_metrics), 'initial_information': str(initial_information),
                     'sensor_poses': sensors, 'next_sensor_poses': next_sensors, 'metrics': str(directory / 'metrics.json'),
                     'remaining_parameters': independent['parameters'], 'current_information': identity(solution / 'independent.json'),
-                    'parent_version': 'geo-' + digest(current), 'child_version': 'geo-' + digest(next_geometry)}
+                    'parent_version': 'geo-' + digest(current), 'child_version': 'geo-' + digest(next_geometry),
+                    'batch_id': selected_batch['batch_id'],
+                    'batch_marker': identity(selected_batch_path),
+                    'batch_geometry_id': selected_batch['geometry_id'],
+                    'batch_configuration_id': selected_batch['configuration_id'],
+                    'batch_model_id': selected_batch['model_id'],
+                    'batch_event_identity_sha256': selected_batch['event_identity_sha256'],
+                    'batch_data_id': selected_batch['data_id'],
+                    'batch_transport': selected_batch['transport'],
+                    'data_reuse_policy': selected_batch['data_reuse_policy'],
+                    'geometry_transition_policy': selected_batch['geometry_transition_policy'],
+                    'correction_index': selected_batch['correction_index'],
+                    'accepted_tracks_per_batch': selected_batch['accepted_tracks_per_batch']}
                 atomic_json(directory / 'checkpoint.json', checkpoint)
                 seal(directory, kind='native-iteration-v1', checkpoint=checkpoint)
                 chain = checkpoints(run); current = next_geometry
@@ -660,6 +834,11 @@ def main():
     start.add_argument('--config', type=Path, required=True)
     start.add_argument('--build', type=Path, required=True)
     start.add_argument('--events', type=int, required=True)
+    start.add_argument('--accepted-tracks-per-batch', type=int,
+                       help='Exact accepted tracks in one durable Alignment Batch; currently must equal --events')
+    start.add_argument('--data-reuse-policy', choices=(DATA_REUSE_POLICY,),
+                       default=DATA_REUSE_POLICY,
+                       help='Explicit frozen-event replay policy across Geometry corrections')
     start.add_argument('--chi2-cut', type=float, required=True)
     start.add_argument('--mille-transport', choices=('file', 'zeromq'), default='file',
                        help='Write Mille records directly or through the iteration-local ZeroMQ collector')
@@ -702,6 +881,10 @@ def main():
             parser.error('Require1 <= minimum-corrections <= maximum-corrections <=3')
         if args.events < 5 or not math.isfinite(args.chi2_cut) or args.chi2_cut <= 0:
             parser.error('Positive event count >=5 and finite positive selection cut required')
+        if args.accepted_tracks_per_batch is None:
+            args.accepted_tracks_per_batch = args.events
+        if args.accepted_tracks_per_batch != args.events:
+            parser.error('Current automatic correction requires accepted-tracks-per-batch == events')
         for key, maximum in [('max_abs_y_mm', 2e-5), ('max_angular_sigma_ratio', .25), ('max_joint_sigma', .25), ('max_scaled_condition', 100.)]:
             value = getattr(args, key)
             if not math.isfinite(value) or not (1. if key == 'max_scaled_condition' else 0.) < value <= maximum:

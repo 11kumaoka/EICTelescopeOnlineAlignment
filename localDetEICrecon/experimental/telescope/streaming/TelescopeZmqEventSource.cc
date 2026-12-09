@@ -7,14 +7,19 @@
 #include <JANA/JException.h>
 #include <edm4eic/RawTrackerHitCollection.h>
 #include <edm4hep/EventHeaderCollection.h>
+#include <nlohmann/json.hpp>
 #include <podio/CollectionBase.h>
 #include <podio/Frame.h>
 
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdio>
+#include <cstring>
 #include <deque>
 #include <exception>
+#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -26,10 +31,163 @@
 #include <utility>
 #include <vector>
 
+#include <fcntl.h>
+#include <unistd.h>
+
 namespace {
 
 constexpr std::string_view kResourcePrefix = "telescope-zmq:";
 constexpr std::string_view kAcknowledgedResourcePrefix = "telescope-zmq-ack:";
+constexpr char kReadySchema[] = "telescope-zmq-source-ready-v1";
+constexpr char kEosSchema[] = "telescope-zmq-source-eos-v1";
+constexpr char kProgressSchema[] = "telescope-zmq-source-progress-v1";
+constexpr char kPayloadEncoding[] = "telescope-flatbuffers";
+
+nlohmann::json withPayloadCompatibility(nlohmann::json receipt) {
+  receipt["payload_encoding"] = kPayloadEncoding;
+  receipt["timeframe_wire_schema_version"] =
+      eic::telescope::streaming::kWireSchemaVersion;
+  receipt["event_header_podio_schema_version"] =
+      edm4hep::EventHeaderCollection{}.getSchemaVersion();
+  receipt["raw_tracker_hit_podio_schema_version"] =
+      edm4eic::RawTrackerHitCollection{}.getSchemaVersion();
+  return receipt;
+}
+
+[[noreturn]] void receiptError(const std::string &message) {
+  throw std::runtime_error("ZeroMQ EventSource receipt: " + message);
+}
+
+std::filesystem::path receiptPath(const std::string &configured,
+                                  std::string_view label) {
+  if (configured.empty()) {
+    return {};
+  }
+  const auto path = std::filesystem::absolute(configured).lexically_normal();
+  const auto directory = path.parent_path();
+  if (!std::filesystem::is_directory(directory)) {
+    receiptError(std::string(label) + " parent directory does not exist: " +
+                 directory.string());
+  }
+  if (std::filesystem::exists(path)) {
+    receiptError(std::string(label) + " must be a new path: " + path.string());
+  }
+  return path;
+}
+
+void fsyncDirectory(const std::filesystem::path &directory) {
+  const int descriptor = ::open(directory.c_str(), O_RDONLY | O_DIRECTORY);
+  if (descriptor < 0) {
+    receiptError("cannot open parent directory for fsync: " +
+                 directory.string() + ": " + std::strerror(errno));
+  }
+  if (::fsync(descriptor) != 0) {
+    const auto saved = errno;
+    ::close(descriptor);
+    receiptError("parent directory fsync failed: " +
+                 std::string(std::strerror(saved)));
+  }
+  if (::close(descriptor) != 0) {
+    receiptError("parent directory close failed: " +
+                 std::string(std::strerror(errno)));
+  }
+}
+
+std::filesystem::path writeTemporaryJson(const std::filesystem::path &path,
+                                         const nlohmann::json &value) {
+  const auto temporary = path.parent_path() /
+                         (path.filename().string() + ".partial-" +
+                          std::to_string(::getpid()));
+  const int descriptor =
+      ::open(temporary.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
+  if (descriptor < 0) {
+    receiptError("cannot reserve temporary path: " + temporary.string() +
+                 ": " + std::strerror(errno));
+  }
+
+  const auto payload = value.dump(2) + '\n';
+  std::size_t offset = 0;
+  while (offset < payload.size()) {
+    const auto written =
+        ::write(descriptor, payload.data() + offset, payload.size() - offset);
+    if (written < 0 && errno == EINTR) {
+      continue;
+    }
+    if (written <= 0) {
+      const auto saved = errno;
+      ::close(descriptor);
+      ::unlink(temporary.c_str());
+      receiptError("write failed: " + std::string(std::strerror(saved)));
+    }
+    offset += static_cast<std::size_t>(written);
+  }
+  if (::fsync(descriptor) != 0) {
+    const auto saved = errno;
+    ::close(descriptor);
+    ::unlink(temporary.c_str());
+    receiptError("file fsync failed: " + std::string(std::strerror(saved)));
+  }
+  if (::close(descriptor) != 0) {
+    const auto saved = errno;
+    ::unlink(temporary.c_str());
+    receiptError("file close failed: " + std::string(std::strerror(saved)));
+  }
+  return temporary;
+}
+
+void writeNewJson(const std::filesystem::path &path,
+                  const nlohmann::json &value) {
+  const auto temporary = writeTemporaryJson(path, value);
+  if (::link(temporary.c_str(), path.c_str()) != 0) {
+    const auto saved = errno;
+    ::unlink(temporary.c_str());
+    receiptError("exclusive publication failed for " + path.string() + ": " +
+                 std::strerror(saved));
+  }
+  if (::unlink(temporary.c_str()) != 0) {
+    receiptError("temporary cleanup failed: " + temporary.string() + ": " +
+                 std::strerror(errno));
+  }
+  fsyncDirectory(path.parent_path());
+}
+
+void replaceJson(const std::filesystem::path &path,
+                 const nlohmann::json &value) {
+  const auto temporary = writeTemporaryJson(path, value);
+  if (::rename(temporary.c_str(), path.c_str()) != 0) {
+    const auto saved = errno;
+    ::unlink(temporary.c_str());
+    receiptError("atomic replacement failed for " + path.string() + ": " +
+                 std::strerror(saved));
+  }
+  fsyncDirectory(path.parent_path());
+}
+
+nlohmann::json progressReceipt(std::string_view runId,
+                               std::string_view protocol,
+                               std::uint64_t emitted,
+                               bool haveLastData,
+                               std::uint64_t streamId,
+                               std::uint64_t sequence,
+                               std::uint64_t eventNumber,
+                               std::uint64_t runNumber) {
+  nlohmann::json result{{"schema", kProgressSchema},
+                        {"pid", ::getpid()},
+                        {"run_id", std::string(runId)},
+                        {"protocol", std::string(protocol)},
+                        {"data_messages_emitted", emitted},
+                        {"last_stream_id", nullptr},
+                        {"last_data_sequence", nullptr},
+                        {"last_event_number", nullptr},
+                        {"last_run_number", nullptr}};
+  if (haveLastData) {
+    result["last_stream_id"] = streamId;
+    result["last_data_sequence"] = sequence;
+    result["last_event_number"] = eventNumber;
+    result["last_run_number"] = runNumber;
+  }
+  return result;
+}
 
 struct ParsedResource {
   std::string endpoint;
@@ -308,6 +466,33 @@ TelescopeZmqEventSource::~TelescopeZmqEventSource() = default;
 void TelescopeZmqEventSource::Open() {
   const auto resource = parseResource(GetResourceName());
   m_endpoint = resource.endpoint;
+  m_protocol = resource.deliveryMode ==
+                       eic::telescope::streaming::transport::DeliveryMode::
+                           acknowledgedRequestReply
+                   ? "ack-v3"
+                   : "legacy-v1/v2";
+  try {
+    m_readyPath = receiptPath(*m_readyFile, "ready_file");
+    m_eosPath = receiptPath(*m_eosFile, "eos_file");
+    m_progressPath = receiptPath(*m_progressFile, "progress_file");
+    if ((!m_readyPath.empty() || !m_eosPath.empty() ||
+         !m_progressPath.empty()) &&
+        (*m_runId).empty()) {
+      throw std::runtime_error(
+          "telescope_zmq_source:run_id is required when receipts are enabled");
+    }
+    if ((!m_readyPath.empty() && m_readyPath == m_eosPath) ||
+        (!m_readyPath.empty() && m_readyPath == m_progressPath) ||
+        (!m_eosPath.empty() && m_eosPath == m_progressPath)) {
+      throw std::runtime_error("ready_file, eos_file and progress_file must differ");
+    }
+    if (*m_progressIntervalEvents <= 0) {
+      throw std::runtime_error("progress_interval_events must be positive");
+    }
+  } catch (const std::exception &error) {
+    throw JException("ZeroMQ EventSource receipt設定が不正です: " +
+                     std::string(error.what()));
+  }
   eic::telescope::streaming::transport::TransportOptions options;
   options.timeout = std::chrono::milliseconds(*m_timeoutMs);
   options.maxPayloadBytes = *m_maxPayloadBytes;
@@ -320,14 +505,46 @@ void TelescopeZmqEventSource::Open() {
                      std::string(error.what()));
   }
   m_collectionTypes.clear();
+  m_dataMessagesEmitted = 0;
+  m_lastStreamId = 0;
+  m_lastDataSequence = 0;
+  m_lastEventNumber = 0;
+  m_lastRunNumber = 0;
+  m_haveLastData = false;
   m_finished = false;
+  if (!m_progressPath.empty() || !m_readyPath.empty()) {
+    const auto advertised = (*m_advertisedEndpoint).empty()
+                                ? m_receiver->boundEndpoint()
+                                : *m_advertisedEndpoint;
+    try {
+      if (!m_progressPath.empty()) {
+        writeNewJson(m_progressPath,
+                     progressReceipt(*m_runId, m_protocol, 0, false, 0, 0, 0,
+                                     0));
+      }
+      if (!m_readyPath.empty()) {
+        writeNewJson(
+            m_readyPath,
+            withPayloadCompatibility(
+                {{"schema", kReadySchema},
+                 {"pid", ::getpid()},
+                 {"run_id", *m_runId},
+                 {"protocol", m_protocol},
+                 {"bound_endpoint", m_receiver->boundEndpoint()},
+                 {"advertised_endpoint", advertised},
+                 {"poll_timeout_ms", *m_timeoutMs},
+                 {"max_payload_bytes", *m_maxPayloadBytes},
+                 {"high_water_mark", *m_highWaterMark}}));
+      }
+    } catch (const std::exception &error) {
+      m_receiver.reset();
+      throw JException("ZeroMQ receiver status receiptの公開に失敗しました: " +
+                       std::string(error.what()));
+    }
+  }
   LOG_INFO(GetLogger()) << "ZeroMQ JEventSourceを開始しました: "
                         << m_receiver->boundEndpoint() << ", protocol="
-                        << (resource.deliveryMode ==
-                                    eic::telescope::streaming::transport::
-                                        DeliveryMode::acknowledgedRequestReply
-                                ? "ack-v3"
-                                : "legacy-v1/v2")
+                        << m_protocol
                         << LOG_END;
 }
 
@@ -360,6 +577,43 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
     }
   }
   if (item->kind == ReceiverWorker::ItemKind::endOfStream) {
+    if (item->message.sequence != m_dataMessagesEmitted) {
+      throw JException(
+          "ZeroMQ EOS sequenceとJEventへ変換済みDATA数が一致しません: sequence=" +
+          std::to_string(item->message.sequence) + ", emitted=" +
+          std::to_string(m_dataMessagesEmitted));
+    }
+    if (!m_progressPath.empty() || !m_eosPath.empty()) {
+      const auto advertised = (*m_advertisedEndpoint).empty()
+                                  ? m_receiver->boundEndpoint()
+                                  : *m_advertisedEndpoint;
+      try {
+        if (!m_progressPath.empty()) {
+          replaceJson(m_progressPath,
+                      progressReceipt(*m_runId, m_protocol,
+                                      m_dataMessagesEmitted, m_haveLastData,
+                                      m_lastStreamId, m_lastDataSequence,
+                                      m_lastEventNumber, m_lastRunNumber));
+        }
+        if (!m_eosPath.empty()) {
+          writeNewJson(
+              m_eosPath,
+              withPayloadCompatibility(
+                  {{"schema", kEosSchema},
+                   {"pid", ::getpid()},
+                   {"run_id", *m_runId},
+                   {"protocol", m_protocol},
+                   {"bound_endpoint", m_receiver->boundEndpoint()},
+                   {"advertised_endpoint", advertised},
+                   {"stream_id", item->message.streamId},
+                   {"eos_sequence", item->message.sequence},
+                   {"data_messages_emitted", m_dataMessagesEmitted}}));
+        }
+      } catch (const std::exception &error) {
+        throw JException("ZeroMQ EOS status receiptの公開に失敗しました: " +
+                         std::string(error.what()));
+      }
+    }
     m_finished = true;
     LOG_INFO(GetLogger()) << "ZeroMQ streamのEOSを受信しました: stream_id="
                           << item->message.streamId
@@ -382,6 +636,23 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
     const auto rawHitObjects = decoded.metadata.rawTrackerHitObjects;
     auto frame = std::make_unique<podio::Frame>(std::move(decoded.frame));
     insertFrameIntoEvent(event, std::move(frame), m_collectionTypes);
+    ++m_dataMessagesEmitted;
+    m_lastStreamId = received.streamId;
+    m_lastDataSequence = received.sequence;
+    m_lastEventNumber = event.GetEventNumber();
+    m_lastRunNumber = event.GetRunNumber();
+    m_haveLastData = true;
+    if (!m_progressPath.empty() &&
+        (m_dataMessagesEmitted == 1 ||
+         m_dataMessagesEmitted %
+                 static_cast<std::uint64_t>(*m_progressIntervalEvents) ==
+             0)) {
+      replaceJson(m_progressPath,
+                  progressReceipt(*m_runId, m_protocol,
+                                  m_dataMessagesEmitted, m_haveLastData,
+                                  m_lastStreamId, m_lastDataSequence,
+                                  m_lastEventNumber, m_lastRunNumber));
+    }
     LOG_DEBUG(GetLogger())
         << "ZeroMQ timeframeをJEventへ変換しました: stream_id="
         << received.streamId << ", sequence=" << received.sequence

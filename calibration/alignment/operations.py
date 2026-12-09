@@ -1,13 +1,74 @@
 """Official Pede execution and independent data-only information checks."""
+import hashlib
 import json
 import numpy as np
-from research_common import REPO, execute, stage, done, require, write_json, prefix
-from calibration.reconstruction.operations import environment
+from pathlib import Path
+from research_common import REPO, execute, stage, done, require, write_json, prefix, digest
+from calibration.reconstruction.operations import (environment, SELECTED_BATCH_SCHEMA,
+    DATA_REUSE_POLICY, PEDE_EXECUTION_CONDITION, GEOMETRY_TRANSITION_POLICY)
 from calibration.alignment.pede import read_pede
 from calibration.alignment.mille import records, profile
 LABELS=[700102,700202]
 
-def solve(build,output,reconstruction,mode,events,diagnostic=False):
+
+def _selected_batch(reconstruction, expected_tracks):
+    path=reconstruction/'selected-batch.json'
+    if not path.is_file():raise RuntimeError('Reconstruction has no selected Alignment Batch')
+    value=json.loads(path.read_text())
+    if (value.get('schema')!=SELECTED_BATCH_SCHEMA or value.get('passed') is not True or
+            value.get('accepted_tracks')!=expected_tracks or
+            value.get('accepted_tracks_per_batch')!=expected_tracks or
+            value.get('batch_sequence')!=0 or
+            type(value.get('correction_index')) is not int or
+            type(value.get('maximum_corrections')) is not int or
+            not 0<=value['correction_index']<=value['maximum_corrections']<=3 or
+            value.get('data_reuse_policy')!=DATA_REUSE_POLICY or
+            value.get('geometry_transition_policy')!=GEOMETRY_TRANSITION_POLICY or
+            value.get('pede_gate')!={'passed':True,'condition':PEDE_EXECUTION_CONDITION,
+                'exact_accepted_tracks':True,'geometry_identity':True,
+                'scientific_identities':True,'official_mille_decode':True}):
+        raise RuntimeError('Selected Alignment Batch has not passed the exact Pede gate')
+    for key in ('geometry_id','configuration_id','model_id','data_id','event_identity_sha256','batch_id'):
+        identity=value.get(key)
+        if (not isinstance(identity,str) or len(identity)!=64 or identity!=identity.lower() or
+                any(character not in '0123456789abcdef' for character in identity)):
+            raise RuntimeError('Selected Alignment Batch has an invalid identity: '+key)
+    events=value.get('events')
+    if (not isinstance(events,list) or len(events)!=expected_tracks or
+            any(item.get('sequence')!=sequence or item.get('scalar_measurements')!=10
+                for sequence,item in enumerate(events))):
+        raise RuntimeError('Selected Alignment Batch has an invalid event audit')
+    event_digest=hashlib.sha256(json.dumps([[item['run_number'],item['event_number']]
+        for item in events],sort_keys=True,separators=(',',':'),allow_nan=False).encode()).hexdigest()
+    if event_digest!=value['event_identity_sha256']:
+        raise RuntimeError('Selected Alignment Batch event identity digest differs')
+    batch_identity={key:value[key] for key in ('batch_sequence','geometry_id','configuration_id',
+        'model_id','data_id','data_reuse_policy','correction_index',
+        'accepted_tracks_per_batch','event_identity_sha256')}
+    expected_batch_id=hashlib.sha256(json.dumps(batch_identity,sort_keys=True,
+        separators=(',',':'),allow_nan=False).encode()).hexdigest()
+    if value['batch_id']!=expected_batch_id:
+        raise RuntimeError('Selected Alignment Batch ID differs from its immutable metadata')
+    if value.get('transport') not in ('file','zeromq'):
+        raise RuntimeError('Selected Alignment Batch transport is invalid')
+    binary=reconstruction/'mille.dat';record=value.get('mille_binary',{})
+    if (Path(record.get('path','')).resolve()!=binary.resolve() or
+            record.get('sha256')!=digest(binary) or record.get('bytes')!=binary.stat().st_size):
+        raise RuntimeError('Selected Alignment Batch binary identity changed')
+    collector_names=('collector_report','collector_complete','collector_session')
+    if ((value['transport']=='zeromq' and any(value.get(name) is None for name in collector_names)) or
+            (value['transport']=='file' and any(value.get(name) is not None for name in collector_names))):
+        raise RuntimeError('Selected Alignment Batch Collector identity set is invalid')
+    for name in collector_names:
+        record=value.get(name)
+        if record is not None:
+            artifact=Path(record['path']).resolve()
+            if (not artifact.is_relative_to(reconstruction.resolve()) or
+                    digest(artifact)!=record['sha256']):
+                raise RuntimeError('Selected Alignment Batch Collector identity changed: '+name)
+    return path,value
+
+def solve(build,output,reconstruction,mode,accepted_tracks_per_batch,diagnostic=False):
     """Run unchanged profiling and official Pede after the caller's FD gate."""
     from calibration.alignment.sensors import is_multi,mapping
     from calibration.policy import require_precision
@@ -19,7 +80,19 @@ def solve(build,output,reconstruction,mode,events,diagnostic=False):
     if rotation:
         from calibration.alignment.modes import labels
         selected=labels(mode)
-    require(reconstruction.parent,reconstruction.name);p=stage(output.parent,output.name)
+    require(reconstruction.parent,reconstruction.name)
+    selected_batch_path,selected_batch=_selected_batch(reconstruction,accepted_tracks_per_batch)
+    events=accepted_tracks_per_batch
+    batch_input={'batch_id':selected_batch['batch_id'],
+        'selected_batch':{'path':str(selected_batch_path),'sha256':digest(selected_batch_path)},
+        'geometry_id':selected_batch['geometry_id'],'data_id':selected_batch['data_id'],
+        'event_identity_sha256':selected_batch['event_identity_sha256'],
+        'accepted_tracks_per_batch':accepted_tracks_per_batch,
+        'data_reuse_policy':selected_batch['data_reuse_policy'],
+        'correction_index':selected_batch['correction_index'],
+        'pede_execution_condition':PEDE_EXECUTION_CONDITION,
+        'mille_binary':selected_batch['mille_binary']}
+    p=stage(output.parent,output.name)
     binary=reconstruction/'mille.dat'
     blocks=list(records(binary));assert len(blocks)==events and all(len(b)==10 for b in blocks)
     import numpy as np
@@ -112,6 +185,7 @@ def solve(build,output,reconstruction,mode,events,diagnostic=False):
         assert np.isfinite(expected).all() and np.isfinite(sigma).all() and np.all(sigma>0),'Invalid selected estimate/covariance'
         precision(all(v<(.001 if k%100 in (4,5,6) else .02) for k,v in zip(selected,sigma)),'Angular/linear resolution target not met')
         write_json(p/'independent.json',{'parameters':parameters,'schur_solution':expected.tolist(),
+          'batch_input':batch_input,
           'parameter_units':{k:('rad' if k%100 in (4,5,6) else 'mm') for k in selected},'nominal_sigma':sigma.tolist(),'pede_reported_sigma':reported.tolist(),
           'rank':dimension,'condition':float(np.linalg.cond(normal)),'condition_diagonal_scaled':float(np.linalg.cond(scaled)),
           'correlation':correlation.tolist(),'normal':normal.tolist(),'status':status,'records':len(blocks),
@@ -123,7 +197,10 @@ def solve(build,output,reconstruction,mode,events,diagnostic=False):
               'pede_error_note':'Data-only formal covariance is inverse(H). Pede-reported errors are checked against inverse(H+diag(presigma^-2)); equality with data-only errors is not assumed. Positive presigmas retain the existing diagonal stabilization, with no regularization objective enabled and no empirical error rescaling.'} if is_multi(mode) else {})})
     else:
         write_json(p/'independent.json',{'parameters_mm':parameters,'schur_solution_mm':expected.tolist(),
+          'batch_input':batch_input,
           'nominal_sigma_mm':np.sqrt(np.diag(covariance)).tolist(),'rank':2,'condition':float(np.linalg.cond(normal)),
           'normal':normal.tolist(),'status':status,'records':len(blocks)})
-    done(p,records=len(blocks),pede_status=status)
+    done(p,records=len(blocks),pede_status=status,batch_id=selected_batch['batch_id'],
+         selected_batch_sha256=digest(selected_batch_path),
+         pede_execution_condition=PEDE_EXECUTION_CONDITION)
 

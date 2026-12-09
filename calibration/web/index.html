@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>EIC Telescope DAQ Run Control</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#workspace">Skip to run controls</a>
+  <header class="site-header">
+    <div>
+      <p class="eyebrow">EIC Telescope · Receiver-first DAQ</p>
+      <h1>Run Control</h1>
+    </div>
+    <div class="system-health" aria-live="polite">
+      <span id="api-health-dot" class="health-dot unknown" aria-hidden="true"></span>
+      <span id="api-health">Connecting to controller…</span>
+    </div>
+  </header>
+
+  <main id="workspace" class="workspace">
+    <aside class="run-sidebar" aria-label="DAQ runs">
+      <div class="section-heading">
+        <div>
+          <p class="eyebrow">Operations</p>
+          <h2>Runs</h2>
+        </div>
+        <button id="refresh-runs" class="icon-button" type="button" aria-label="Refresh run list">↻</button>
+      </div>
+      <div id="run-list" class="run-list" aria-live="polite"></div>
+      <button id="new-run" class="secondary full-width" type="button">Configure new run</button>
+    </aside>
+
+    <section class="main-panel">
+      <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+
+      <section id="configure-panel" class="panel configure-panel" aria-labelledby="configure-title">
+        <div class="panel-header">
+          <div>
+            <p class="eyebrow">Immutable Phase 1 contract</p>
+            <h2 id="configure-title">Configure a receiver run</h2>
+          </div>
+          <span class="mode-pill">1 stream · 1 exact batch</span>
+        </div>
+
+        <form id="run-form">
+          <fieldset>
+            <legend>Run identity</legend>
+            <div class="form-grid">
+              <label>
+                Run ID
+                <input name="run_id" required maxlength="64" pattern="[A-Za-z0-9][A-Za-z0-9_.-]{0,63}" value="receiver-run-0001" autocomplete="off">
+              </label>
+              <label>
+                Build directory
+                <input name="build" required value="build/streaming_integration" autocomplete="off">
+              </label>
+            </div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Receiver endpoint</legend>
+            <div class="form-grid">
+              <label>
+                Bind endpoint
+                <input name="bind_endpoint" required value="tcp://0.0.0.0:5555" spellcheck="false">
+              </label>
+              <label>
+                Sender-visible endpoint
+                <input name="advertised_endpoint" required value="tcp://eicrecon:5555" spellcheck="false">
+              </label>
+            </div>
+            <p class="field-help">Use a fixed port on a private Docker network. Do not publish this unauthenticated endpoint externally.</p>
+          </fieldset>
+
+          <fieldset>
+            <legend>Reconstruction inputs</legend>
+            <div class="form-grid">
+              <label>
+                Geometry XML
+                <input name="geometry" required value="geometry/nominal/seven_layer_telescope.xml" autocomplete="off">
+              </label>
+              <label>
+                Alignment configuration
+                <input name="alignment_config" required value="calibration/alignment/config/l1_global_y.json" autocomplete="off">
+              </label>
+              <label>
+                Expected run number <span class="optional">optional</span>
+                <input name="expected_run_number" type="number" min="0" step="1" inputmode="numeric">
+              </label>
+              <label>
+                CKF χ² cutoff
+                <input name="chi2_cut" type="number" min="0.000001" step="any" value="1000">
+              </label>
+            </div>
+          </fieldset>
+
+          <fieldset>
+            <legend>Exact alignment batch</legend>
+            <div class="form-grid">
+              <label>
+                Accepted tracks per batch
+                <input name="accepted_tracks" type="number" required min="1" step="1" inputmode="numeric">
+              </label>
+              <label>
+                EOS action
+                <select name="post_eos_action">
+                  <option value="verify_only" selected>Verify outputs only</option>
+                  <option value="pede_candidate">Run Pede; create inactive candidate</option>
+                </select>
+              </label>
+              <label class="span-2">
+                Expected data ID (canonical SHA-256)
+                <input name="expected_data_id" required minlength="64" maxlength="64" pattern="[0-9a-f]{64}" spellcheck="false" autocomplete="off">
+              </label>
+            </div>
+            <p class="field-help">Calculate event count and data ID first with <code>calibration.run_control identify-input</code>. Placeholder identities are rejected.</p>
+          </fieldset>
+
+          <div class="form-actions">
+            <button class="primary" type="submit">Seal configuration</button>
+            <p>Configuration does not start EICrecon.</p>
+          </div>
+        </form>
+      </section>
+
+      <section id="monitor-panel" class="monitor" hidden aria-labelledby="monitor-title">
+        <div class="run-hero panel">
+          <div>
+            <p class="eyebrow">Selected run</p>
+            <h2 id="monitor-title">—</h2>
+            <p id="run-detail" class="run-detail">Waiting for status</p>
+          </div>
+          <div class="hero-state">
+            <span id="state-badge" class="state-badge">CONFIGURED</span>
+            <span id="last-update" class="last-update">Not updated</span>
+          </div>
+        </div>
+
+        <ol id="state-rail" class="state-rail" aria-label="Run lifecycle">
+          <li data-state="CONFIGURED">Configured</li>
+          <li data-state="STARTING">Starting</li>
+          <li data-state="RECEIVER_READY">Receiver ready</li>
+          <li data-state="RUNNING">Running</li>
+          <li data-state="STOPPING">Stopping</li>
+          <li data-state="DRAINING">Draining</li>
+          <li data-state="VERIFYING">Verifying</li>
+          <li data-state="COMPLETED">Completed</li>
+          <li data-state="FAILED">Failed</li>
+          <li data-state="INTERRUPTED">Interrupted</li>
+        </ol>
+
+        <div class="action-bar panel">
+          <div>
+            <strong id="primary-action-title">Ready to start</strong>
+            <p id="primary-action-copy">The Collector and EICrecon Receiver will start before the external Sender.</p>
+          </div>
+          <div class="action-buttons">
+            <button id="start-run" class="primary" type="button">Start receivers</button>
+            <button id="stop-run" class="danger" type="button" disabled>Request graceful stop</button>
+          </div>
+        </div>
+
+        <div class="metrics-grid" aria-label="Run status">
+          <article class="metric panel">
+            <span class="metric-label">Controller</span>
+            <strong id="controller-health">Unknown</strong>
+            <span id="controller-detail">No process data</span>
+          </article>
+          <article class="metric panel">
+            <span class="metric-label">EICrecon</span>
+            <strong id="eicrecon-health">Unknown</strong>
+            <span id="eicrecon-detail">No process data</span>
+          </article>
+          <article class="metric panel">
+            <span class="metric-label">Mille Collector</span>
+            <strong id="collector-health">Unknown</strong>
+            <span id="collector-detail">Not ready</span>
+          </article>
+          <article class="metric panel emphasis">
+            <span class="metric-label">Processed events</span>
+            <strong id="processed-events">0</strong>
+            <span id="event-target">Target unknown</span>
+          </article>
+          <article class="metric panel">
+            <span class="metric-label">Receiver</span>
+            <strong id="receiver-status">Not ready</strong>
+            <span id="receiver-endpoint">No endpoint</span>
+          </article>
+          <article class="metric panel">
+            <span class="metric-label">Input EOS</span>
+            <strong id="eos-status">Waiting</strong>
+            <span id="eos-detail">No EOS receipt</span>
+          </article>
+          <article class="metric panel">
+            <span class="metric-label">ROOT output</span>
+            <strong id="root-status">Not started</strong>
+            <span id="root-detail">No output</span>
+          </article>
+          <article class="metric panel">
+            <span class="metric-label">Mille batch</span>
+            <strong id="mille-status">Not started</strong>
+            <span id="mille-detail">No durable batch</span>
+          </article>
+        </div>
+
+        <section class="panel sender-panel" aria-labelledby="sender-title">
+          <div class="panel-header compact">
+            <div>
+              <p class="eyebrow">External boundary</p>
+              <h3 id="sender-title">Sender coordination</h3>
+            </div>
+            <span id="sender-action" class="directive">WAIT_FOR_RECEIVER</span>
+          </div>
+          <p id="sender-instruction">Wait for RECEIVER_READY before starting the external Sender.</p>
+          <dl class="details-list">
+            <div><dt>Protocol</dt><dd id="wire-protocol">ack-v3</dd></div>
+            <div><dt>Payload</dt><dd id="payload-schema">Pending ready receipt</dd></div>
+            <div><dt>Run log</dt><dd id="run-log">Not started</dd></div>
+          </dl>
+        </section>
+
+        <section class="panel future-panel" aria-labelledby="future-title">
+          <div>
+            <p class="eyebrow">Phase 1 boundaries</p>
+            <h3 id="future-title">Continuous operation</h3>
+            <p>These controls are intentionally unavailable until their scientific and protocol contracts are validated.</p>
+          </div>
+          <div class="disabled-actions">
+            <button type="button" disabled>Continuous streaming / batch rollover · Not implemented</button>
+            <button type="button" disabled>Hot Geometry apply · Not implemented</button>
+            <button type="button" disabled>Automatic correction loop · Not implemented</button>
+            <button type="button" disabled>Force stop · Not implemented</button>
+          </div>
+        </section>
+      </section>
+    </section>
+  </main>
+
+  <dialog id="stop-dialog" aria-labelledby="stop-dialog-title">
+    <form method="dialog">
+      <p class="eyebrow">Coordinated shutdown</p>
+      <h2 id="stop-dialog-title">Request graceful stop?</h2>
+      <p>This does not terminate EICrecon. The external Sender must stop producing data beyond the exact batch, drain in-flight DATA, send one final EOS on the same stream, and wait for the EOS ACK.</p>
+      <label>
+        Operator reason
+        <input id="stop-reason" required maxlength="240" autocomplete="off" placeholder="End of scheduled acquisition">
+      </label>
+      <div class="dialog-actions">
+        <button value="cancel" class="secondary">Cancel</button>
+        <button id="confirm-stop" value="default" class="danger">Publish stop request</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

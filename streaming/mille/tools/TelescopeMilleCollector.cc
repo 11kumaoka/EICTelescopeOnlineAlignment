@@ -103,18 +103,24 @@ int main(int argc, char **argv) try {
   // standalone executable safe to use with ordinary relative paths.
   const auto ready =
       std::filesystem::absolute(required(values, "--ready"));
-  const auto output =
-      std::filesystem::absolute(required(values, "--output"));
-  const auto report =
-      std::filesystem::absolute(required(values, "--report"));
-  const auto records64 = unsignedInteger(required(values, "--records"),
-                                         "--records");
   const auto timeout64 = unsignedInteger(required(values, "--timeout-ms"),
                                          "--timeout-ms");
-  if (records64 == 0 || records64 > std::numeric_limits<std::size_t>::max() ||
-      timeout64 == 0 || timeout64 > std::numeric_limits<int>::max()) {
-    throw std::invalid_argument("record count or timeout is out of range");
+  if (timeout64 == 0 || timeout64 > std::numeric_limits<int>::max()) {
+    throw std::invalid_argument("timeout is out of range");
   }
+  std::uint64_t maximumConsecutiveTimeouts64 = 10;
+  if (const auto found = values.find("--maximum-consecutive-timeouts");
+      found != values.end()) {
+    maximumConsecutiveTimeouts64 = unsignedInteger(
+        found->second, "--maximum-consecutive-timeouts");
+  }
+  if (maximumConsecutiveTimeouts64 >
+      static_cast<std::uint64_t>(std::numeric_limits<int>::max())) {
+    throw std::invalid_argument(
+        "maximum consecutive timeouts is out of range");
+  }
+  const auto maximumConsecutiveTimeouts =
+      static_cast<int>(maximumConsecutiveTimeouts64);
 
   eic::telescope::streaming::transport::TransportOptions options;
   options.timeout = std::chrono::milliseconds(timeout64);
@@ -129,11 +135,90 @@ int main(int argc, char **argv) try {
   if (!sha256(model) || !sha256(configuration) || !sha256(geometry)) {
     throw std::invalid_argument("scientific identities must be lowercase SHA-256");
   }
+
+  if (values.contains("--accepted-tracks-per-batch")) {
+    const auto outputDirectory =
+        std::filesystem::absolute(required(values, "--output-directory"));
+    const auto sessionReport =
+        std::filesystem::absolute(required(values, "--session-report"));
+    const auto tracks64 = unsignedInteger(
+        required(values, "--accepted-tracks-per-batch"),
+        "--accepted-tracks-per-batch");
+    const auto batches64 = unsignedInteger(required(values, "--expected-batches"),
+                                           "--expected-batches");
+    if (tracks64 == 0 ||
+        tracks64 > std::numeric_limits<std::size_t>::max() ||
+        batches64 > std::numeric_limits<std::size_t>::max()) {
+      throw std::invalid_argument("Batch count is out of range");
+    }
+    const auto data = required(values, "--data-id");
+    if (!sha256(data)) {
+      throw std::invalid_argument("data identity must be lowercase SHA-256");
+    }
+    const auto reuse =
+        eic::telescope::streaming::mille::parseDataReusePolicy(
+            required(values, "--data-reuse-policy"));
+    if (reuse == eic::telescope::streaming::mille::DataReusePolicy::
+                     replayFrozenEventsAcrossGeometry &&
+        batches64 != 1) {
+      throw std::invalid_argument(
+          "replay_frozen_events_across_geometry requires exactly one Batch "
+          "per Collector session");
+    }
+    std::error_code directoryError;
+    std::filesystem::create_directories(outputDirectory, directoryError);
+    if (directoryError || !std::filesystem::is_directory(outputDirectory)) {
+      throw std::runtime_error("cannot create Batch output directory: " +
+                               directoryError.message());
+    }
+    writeNewJson(
+        ready,
+        {{"schema", "telescope-mille-batch-collector-ready-v1"},
+         {"pid", ::getpid()},
+         {"endpoint", receiver.boundEndpoint()},
+         {"accepted_tracks_per_batch", tracks64},
+         {"expected_batches", batches64},
+         {"maximum_consecutive_timeouts", maximumConsecutiveTimeouts},
+         {"model_id", model},
+         {"configuration_id", configuration},
+         {"geometry_id", geometry},
+         {"data_id", data},
+         {"data_reuse_policy",
+          eic::telescope::streaming::mille::dataReusePolicyName(reuse)},
+         {"output_directory", outputDirectory.string()},
+         {"session_report", sessionReport.string()}});
+    const eic::telescope::streaming::mille::BatchCollectorConfig config{
+        outputDirectory,
+        sessionReport,
+        static_cast<std::size_t>(tracks64),
+        static_cast<std::size_t>(batches64),
+        model,
+        configuration,
+        geometry,
+        data,
+        reuse,
+        maximumConsecutiveTimeouts};
+    (void)eic::telescope::streaming::mille::collectMilleBatches(receiver,
+                                                               config);
+    return 0;
+  }
+
+  const auto output =
+      std::filesystem::absolute(required(values, "--output"));
+  const auto report =
+      std::filesystem::absolute(required(values, "--report"));
+  const auto records64 = unsignedInteger(required(values, "--records"),
+                                         "--records");
+  if (records64 == 0 || records64 > std::numeric_limits<std::size_t>::max()) {
+    throw std::invalid_argument("record count is out of range");
+  }
   writeNewJson(ready, {
                           {"schema", "telescope-mille-collector-ready-v1"},
                           {"pid", ::getpid()},
                           {"endpoint", receiver.boundEndpoint()},
                           {"expected_records", records64},
+                           {"maximum_consecutive_timeouts",
+                            maximumConsecutiveTimeouts},
                           {"model_id", model},
                           {"configuration_id", configuration},
                           {"geometry_id", geometry},
@@ -141,7 +226,7 @@ int main(int argc, char **argv) try {
                       });
   eic::telescope::streaming::mille::CollectorConfig config{
       output, report, static_cast<std::size_t>(records64), model,
-      configuration, geometry, 10};
+      configuration, geometry, maximumConsecutiveTimeouts};
   (void)eic::telescope::streaming::mille::collectMilleRecords(receiver,
                                                               config);
   return 0;

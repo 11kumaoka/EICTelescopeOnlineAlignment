@@ -14,9 +14,11 @@
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
+#include <iomanip>
 #include <limits>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -131,6 +133,46 @@ void publishExclusive(const std::filesystem::path &temporary,
   }
 }
 
+std::filesystem::path partialPath(const std::filesystem::path &finalPath) {
+  return finalPath.parent_path() /
+         (finalPath.stem().string() + ".partial-" +
+          std::to_string(::getpid()) + finalPath.extension().string());
+}
+
+void publishJson(const std::filesystem::path &finalPath,
+                 const nlohmann::json &value) {
+  if (std::filesystem::exists(finalPath)) {
+    fail("JSON publication path must be new: " + finalPath.string());
+  }
+  const auto temporary = partialPath(finalPath);
+  reserveNew(temporary);
+  {
+    std::ofstream output(temporary,
+                         std::ios::out | std::ios::trunc | std::ios::binary);
+    output << value.dump(2) << '\n';
+    output.flush();
+    if (!output) {
+      fail("JSON publication write failed: " + finalPath.string());
+    }
+  }
+  fsyncFile(temporary);
+  publishExclusive(temporary, finalPath);
+}
+
+bool validIdentity(const std::string &value) {
+  return value.size() == 64 &&
+         std::all_of(value.begin(), value.end(), [](unsigned char character) {
+           return (character >= '0' && character <= '9') ||
+                  (character >= 'a' && character <= 'f');
+         });
+}
+
+std::string batchStem(std::size_t sequence) {
+  std::ostringstream value;
+  value << "batch-" << std::setw(6) << std::setfill('0') << sequence;
+  return value.str();
+}
+
 std::size_t verifyOfficialFile(const std::filesystem::path &path,
                                bool expectedDouble) {
   auto reader = Mille::spawnMilleReader(path.string());
@@ -161,11 +203,34 @@ std::size_t verifyOfficialFile(const std::filesystem::path &path,
 
 } // namespace
 
+const char *dataReusePolicyName(DataReusePolicy policy) {
+  switch (policy) {
+  case DataReusePolicy::disjointAcceptedTracks:
+    return "disjoint_accepted_tracks";
+  case DataReusePolicy::replayFrozenEventsAcrossGeometry:
+    return "replay_frozen_events_across_geometry";
+  }
+  fail("unsupported data reuse policy");
+}
+
+DataReusePolicy parseDataReusePolicy(const std::string &name) {
+  if (name == "disjoint_accepted_tracks") {
+    return DataReusePolicy::disjointAcceptedTracks;
+  }
+  if (name == "replay_frozen_events_across_geometry") {
+    return DataReusePolicy::replayFrozenEventsAcrossGeometry;
+  }
+  fail("unsupported data reuse policy: " + name);
+}
+
 CollectorResult collectMilleRecords(transport::TimeframeReceiver &receiver,
                                     const CollectorConfig &config) {
   if (config.expectedRecords == 0 || config.outputPath.empty() ||
       config.reportPath.empty()) {
     fail("expected record count and output paths are required");
+  }
+  if (config.maximumConsecutiveTimeouts < 0) {
+    fail("maximum consecutive timeouts cannot be negative");
   }
   if (config.outputPath.parent_path() != config.reportPath.parent_path()) {
     fail("output and report must share one publication directory");
@@ -201,7 +266,8 @@ CollectorResult collectMilleRecords(transport::TimeframeReceiver &receiver,
       message = receiver.receiveNext();
       consecutiveTimeouts = 0;
     } catch (const transport::TransportTimeout &) {
-      if (++consecutiveTimeouts >= config.maximumConsecutiveTimeouts) {
+      if (config.maximumConsecutiveTimeouts != 0 &&
+          ++consecutiveTimeouts >= config.maximumConsecutiveTimeouts) {
         fail("DATA/EOS idle deadline expired");
       }
       continue;
@@ -322,6 +388,299 @@ CollectorResult collectMilleRecords(transport::TimeframeReceiver &receiver,
                       {"run_number", metadata.runNumber},
                       {"event_number", metadata.eventNumber},
                       {"scalar_measurements", metadata.scalarMeasurements}});
+    receiver.acknowledgeLast();
+  }
+}
+
+BatchCollectorResult
+collectMilleBatches(transport::TimeframeReceiver &receiver,
+                    const BatchCollectorConfig &config) {
+  if (config.acceptedTracksPerBatch == 0 || config.outputDirectory.empty() ||
+      config.sessionReportPath.empty()) {
+    fail("batch size, output directory, and session report are required");
+  }
+  if (!std::filesystem::is_directory(config.outputDirectory) ||
+      config.sessionReportPath.parent_path() != config.outputDirectory) {
+    fail("batch output directory must exist and contain the session report");
+  }
+  if (std::filesystem::exists(config.sessionReportPath)) {
+    fail("session report path must be new");
+  }
+  if (!validIdentity(config.modelId) ||
+      !validIdentity(config.configurationId) ||
+      !validIdentity(config.geometryId) || !validIdentity(config.dataId)) {
+    fail("batch scientific/data identities must be lowercase SHA-256");
+  }
+  if (config.maximumConsecutiveTimeouts < 0) {
+    fail("maximum consecutive timeouts cannot be negative");
+  }
+  // A Collector session is bound to one immutable Geometry ID. Replaying the
+  // same frozen events is meaningful only when the Controller starts a new
+  // one-Batch session after rebuilding EICrecon with the next Geometry. A
+  // long-lived producer at one Geometry must instead contribute disjoint
+  // accepted tracks to successive Batches.
+  if (config.dataReusePolicy ==
+          DataReusePolicy::replayFrozenEventsAcrossGeometry &&
+      config.expectedBatches != 1) {
+    fail("replay_frozen_events_across_geometry requires exactly one Batch "
+         "per Collector session");
+  }
+
+  struct ActiveBatch {
+    std::size_t sequence{};
+    std::uint64_t firstSequence{};
+    bool precisionSet{};
+    bool doublePrecision{};
+    std::uintmax_t expectedBytes{};
+    std::size_t scalarMeasurements{};
+    std::size_t payloadBytes{};
+    std::unique_ptr<Mille::MilleRecord> writer;
+    std::filesystem::path outputPath;
+    std::filesystem::path partialOutputPath;
+    std::filesystem::path reportPath;
+    std::filesystem::path completionPath;
+    std::set<std::pair<std::uint64_t, std::uint64_t>> eventIdentities;
+    nlohmann::json events = nlohmann::json::array();
+  } batch;
+
+  BatchCollectorResult result;
+  std::size_t totalPayloadBytes = 0;
+  std::set<std::pair<std::uint64_t, std::uint64_t>> allEventIdentities;
+  nlohmann::json publishedBatches = nlohmann::json::array();
+  bool sessionPrecisionSet = false;
+  bool sessionDoublePrecision = false;
+  int consecutiveTimeouts = 0;
+
+  auto beginBatch = [&](const DecodedTrackRecord &decoded,
+                        std::uint64_t sequence) {
+    batch = ActiveBatch{};
+    batch.sequence = result.batches;
+    batch.firstSequence = sequence;
+    batch.doublePrecision = decoded.buffer.doublePrecision;
+    batch.precisionSet = true;
+    const auto stem = batchStem(batch.sequence);
+    batch.outputPath = config.outputDirectory / (stem + ".mille.dat");
+    batch.reportPath = config.outputDirectory / (stem + ".report.json");
+    batch.completionPath =
+        config.outputDirectory / (stem + ".complete.json");
+    if (std::filesystem::exists(batch.outputPath) ||
+        std::filesystem::exists(batch.reportPath) ||
+        std::filesystem::exists(batch.completionPath)) {
+      fail("batch publication path already exists: " + stem);
+    }
+    batch.partialOutputPath = partialPath(batch.outputPath);
+    reserveNew(batch.partialOutputPath);
+    batch.writer = Mille::spawnMilleRecord(batch.partialOutputPath,
+                                           batch.doublePrecision, false);
+    if (!batch.writer) {
+      fail("cannot create official temporary batch Mille writer");
+    }
+  };
+
+  auto finishBatch = [&](std::uint64_t streamId,
+                         std::uint64_t lastSequence) {
+    if (!batch.writer ||
+        batch.events.size() != config.acceptedTracksPerBatch) {
+      fail("attempted to publish an incomplete Alignment Batch");
+    }
+    batch.writer->flushOutputFile();
+    batch.writer.reset();
+    if (std::filesystem::file_size(batch.partialOutputPath) !=
+        batch.expectedBytes) {
+      fail("batch output size differs from canonical record sizes");
+    }
+    fsyncFile(batch.partialOutputPath);
+    if (verifyOfficialFile(batch.partialOutputPath, batch.doublePrecision) !=
+        config.acceptedTracksPerBatch) {
+      fail("official reader record count differs for completed batch");
+    }
+
+    publishExclusive(batch.partialOutputPath, batch.outputPath);
+    const nlohmann::json report = {
+        {"schema", "telescope-mille-batch-report-v1"},
+        {"passed", true},
+        {"protocol_version", 3},
+        {"stream_id", streamId},
+        {"batch_sequence", batch.sequence},
+        {"first_sequence", batch.firstSequence},
+        {"last_sequence", lastSequence},
+        {"accepted_tracks_per_batch", config.acceptedTracksPerBatch},
+        {"accepted_tracks", batch.events.size()},
+        {"scalar_measurements", batch.scalarMeasurements},
+        {"payload_bytes", batch.payloadBytes},
+        {"output_bytes", batch.expectedBytes},
+        {"double_precision", batch.doublePrecision},
+        {"model_id", config.modelId},
+        {"configuration_id", config.configurationId},
+        {"geometry_id", config.geometryId},
+        {"data_id", config.dataId},
+        {"data_reuse_policy", dataReusePolicyName(config.dataReusePolicy)},
+        {"final_path", batch.outputPath.string()},
+        {"published", true},
+        {"events", batch.events}};
+    publishJson(batch.reportPath, report);
+    publishJson(batch.completionPath,
+                {{"schema", "telescope-mille-batch-complete-v1"},
+                 {"passed", true},
+                 {"stream_id", streamId},
+                 {"batch_sequence", batch.sequence},
+                 {"geometry_id", config.geometryId},
+                 {"data_id", config.dataId},
+                 {"report", batch.reportPath.string()},
+                 {"mille", batch.outputPath.string()}});
+
+    result.batchResults.push_back(
+        {batch.sequence,
+         batch.firstSequence,
+         lastSequence,
+         batch.events.size(),
+         batch.scalarMeasurements,
+         batch.expectedBytes,
+         batch.outputPath,
+         batch.reportPath,
+         batch.completionPath});
+    publishedBatches.push_back(
+        {{"batch_sequence", batch.sequence},
+         {"first_sequence", batch.firstSequence},
+         {"last_sequence", lastSequence},
+         {"geometry_id", config.geometryId},
+         {"data_id", config.dataId},
+         {"report", batch.reportPath.string()},
+         {"complete", batch.completionPath.string()},
+         {"mille", batch.outputPath.string()}});
+    ++result.batches;
+    batch = ActiveBatch{};
+  };
+
+  for (;;) {
+    transport::ReceivedStreamMessage message;
+    try {
+      message = receiver.receiveNext();
+      consecutiveTimeouts = 0;
+    } catch (const transport::TransportTimeout &) {
+      if (config.maximumConsecutiveTimeouts != 0 &&
+          ++consecutiveTimeouts >= config.maximumConsecutiveTimeouts) {
+        fail("Batch DATA/EOS idle deadline expired");
+      }
+      continue;
+    }
+
+    if (message.kind == transport::StreamMessageKind::endOfStream) {
+      if (batch.writer || !batch.events.empty()) {
+        fail("EOS arrived with an incomplete Alignment Batch");
+      }
+      if (result.records == 0 || message.streamId != result.streamId ||
+          message.sequence != result.records) {
+        fail("Batch session EOS stream/sequence is invalid");
+      }
+      if (config.expectedBatches != 0 &&
+          result.batches != config.expectedBatches) {
+        fail("EOS arrived before the configured number of Batches");
+      }
+      const nlohmann::json session = {
+          {"schema", "telescope-mille-batch-session-v1"},
+          {"passed", true},
+          {"protocol_version", 3},
+          {"stream_id", result.streamId},
+          {"accepted_tracks_per_batch", config.acceptedTracksPerBatch},
+          {"expected_batches", config.expectedBatches},
+          {"batches", result.batches},
+          {"records", result.records},
+          {"scalar_measurements", result.scalarMeasurements},
+          {"payload_bytes", totalPayloadBytes},
+          {"double_precision", sessionDoublePrecision},
+          {"eos_sequence", message.sequence},
+          {"model_id", config.modelId},
+          {"configuration_id", config.configurationId},
+          {"geometry_id", config.geometryId},
+          {"data_id", config.dataId},
+          {"data_reuse_policy", dataReusePolicyName(config.dataReusePolicy)},
+          {"batch_reports", publishedBatches}};
+      publishJson(config.sessionReportPath, session);
+      receiver.acknowledgeLast();
+      return result;
+    }
+
+    if (message.encoding != transport::PayloadEncoding::milleRecordFlatBuffer) {
+      fail("Batch DATA payload is not an EMIL Mille record");
+    }
+    if (config.expectedBatches != 0 &&
+        result.batches >= config.expectedBatches && !batch.writer) {
+      fail("received DATA beyond the configured number of Batches");
+    }
+    auto decoded = deserializeTrackRecord(message.payload);
+    const auto &metadata = decoded.metadata;
+    if (metadata.streamId != message.streamId ||
+        metadata.sequence != message.sequence ||
+        metadata.sequence != result.records) {
+      fail("Batch transport and FlatBuffers stream sequence differ");
+    }
+    if (result.records == 0) {
+      result.streamId = message.streamId;
+    }
+    if (message.streamId != result.streamId ||
+        metadata.modelId != config.modelId ||
+        metadata.configurationId != config.configurationId ||
+        metadata.geometryId != config.geometryId) {
+      fail("Batch stream or scientific identity changed");
+    }
+    if (!sessionPrecisionSet) {
+      sessionDoublePrecision = decoded.buffer.doublePrecision;
+      sessionPrecisionSet = true;
+    } else if (decoded.buffer.doublePrecision != sessionDoublePrecision) {
+      fail("Mille precision changed inside the Collector session");
+    }
+    if (!batch.writer) {
+      beginBatch(decoded, message.sequence);
+    }
+    if (!batch.precisionSet ||
+        decoded.buffer.doublePrecision != batch.doublePrecision) {
+      fail("Mille precision changed inside an Alignment Batch");
+    }
+
+    const auto identity =
+        std::make_pair(metadata.runNumber, metadata.eventNumber);
+    if (!batch.eventIdentities.insert(identity).second) {
+      fail("duplicate run/event identity inside an Alignment Batch");
+    }
+    if (config.dataReusePolicy == DataReusePolicy::disjointAcceptedTracks &&
+        !allEventIdentities.insert(identity).second) {
+      fail("run/event identity was reused across disjoint Batches");
+    }
+
+    BufferReader source(decoded.buffer);
+    if (!batch.writer->copyRecord(source)) {
+      fail("official Mille copyRecord rejected a Batch record");
+    }
+    batch.writer->writeRecord();
+    batch.writer->flushOutputFile();
+    const auto entries = decoded.buffer.intBuffer.size();
+    batch.expectedBytes += sizeof(std::int32_t) +
+                           entries * (batch.doublePrecision ? sizeof(double)
+                                                            : sizeof(float)) +
+                           entries * sizeof(std::int32_t);
+    if (std::filesystem::file_size(batch.partialOutputPath) !=
+        batch.expectedBytes) {
+      fail("temporary Batch output did not reach canonical flushed size");
+    }
+    fsyncFile(batch.partialOutputPath);
+
+    ++result.records;
+    result.scalarMeasurements += metadata.scalarMeasurements;
+    totalPayloadBytes += message.payload.size();
+    batch.scalarMeasurements += metadata.scalarMeasurements;
+    batch.payloadBytes += message.payload.size();
+    batch.events.push_back({{"sequence", metadata.sequence},
+                            {"run_number", metadata.runNumber},
+                            {"event_number", metadata.eventNumber},
+                            {"scalar_measurements",
+                             metadata.scalarMeasurements}});
+
+    if (batch.events.size() == config.acceptedTracksPerBatch) {
+      finishBatch(message.streamId, message.sequence);
+    }
+    // For the final track this ACK follows complete durable Batch publication;
+    // for an intermediate track it follows the same per-record fsync guarantee.
     receiver.acknowledgeLast();
   }
 }

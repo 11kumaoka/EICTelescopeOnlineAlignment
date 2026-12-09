@@ -46,6 +46,21 @@ class UnbornRepositoryIdentity(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'Implementation source set or contents changed'):
             controller.validate_run_inputs(manifest)
 
+    def test_web_operator_assets_are_part_of_source_identity(self):
+        assets = {
+            'index.html': '<!doctype html><title>DAQ</title>\n',
+            'styles.css': 'body { color: white; }\n',
+            'app.js': 'document.body.dataset.ready = "true";\n',
+        }
+        for name, contents in assets.items():
+            (self.root / name).write_text(contents)
+        observed = controller.source_identity()
+        for name, contents in assets.items():
+            self.assertEqual(
+                observed[str(self.root / name)],
+                hashlib.sha256(contents.encode()).hexdigest(),
+            )
+
     def test_parent_repository_is_refused(self):
         child = self.root / 'child'; child.mkdir()
         with patch.object(controller, 'REPO', child):

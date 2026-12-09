@@ -25,7 +25,7 @@ The exact schema is `native-workflow-v1`; unknown keys are refused.
 | `geometry` | `source`: `native_barrel` or explicit XML; `initial`: `nominal` or explicit XML; optional `truth` XML, otherwise `global_y_mm` and `global_rotation_vector_rad` keyed by L1/L2/L3 |
 | `simulation` | Explicit integer `events` and positive 31-bit `seed`; `particle`, `energy_gev`, `beam`, `position_mm`, `direction`; optional `vertex_sigma_mm`, `theta_range_rad`, `phi_range_rad` |
 | `alignment` | Exact supported parameter `config` path and finite positive `chi2_cut` |
-| `controller` | `validation_mode`: `strict` or `diagnostic`; `maximum_corrections`: 1–3 |
+| `controller` | `validation_mode`: `strict` or `diagnostic`; `maximum_corrections`: 1–3; positive `accepted_tracks_per_batch`; `data_reuse_policy`: `replay_frozen_events_across_geometry`; `mille_transport`: `file` or `zeromq` |
 | `environment` | `kind`: `fixed-docker`; pinned `image` digest |
 
 An explicit Truth XML and injected displacements are mutually exclusive.
@@ -128,12 +128,49 @@ bash environment/run.sh python3 -B -m calibration.controller start \
   --minimum-corrections 1 --maximum-corrections 1
 ```
 
-Mille output remains file-based unless explicitly changed. Add
-`--mille-transport zeromq` to start one loopback Collector per reconstruction
-iteration. The Controller requires exact track count, EOS, durable Collector
-publication and a valid final report before it runs Pede. The Pede, Geometry
-correction, audit and convergence stages are otherwise identical. See
+Mille output remains file-based unless explicitly changed. Set
+`controller.mille_transport` to `zeromq` (or add `--mille-transport zeromq` to
+the lower-level Controller invocation) to use the loopback Collector.
+`accepted_tracks_per_batch` is the exact number of accepted track records in one
+Alignment Batch. The public automatic correction workflow currently requires it
+to equal `simulation.events`; a missing or rejected track is a failed batch, not
+an implicit reduction of the requested sample.
+
+In streaming mode, the Nth durable DATA record is the batch-completion marker:
+its ACK is delayed until the batch Mille binary, report and completion metadata
+have been validated, fsync'd and published. EOS terminates the producer session;
+it is not needed to finalize an already complete batch. EOS with a nonempty
+partial batch is refused, and that partial batch cannot trigger Pede. This lets a
+Collector finalize an independent batch while one EICrecon process remains
+alive and may continue producing later batches.
+
+Every batch records the SHA-256 Geometry ID used to reconstruct all of its
+tracks. Several batches from the same running process and the same Geometry are
+independent statistical batches, not alignment-correction iterations. Applying
+a Pede correction changes the Geometry ID and requires a fresh EICrecon process
+so DD4hep/ACTS contexts are rebuilt; the Controller never claims an in-process
+Geometry mutation.
+
+The supported `replay_frozen_events_across_geometry` policy reuses only the
+sealed immutable Raw event identities across successive Geometry versions. It
+does not reuse fitted tracks, Mille equations, Pede results or Geometry audits:
+all are regenerated for each correction iteration and their run/event order is
+checked. Its `data_id` hashes those ordered identities and the selected RawHit
+payload digest, so it is independent of local paths and ROOT file metadata.
+Pede may start only for a durably completed batch with the exact track
+count, expected Geometry/configuration/model IDs, valid official Mille decode
+and Controller completion gate. `maximum_corrections=N` still means at most N
+applied Geometry updates plus one final fresh reconstruction/Pede fit to certify
+the last candidate. See
 [`streaming/mille/README.md`](../streaming/mille/README.md).
+
+For a continuously running producer at one unchanged Geometry, use
+`disjoint_accepted_tracks`: successive Batches must contain different run/event
+pairs. `replay_frozen_events_across_geometry` is refused for a multi-Batch
+Collector session because its Geometry ID cannot change in-process. The current
+automatic correction Controller uses one completed Batch per EICrecon process
+and waits for final reconstruction audits/EOS before Pede; only the standalone
+Collector currently publishes several Batches while the producer remains live.
 
 Strict policy is the Controller default. Explicit offline diagnostic policy can
 continue only after the recognized high-chi2 Pede advisory with zero rejected

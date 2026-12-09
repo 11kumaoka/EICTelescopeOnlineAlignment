@@ -35,16 +35,20 @@ class FakeCollector:
         self.returncode = None
         self.exit_code = exit_code
         geometry_id = self.values['--geometry-id']
-        expected = int(self.values['--records'])
+        expected = int(self.values['--accepted-tracks-per-batch'])
         ready = {
             'schema': operations.MILLE_COLLECTOR_READY_SCHEMA,
             'endpoint': 'tcp://127.0.0.1:43123',
             'pid': self.pid,
-            'expected_records': expected,
+            'accepted_tracks_per_batch': expected,
+            'expected_batches': int(self.values['--expected-batches']),
             'model_id': self.values['--model-id'],
             'configuration_id': self.values['--configuration-id'],
             'geometry_id': geometry_id,
-            'output': self.values['--output'],
+            'data_id': self.values['--data-id'],
+            'data_reuse_policy': self.values['--data-reuse-policy'],
+            'output_directory': self.values['--output-directory'],
+            'session_report': self.values['--session-report'],
         }
         Path(self.values['--ready']).write_text(json.dumps(ready))
 
@@ -60,34 +64,69 @@ class FakeCollector:
     def wait(self, timeout=None):
         self.returncode = self.exit_code
         if self.returncode == 0:
-            expected = int(self.values['--records'])
-            output = Path(self.values['--output'])
+            expected = int(self.values['--accepted-tracks-per-batch'])
+            directory = Path(self.values['--output-directory'])
+            directory.mkdir()
+            output = directory / 'batch-000000.mille.dat'
+            report_path = directory / 'batch-000000.report.json'
+            complete_path = directory / 'batch-000000.complete.json'
+            session_path = Path(self.values['--session-report'])
             payload = mille_binary(expected)
             output.write_bytes(payload)
+            stream_id = int(self.values['--geometry-id'][:16], 16)
+            events = [{'sequence': sequence, 'run_number': 7,
+                       'event_number': sequence, 'scalar_measurements': 10}
+                      for sequence in range(expected)]
             report = {
-                'schema': operations.MILLE_COLLECTOR_REPORT_SCHEMA,
+                'schema': operations.MILLE_BATCH_REPORT_SCHEMA,
                 'passed': True,
                 'protocol_version': 3,
-                'stream_id': int(self.values['--geometry-id'][:16], 16),
-                'records_received': expected,
-                'records_written': expected,
-                'expected_records': expected,
-                'eos_sequence': expected,
+                'stream_id': stream_id,
+                'batch_sequence': 0,
+                'first_sequence': 0,
+                'last_sequence': expected - 1,
+                'accepted_tracks_per_batch': expected,
+                'accepted_tracks': expected,
                 'payload_bytes': len(payload),
                 'output_bytes': len(payload),
                 'scalar_measurements': 10 * expected,
+                'double_precision': True,
                 'model_id': self.values['--model-id'],
                 'configuration_id': self.values['--configuration-id'],
                 'geometry_id': self.values['--geometry-id'],
-                'partial_path': str(output) + '.partial',
+                'data_id': self.values['--data-id'],
+                'data_reuse_policy': self.values['--data-reuse-policy'],
                 'final_path': str(output),
                 'published': True,
-                'error': None,
-                'events': [{'sequence': sequence, 'run_number': 7,
-                            'event_number': sequence, 'scalar_measurements': 10}
-                           for sequence in range(expected)],
+                'events': events,
             }
-            Path(self.values['--report']).write_text(json.dumps(report))
+            report_path.write_text(json.dumps(report))
+            complete_path.write_text(json.dumps({
+                'schema': operations.MILLE_BATCH_COMPLETE_SCHEMA,
+                'passed': True, 'stream_id': stream_id, 'batch_sequence': 0,
+                'geometry_id': self.values['--geometry-id'],
+                'data_id': self.values['--data-id'],
+                'report': str(report_path), 'mille': str(output)}))
+            session_path.write_text(json.dumps({
+                'schema': operations.MILLE_COLLECTOR_SESSION_SCHEMA,
+                'passed': True, 'protocol_version': 3, 'stream_id': stream_id,
+                'accepted_tracks_per_batch': expected, 'expected_batches': 1,
+                'batches': 1, 'records': expected,
+                'scalar_measurements': 10 * expected,
+                'payload_bytes': len(payload), 'double_precision': True,
+                'eos_sequence': expected,
+                'model_id': self.values['--model-id'],
+                'configuration_id': self.values['--configuration-id'],
+                'geometry_id': self.values['--geometry-id'],
+                'data_id': self.values['--data-id'],
+                'data_reuse_policy': self.values['--data-reuse-policy'],
+                'batch_reports': [{
+                    'batch_sequence': 0, 'first_sequence': 0,
+                    'last_sequence': expected - 1,
+                    'geometry_id': self.values['--geometry-id'],
+                    'data_id': self.values['--data-id'],
+                    'report': str(report_path), 'complete': str(complete_path),
+                    'mille': str(output)}]}))
         return self.returncode
 
 
@@ -114,14 +153,18 @@ class MilleCollectorOrchestration(unittest.TestCase):
             Path(command[-1]).write_text(json.dumps({
                 'passed': True, 'model_sha256': 'a' * 64}))
             return
+        events = [{'run_number': 7, 'event_number': event, 'accepted': True}
+                  for event in range(self.events)]
         (directory / 'audit.json').write_text(json.dumps({
+            'passed': True,
             'processed': self.events, 'accepted': self.events,
-            'rejected': 0, 'events': [
-                {'run_number': 7, 'event_number': event}
-                for event in range(self.events)]}))
+            'rejected': 0, 'events': events}))
         (directory / 'mille.json').write_text(json.dumps({
             'passed': True, 'processed': self.events, 'accepted': self.events,
-            'rejected': 0, 'records': self.events, 'events': []}))
+            'rejected': 0, 'records': self.events,
+            'events': [dict(item, scalar_measurements=10) for item in events]}))
+        if any(value.startswith('-PTelescopeMille:output=') for value in command):
+            (directory / 'mille.dat').write_bytes(mille_binary(self.events))
         (directory / 'reco.root').write_bytes(b'SIMULATED RECONSTRUCTION')
 
     def reconstruct(self, transport):
@@ -143,6 +186,9 @@ class MilleCollectorOrchestration(unittest.TestCase):
         command = next(value for value in self.commands if value[0] == 'eicrecon')
         self.assertIn(f'-PTelescopeMille:output={output}/mille.dat', command)
         self.assertFalse(any('TelescopeMille:outputMode=' in value for value in command))
+        batch = json.loads((output / 'selected-batch.json').read_text())
+        self.assertEqual(batch['transport'], 'file')
+        self.assertTrue(batch['pede_gate']['passed'])
         self.assertTrue((output / 'complete.json').is_file())
 
     def test_zeromq_mode_waits_for_ready_and_exact_collector_completion(self):
@@ -164,7 +210,11 @@ class MilleCollectorOrchestration(unittest.TestCase):
         self.assertIn('-PTelescopeMille:timeoutMs=30000', command)
         self.assertFalse(any(value.startswith('-PTelescopeMille:output=') for value in command))
         self.assertEqual((output / 'mille.dat').read_bytes(), mille_binary(self.events))
-        self.assertTrue((output / 'mille-collector.json').is_file())
+        self.assertTrue((output / 'mille-batches/batch-000000.complete.json').is_file())
+        batch = json.loads((output / 'selected-batch.json').read_text())
+        self.assertEqual(batch['transport'], 'zeromq')
+        self.assertEqual(batch['accepted_tracks_per_batch'], self.events)
+        self.assertTrue(batch['pede_gate']['passed'])
         self.assertTrue((output / 'complete.json').is_file())
 
     def test_nonzero_collector_exit_never_completes_reconstruction(self):

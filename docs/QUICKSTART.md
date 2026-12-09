@@ -57,6 +57,16 @@ source, build, library, input and Geometry identities.
 
 ## One-command example
 
+For a Receiver-first run in which an external container supplies ZeroMQ DATA
+and EOS, use the independent Phase-1 interface in
+[`RUN_CONTROL.md`](RUN_CONTROL.md). It starts at the Receiver and does not run
+simulation, generate misalignment, or control the external Sender.
+
+For experiment operation through the local API and browser GUI, continue with
+[`WEB_RUN_CONTROL.md`](WEB_RUN_CONTROL.md). The browser is only a client; a
+detached Run Controller owns the DAQ job and remains alive when the browser is
+closed.
+
 ```bash
 bash environment/run.sh python3 -B -m calibration.workflow run \
   --config calibration/config/workflow_smoke.json \

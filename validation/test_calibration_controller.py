@@ -15,6 +15,7 @@ import unittest
 from unittest.mock import patch
 
 from calibration import controller
+from calibration.reconstruction import operations as real_reconstruction_operations
 from research_common import REPO, digest
 
 
@@ -22,6 +23,7 @@ HAS_NUMPY = importlib.util.find_spec('numpy') is not None
 if HAS_NUMPY:
     # Keep sys.modules restoration from unloading a newly imported C extension.
     import numpy
+    from calibration.alignment import operations as real_alignment_operations
 CONFIG = REPO / 'calibration/alignment/config/l1_l2_l3_y_rx_ry_rz.json'
 
 
@@ -36,7 +38,7 @@ class ControllerFixture(unittest.TestCase):
     def initialized(self, *, collections=('EventHeader', 'TelescopeChannels'), channel_count=5,
                     geant4_provenance=False, input_events=5, requested_events=5,
                     header_offset=0, event_header_count=1, provenance_events=None,
-                    mille_transport='file'):
+                    mille_transport='file', accepted_tracks_per_batch=None):
         """Patch only external discovery and ROOT reading for a structural run."""
         self.serial += 1
         directory = self.root / str(self.serial)
@@ -66,7 +68,10 @@ class ControllerFixture(unittest.TestCase):
             build=directory, events=requested_events, chi2_cut=1000., minimum_corrections=1,
             maximum_corrections=3, max_abs_y_mm=2e-5,
             max_angular_sigma_ratio=.25, max_joint_sigma=.25,
-            max_scaled_condition=100., mille_transport=mille_transport)
+            max_scaled_condition=100., mille_transport=mille_transport,
+            accepted_tracks_per_batch=(requested_events if accepted_tracks_per_batch is None
+                                       else accepted_tracks_per_batch),
+            data_reuse_policy=controller.DATA_REUSE_POLICY)
         if geant4_provenance:
             provenance = directory / 'producer.json'
             value = {'schema': 'native-geant4-input-v1', 'input_origin': 'geant4_digitized',
@@ -116,6 +121,26 @@ class ControllerFixture(unittest.TestCase):
         metrics.write_text('{"simulated": true}\n')
         information = directory / 'information.json'
         information.write_text('{"simulated": true}\n')
+        event_identity_sha256 = hashlib.sha256(json.dumps(
+            [[item['run_number'], item['event_number']]
+             for item in state.manifest['input_selection']['event_identities']],
+            sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        batch_id = hashlib.sha256(
+            f'SIMULATED-BATCH-{sequence}-{current["sha256"]}'.encode()).hexdigest()
+        selected_batch = directory / 'simulated-selected-batch.json'
+        selected_batch.write_text(json.dumps({
+            'passed': True, 'batch_id': batch_id,
+            'geometry_id': current['sha256'],
+            'configuration_id': state.manifest['input']['config']['sha256'],
+            'model_id': 'f' * 64,
+            'event_identity_sha256': event_identity_sha256,
+            'data_id': state.manifest['batch_data_id'],
+            'transport': state.manifest['mille_transport'],
+            'data_reuse_policy': state.manifest['data_reuse_policy'],
+            'geometry_transition_policy': state.manifest['geometry_transition_policy'],
+            'correction_index': sequence,
+            'maximum_corrections': state.manifest['maximum_corrections'],
+            'accepted_tracks_per_batch': state.manifest['accepted_tracks_per_batch']}))
         record = {
             'sequence': sequence, 'previous_marker': previous,
             'geometry': current, 'next_geometry': next_geometry,
@@ -128,7 +153,18 @@ class ControllerFixture(unittest.TestCase):
             'current_information': controller.identity(information),
             'remaining_parameters': {},
             'parent_version': 'geo-' + current['sha256'],
-            'child_version': 'geo-' + next_geometry['sha256']}
+            'child_version': 'geo-' + next_geometry['sha256'],
+            'batch_id': batch_id, 'batch_marker': controller.identity(selected_batch),
+            'batch_geometry_id': current['sha256'],
+            'batch_configuration_id': state.manifest['input']['config']['sha256'],
+            'batch_model_id': 'f' * 64,
+            'batch_event_identity_sha256': event_identity_sha256,
+            'batch_data_id': state.manifest['batch_data_id'],
+            'batch_transport': state.manifest['mille_transport'],
+            'data_reuse_policy': state.manifest['data_reuse_policy'],
+            'geometry_transition_policy': state.manifest['geometry_transition_policy'],
+            'correction_index': sequence,
+            'accepted_tracks_per_batch': state.manifest['accepted_tracks_per_batch']}
         record.update(updates)
         controller.atomic_json(directory / 'checkpoint.json', record)
         controller.seal(directory, kind='native-iteration-v1', checkpoint=record)
@@ -311,7 +347,17 @@ class ImmutableControllerInputs(ControllerFixture):
     def test_zeromq_mille_transport_is_frozen_in_the_manifest(self):
         with self.initialized(mille_transport='zeromq') as state:
             self.assertEqual(state.manifest['mille_transport'], 'zeromq')
+            self.assertEqual(state.manifest['accepted_tracks_per_batch'], 5)
+            self.assertEqual(state.manifest['data_reuse_policy'],
+                             controller.DATA_REUSE_POLICY)
+            self.assertEqual(state.manifest['pede_execution_condition'],
+                             controller.PEDE_EXECUTION_CONDITION)
             controller.validate_run_inputs(state.manifest)
+
+    def test_batch_size_cannot_diverge_from_the_frozen_event_selection(self):
+        with self.assertRaisesRegex(ValueError, 'accepted_tracks_per_batch'):
+            with self.initialized(accepted_tracks_per_batch=4):
+                self.fail('A partial automatic Alignment Batch was accepted')
 
     def test_input_source_snapshot_and_missing_file_mutations_are_refused(self):
         for name in ('raw_source', 'raw', 'geometry_source', 'config', 'missing'):
@@ -412,7 +458,9 @@ class ControllerCheckpointChain(ControllerFixture):
 @unittest.skipUnless(HAS_NUMPY, 'Lifecycle reporting requires the installed NumPy environment')
 class SimulatedControllerLifecycle(ControllerFixture):
     @contextmanager
-    def simulated_operations(self, decisions, *, interrupt=None, fail_candidate=False):
+    def simulated_operations(self, decisions, *, interrupt=None,
+                             fail_candidate=False, selected_overrides=None,
+                             solve_batch_overrides=None):
         """Exercise real Controller bookkeeping with explicitly mocked stages."""
         calls = []
 
@@ -426,11 +474,77 @@ class SimulatedControllerLifecycle(ControllerFixture):
                 (output / 'geometry.json').write_text(json.dumps({'sensors': sensors}))
             elif action == 'reconstruct':
                 (output / 'simulated-output.txt').write_text('No EICrecon was run.\n')
+                geometry_id = digest(Path(arguments['geometry']))
+                correction_index = arguments['correction_index']
+                model_id = 'f' * 64
+                gate = output / 'gate'
+                gate.mkdir()
+                (gate / 'derivatives.json').write_text(json.dumps({
+                    'passed': True, 'model_sha256': model_id}))
+                binary = output / 'mille.dat'
+                binary.write_bytes(b'SIMULATED MILLE BATCH')
+                event_identity_sha256 = hashlib.sha256(json.dumps(
+                    [[item['run_number'], item['event_number']]
+                     for item in manifest['input_selection']['event_identities']],
+                    sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+                batch_events = [
+                    {'sequence': sequence,
+                     'run_number': identity['run_number'],
+                     'event_number': identity['event_number'],
+                     'scalar_measurements': 10}
+                    for sequence, identity in enumerate(
+                        manifest['input_selection']['event_identities'])]
+                collector_identities = [None, None, None]
+                if arguments['mille_transport'] == 'zeromq':
+                    collector_identities = []
+                    for name in ('report', 'complete', 'session'):
+                        artifact = output / ('simulated-collector-' + name + '.json')
+                        artifact.write_text(json.dumps({'simulated': True,
+                                                        'kind': name}))
+                        collector_identities.append({
+                            'path': str(artifact), 'sha256': digest(artifact)})
+                selected_batch = real_reconstruction_operations._selected_batch(
+                    transport=arguments['mille_transport'], binary=binary,
+                    batch_sequence=0, geometry_id=geometry_id,
+                    configuration_id=manifest['input']['config']['sha256'],
+                    model_id=model_id, data_id=manifest['batch_data_id'],
+                    data_reuse_policy=manifest['data_reuse_policy'],
+                    correction_index=correction_index,
+                    maximum_corrections=manifest['maximum_corrections'],
+                    events=batch_events,
+                    collector_report=collector_identities[0],
+                    collector_complete=collector_identities[1],
+                    collector_session=collector_identities[2])
+                self.assertEqual(selected_batch['event_identity_sha256'],
+                                 event_identity_sha256)
+                selected_path = output / 'selected-batch.json'
+                selected_path.write_text(json.dumps(selected_batch))
+                real_alignment_operations._selected_batch(
+                    output, manifest['accepted_tracks_per_batch'])
+                if selected_overrides:
+                    selected_batch.update(selected_overrides)
+                    selected_path.write_text(json.dumps(selected_batch))
                 if interrupt == directory.name:
                     raise InterruptedError('SIMULATED stage interruption')
             elif action == 'solve':
                 count = len(manifest['parameters'])
+                batch_path = directory / 'reconstruct/artifacts/selected-batch.json'
+                batch = json.loads(batch_path.read_text())
+                batch_input = {
+                        'batch_id': batch['batch_id'],
+                        'selected_batch': {'path': str(batch_path),
+                            'sha256': digest(batch_path)},
+                        'geometry_id': batch['geometry_id'],
+                        'data_id': batch['data_id'],
+                        'event_identity_sha256': batch['event_identity_sha256'],
+                        'accepted_tracks_per_batch': batch['accepted_tracks_per_batch'],
+                        'data_reuse_policy': batch['data_reuse_policy'],
+                        'correction_index': batch['correction_index'],
+                        'pede_execution_condition': manifest['pede_execution_condition'],
+                        'mille_binary': batch['mille_binary']}
+                batch_input.update(solve_batch_overrides or {})
                 (output / 'independent.json').write_text(json.dumps({
+                    'batch_input': batch_input,
                     'parameters': {str(p['label']): 0. for p in manifest['parameters']},
                     'normal': [[float(i == j) for j in range(count)] for i in range(count)],
                     'parameter_units': {str(p['label']): p['unit'] for p in manifest['parameters']},
@@ -496,6 +610,22 @@ class SimulatedControllerLifecycle(ControllerFixture):
                          {'zeromq'})
         self.assertNotEqual(reconstructions[0]['geometry'],
                             reconstructions[1]['geometry'])
+
+    def test_selected_batch_model_identity_must_match_derivative_gate(self):
+        with self.initialized() as state, \
+                self.simulated_operations(
+                    ['converged'], selected_overrides={'model_id': 'e' * 64}), \
+                redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'Pede-ready Alignment Batch'):
+                controller.calibrate(state.run)
+
+    def test_pede_must_echo_the_complete_selected_batch_input(self):
+        with self.initialized() as state, \
+                self.simulated_operations(
+                    ['converged'], solve_batch_overrides={'data_id': 'e' * 64}), \
+                redirect_stderr(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, 'Pede solution input differs'):
+                controller.calibrate(state.run)
 
     def test_simulated_interruption_preserves_partial_and_resumes_last_checkpoint(self):
         with self.initialized() as state:

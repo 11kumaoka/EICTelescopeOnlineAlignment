@@ -67,6 +67,7 @@ if(TELESCOPE_BUILD_ZMQ_EVENT_SOURCE)
     ${CMAKE_CURRENT_SOURCE_DIR}/streaming)
   target_link_libraries(TelescopeZmqEventSourceCore PUBLIC
     JANA::jana2_shared_lib
+    nlohmann_json::nlohmann_json
     Threads::Threads
     TelescopeZmqTransport
     TelescopeTimeframeSerialization)

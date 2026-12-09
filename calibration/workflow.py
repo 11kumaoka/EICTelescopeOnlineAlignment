@@ -45,7 +45,9 @@ def validate_configuration(value):
         'simulation': {'particle', 'energy_gev', 'beam', 'events', 'seed', 'position_mm', 'direction',
                        'vertex_sigma_mm', 'theta_range_rad', 'phi_range_rad'},
         'alignment': {'config', 'chi2_cut'},
-        'controller': {'validation_mode', 'maximum_corrections'},
+        'controller': {'validation_mode', 'maximum_corrections',
+                       'accepted_tracks_per_batch', 'data_reuse_policy',
+                       'mille_transport'},
         'environment': {'kind', 'image'},
     }
     for name, keys in sections.items():
@@ -88,9 +90,28 @@ def validate_configuration(value):
     if (isinstance(alignment['chi2_cut'], bool) or not isinstance(alignment['chi2_cut'], (int, float))
             or not math.isfinite(alignment['chi2_cut']) or alignment['chi2_cut'] <= 0):
         raise ValueError('A finite positive measurement selection cut is required')
-    controller = value['controller']; controller.setdefault('validation_mode', 'strict'); controller.setdefault('maximum_corrections', 1)
-    if controller['validation_mode'] not in ('strict', 'diagnostic') or type(controller['maximum_corrections']) is not int or not 1 <= controller['maximum_corrections'] <= 3:
+    controller = value['controller']
+    controller.setdefault('validation_mode', 'strict')
+    controller.setdefault('maximum_corrections', 1)
+    controller.setdefault('accepted_tracks_per_batch', simulation['events'])
+    controller.setdefault('data_reuse_policy',
+                          'replay_frozen_events_across_geometry')
+    controller.setdefault('mille_transport', 'file')
+    if (controller['validation_mode'] not in ('strict', 'diagnostic') or
+            type(controller['maximum_corrections']) is not int or
+            not 1 <= controller['maximum_corrections'] <= 3):
         raise ValueError('Require strict/diagnostic mode and one to three maximum applied corrections')
+    if (type(controller['accepted_tracks_per_batch']) is not int or
+            controller['accepted_tracks_per_batch'] != simulation['events']):
+        raise ValueError(
+            'The current automatic correction workflow requires '
+            'accepted_tracks_per_batch to equal simulation.events')
+    if controller['data_reuse_policy'] != 'replay_frozen_events_across_geometry':
+        raise ValueError(
+            'The current automatic correction workflow requires the explicit '
+            'replay_frozen_events_across_geometry data reuse policy')
+    if controller['mille_transport'] not in ('file', 'zeromq'):
+        raise ValueError('Mille transport must be file or zeromq')
     environment = value['environment']; environment.setdefault('kind', 'fixed-docker'); environment.setdefault('image', IMAGE)
     if environment != {'kind': 'fixed-docker', 'image': IMAGE}:
         raise ValueError('This workflow supports only the existing fixed Docker environment')
@@ -147,7 +168,9 @@ def initialize(args):
     value, mode = validate_configuration(value)
     output = fresh_output(args.output_dir); build = args.build.resolve()
     require_fixed_environment()
-    software = software_snapshot(build); binaries = build_identity(build)
+    software = software_snapshot(build)
+    binaries = build_identity(
+        build, mille_transport=value['controller']['mille_transport'])
     digitizer = build / 'TelescopeDigitization.so'
     if not digitizer.is_file(): raise FileNotFoundError(digitizer)
     reuse = args.simulation_stage.resolve() if getattr(args, 'simulation_stage', None) else None
@@ -256,12 +279,21 @@ def digitize_stage(run):
 def calibrate_stage(run):
     value, _, build = load_run(run); require(run, 'raw'); require(run, 'preparation')
     projected = json.loads((run / 'raw/provenance.json').read_text())
+    batch_tracks = value['controller']['accepted_tracks_per_batch']
+    if projected['accepted_events'] != batch_tracks:
+        raise RuntimeError(
+            'Projected immutable event count differs from '
+            'accepted_tracks_per_batch')
     execute([sys.executable, '-B', '-m', 'calibration.controller', 'start', '--run', run / 'controller',
              '--raw', run / 'raw/projection/channels.root', '--input-provenance', run / 'raw/provenance.json',
              '--geometry', run / 'preparation/initial.xml', '--config', run / 'configuration/alignment.json', '--build', build,
              '--events', projected['accepted_events'], '--chi2-cut', value['alignment']['chi2_cut'],
              '--validation-mode', value['controller']['validation_mode'], '--geometry-aware-holes',
-             '--maximum-corrections', value['controller']['maximum_corrections']], run / 'execution/calibrate', cwd=REPO)
+             '--maximum-corrections', value['controller']['maximum_corrections'],
+             '--accepted-tracks-per-batch', batch_tracks,
+             '--data-reuse-policy', value['controller']['data_reuse_policy'],
+             '--mille-transport', value['controller']['mille_transport']],
+            run / 'execution/calibrate', cwd=REPO)
 
 
 def root_report(run, output):

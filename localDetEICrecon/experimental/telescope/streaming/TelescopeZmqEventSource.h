@@ -4,6 +4,7 @@
 #include <JANA/JEventSourceGeneratorT.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -32,10 +33,38 @@ private:
       "Maximum accepted FlatBuffers payload size"};
   Parameter<int> m_highWaterMark{this, "high_water_mark", 10,
                                  "ZeroMQ receive high-water mark"};
+  Parameter<std::string> m_readyFile{
+      this, "ready_file", "",
+      "New JSON receipt published after the ZeroMQ receiver has bound"};
+  Parameter<std::string> m_eosFile{
+      this, "eos_file", "",
+      "New JSON receipt published after all DATA preceding EOS were emitted"};
+  Parameter<std::string> m_progressFile{
+      this, "progress_file", "",
+      "Atomically replaced JSON telemetry for successfully emitted DATA"};
+  Parameter<int> m_progressIntervalEvents{
+      this, "progress_interval_events", 100,
+      "Progress telemetry update interval; the first DATA and EOS are always published"};
+  Parameter<std::string> m_runId{
+      this, "run_id", "",
+      "Run Control identity included in receiver receipts"};
+  Parameter<std::string> m_advertisedEndpoint{
+      this, "advertised_endpoint", "",
+      "Sender-visible endpoint recorded separately from the bind endpoint"};
 
   std::unique_ptr<ReceiverWorker> m_receiver;
   std::string m_endpoint;
+  std::string m_protocol;
+  std::filesystem::path m_readyPath;
+  std::filesystem::path m_eosPath;
+  std::filesystem::path m_progressPath;
   std::unordered_map<std::string, std::string> m_collectionTypes;
+  std::uint64_t m_dataMessagesEmitted{};
+  std::uint64_t m_lastStreamId{};
+  std::uint64_t m_lastDataSequence{};
+  std::uint64_t m_lastEventNumber{};
+  std::uint64_t m_lastRunNumber{};
+  bool m_haveLastData{};
   bool m_finished{};
 };
 

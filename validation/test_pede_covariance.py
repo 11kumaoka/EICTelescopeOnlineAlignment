@@ -5,6 +5,7 @@ whose data-only and diagonally stabilized errors are deliberately distinguishabl
 Official binary/solver integration is covered by independent real-run tests.
 """
 import importlib.util
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -15,7 +16,7 @@ HAS_NUMPY = importlib.util.find_spec('numpy') is not None
 if HAS_NUMPY:
     import numpy as np
     from calibration.alignment import operations
-    from research_common import done
+    from research_common import done, digest
 
 
 @unittest.skipUnless(HAS_NUMPY, 'Covariance checks require the installed NumPy environment')
@@ -26,7 +27,37 @@ class NativePedeCovariance(unittest.TestCase):
         root = Path(temporary.name)
         reconstruction = root / 'reconstruct'
         reconstruction.mkdir()
-        (reconstruction / 'mille.dat').write_bytes(b'SYNTHETIC UNIT INPUT: NOT A MILLE BINARY')
+        binary = reconstruction / 'mille.dat'
+        binary.write_bytes(b'SYNTHETIC UNIT INPUT: NOT A MILLE BINARY')
+        events = [{'sequence': sequence, 'run_number': 7,
+                   'event_number': sequence, 'scalar_measurements': 10}
+                  for sequence in range(5)]
+        event_identity = hashlib.sha256(json.dumps(
+            [[item['run_number'], item['event_number']] for item in events],
+            sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        identity = {'batch_sequence': 0, 'geometry_id': 'a' * 64,
+                    'configuration_id': 'b' * 64, 'model_id': 'c' * 64,
+                    'data_id': 'd' * 64,
+                    'data_reuse_policy': operations.DATA_REUSE_POLICY,
+                    'correction_index': 0, 'accepted_tracks_per_batch': 5,
+                    'event_identity_sha256': event_identity}
+        batch_id = hashlib.sha256(json.dumps(identity, sort_keys=True,
+            separators=(',', ':')).encode()).hexdigest()
+        (reconstruction / 'selected-batch.json').write_text(json.dumps({
+            'schema': operations.SELECTED_BATCH_SCHEMA, 'passed': True,
+            'transport': 'file', 'batch_id': batch_id, **identity,
+            'maximum_corrections': 3, 'accepted_tracks': 5,
+            'events': events,
+            'mille_binary': {'path': str(binary.resolve()),
+                             'sha256': digest(binary),
+                             'bytes': binary.stat().st_size},
+            'collector_report': None, 'collector_complete': None,
+            'collector_session': None,
+            'pede_gate': {'passed': True,
+                'condition': operations.PEDE_EXECUTION_CONDITION,
+                'exact_accepted_tracks': True, 'geometry_identity': True,
+                'scientific_identities': True, 'official_mille_decode': True},
+            'geometry_transition_policy': operations.GEOMETRY_TRANSITION_POLICY}))
         done(reconstruction, passed=True)
         information = np.array([[4.]])
         design = {'fixed_reference_selected_design_full_rank': True,

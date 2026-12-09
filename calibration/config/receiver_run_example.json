@@ -1,0 +1,32 @@
+{
+  "schema": "telescope-receiver-run-v1",
+  "run_id": "receiver-run-0001",
+  "build": "build/streaming_integration",
+  "receiver": {
+    "protocol": "ack-v3",
+    "bind_endpoint": "tcp://0.0.0.0:5555",
+    "advertised_endpoint": "tcp://eicrecon:5555",
+    "poll_timeout_ms": 250,
+    "startup_timeout_ms": 30000,
+    "finalization_timeout_ms": 60000,
+    "max_payload_bytes": 67108864,
+    "high_water_mark": 10
+  },
+  "reconstruction": {
+    "geometry": "geometry/nominal/seven_layer_telescope.xml",
+    "alignment_config": "calibration/alignment/config/l1_global_y.json",
+    "threads": 1,
+    "chi2_cut": 1000.0
+  },
+  "mille": {
+    "accepted_tracks_per_batch": "REPLACE_WITH_IDENTIFY_INPUT_EVENT_COUNT",
+    "expected_batches": 1,
+    "expected_data_id": "REPLACE_WITH_IDENTIFY_INPUT_EXPECTED_DATA_ID",
+    "data_reuse_policy": "replay_frozen_events_across_geometry"
+  },
+  "post_eos": {
+    "action": "verify_only",
+    "correction_index": 0,
+    "maximum_corrections": 1
+  }
+}

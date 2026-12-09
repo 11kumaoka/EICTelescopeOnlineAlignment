@@ -147,6 +147,150 @@ int main() {
     throw std::runtime_error(
         "official direct and collected Mille binaries are not byte-identical");
   }
+
+  // One producer stream can durably publish independent Batches without
+  // stopping EICrecon. The commit completing Batch 0 does not return until its
+  // binary/report/completion marker exist, then the same sender continues.
+  const auto batchDirectory = directory / "batches";
+  if (!std::filesystem::create_directory(batchDirectory)) {
+    throw std::runtime_error("batch test directory already exists");
+  }
+  const auto sessionReport = batchDirectory / "session.report.json";
+  const std::string dataIdentity(64, 'd');
+  constexpr std::uint64_t batchStreamId = streamId + 1;
+  std::vector<std::filesystem::path> directBatchPaths;
+  for (std::uint64_t batchSequence = 0; batchSequence < 2; ++batchSequence) {
+    const auto path =
+        directory / ("direct-batch-" + std::to_string(batchSequence) + ".dat");
+    directBatchPaths.push_back(path);
+    auto direct = Mille::spawnMilleRecord(path.string(), true, false);
+    if (!direct) {
+      throw std::runtime_error("official direct Batch writer unavailable");
+    }
+    for (std::uint64_t local = 0; local < 2; ++local) {
+      fillRecord(*direct, 10. + static_cast<double>(2 * batchSequence + local));
+      direct->writeRecord();
+    }
+    direct->flushOutputFile();
+  }
+
+  std::promise<std::string> batchEndpointPromise;
+  auto batchEndpointFuture = batchEndpointPromise.get_future();
+  std::promise<eic::telescope::streaming::mille::BatchCollectorResult>
+      batchResultPromise;
+  auto batchResultFuture = batchResultPromise.get_future();
+  std::thread batchCollector([&] {
+    try {
+      auto batchReceiverOptions = receiverOptions;
+      batchReceiverOptions.timeout = std::chrono::milliseconds(10);
+      eic::telescope::streaming::transport::TimeframeReceiver receiver(
+          "tcp://127.0.0.1:*", batchReceiverOptions);
+      batchEndpointPromise.set_value(receiver.boundEndpoint());
+      eic::telescope::streaming::mille::BatchCollectorConfig config{
+          batchDirectory,
+          sessionReport,
+          2,
+          2,
+          model,
+          configuration,
+          geometry,
+          dataIdentity,
+          eic::telescope::streaming::mille::DataReusePolicy::
+              disjointAcceptedTracks,
+          0};
+      batchResultPromise.set_value(
+          eic::telescope::streaming::mille::collectMilleBatches(receiver,
+                                                                config));
+    } catch (...) {
+      try {
+        batchEndpointPromise.set_exception(std::current_exception());
+      } catch (...) {
+      }
+      batchResultPromise.set_exception(std::current_exception());
+    }
+  });
+
+  try {
+    const auto batchEndpoint = batchEndpointFuture.get();
+    // Receiver-first operation may leave the Collector idle for arbitrarily
+    // many transport polls before EICrecon produces its first accepted track.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    auto output = eicrecon::telescope::makeZmqMilleRecordOutput(
+        {batchEndpoint, batchStreamId, model, configuration,
+         geometry, 2000, 3});
+    for (std::uint64_t sequence = 0; sequence < 4; ++sequence) {
+      auto &record = output->beginRecord({18, 200 + sequence});
+      fillRecord(record, 10. + static_cast<double>(sequence));
+      output->commitRecord(2);
+      if (sequence == 1) {
+        if (!std::filesystem::is_regular_file(
+                batchDirectory / "batch-000000.mille.dat") ||
+            !std::filesystem::is_regular_file(
+                batchDirectory / "batch-000000.report.json") ||
+            !std::filesystem::is_regular_file(
+                batchDirectory / "batch-000000.complete.json") ||
+            std::filesystem::exists(sessionReport)) {
+          throw std::runtime_error(
+              "Batch 0 was not durably published before producer continuation");
+        }
+      }
+    }
+    output->finish();
+    const auto batchResult = batchResultFuture.get();
+    if (batchResult.streamId != batchStreamId || batchResult.batches != 2 ||
+        batchResult.records != 4 || batchResult.batchResults.size() != 2) {
+      throw std::runtime_error("Batch Collector result is incomplete");
+    }
+  } catch (...) {
+    batchCollector.join();
+    throw;
+  }
+  batchCollector.join();
+
+  for (std::size_t batchSequence = 0; batchSequence < 2; ++batchSequence) {
+    const auto collected = batchDirectory /
+        ("batch-00000" + std::to_string(batchSequence) + ".mille.dat");
+    if (bytes(directBatchPaths[batchSequence]) != bytes(collected)) {
+      throw std::runtime_error(
+          "direct and streamed Alignment Batch binaries differ");
+    }
+  }
+  if (!std::filesystem::is_regular_file(sessionReport)) {
+    throw std::runtime_error("Batch session report was not published at EOS");
+  }
+
+  // Cross-Geometry replay is a Controller policy: each Geometry runs in a
+  // fresh one-Batch EICrecon/Collector session. It must not silently permit
+  // repeated events in several Batches from one immutable-Geometry process.
+  {
+    eic::telescope::streaming::transport::TimeframeReceiver receiver(
+        "tcp://127.0.0.1:*", receiverOptions);
+    const eic::telescope::streaming::mille::BatchCollectorConfig config{
+        batchDirectory,
+        batchDirectory / "invalid-replay-session.json",
+        2,
+        2,
+        model,
+        configuration,
+        geometry,
+        dataIdentity,
+        eic::telescope::streaming::mille::DataReusePolicy::
+            replayFrozenEventsAcrossGeometry,
+        3};
+    bool rejected = false;
+    try {
+      (void)eic::telescope::streaming::mille::collectMilleBatches(receiver,
+                                                                  config);
+    } catch (const std::runtime_error &error) {
+      rejected = std::string(error.what()).find(
+                     "requires exactly one Batch per Collector session") !=
+                 std::string::npos;
+    }
+    if (!rejected) {
+      throw std::runtime_error(
+          "cross-Geometry replay accepted several same-Geometry Batches");
+    }
+  }
   std::filesystem::remove_all(directory);
   return 0;
 }
