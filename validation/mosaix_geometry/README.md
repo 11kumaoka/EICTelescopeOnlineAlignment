@@ -129,3 +129,8 @@ MOSAIX の nominal / corrected の Geometry conversion が合格した。
 実機向け Geometry と ID の固定には測量と Decoder 照合が必要。
 Mille/Pede 依存解決、6 層 CKF、npsim/Digitization、実データの Hardware mapping、
 Online Alignment は本実行の検証範囲外。
+
+## Phase 2
+
+6 層への拡張手順と固定環境での結果は [Phase 2 検証](PHASE2.md)、
+他の開発で共有するアドレス定義は [Geometry Contract](GEOMETRY_CONTRACT.md) を参照。
