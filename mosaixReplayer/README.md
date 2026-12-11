@@ -2,10 +2,36 @@
 
 ## Status and scope
 
-Design contract, updated 2026-12-12. This directory reserves the implementation
-boundary for the MOSAIX RAW Replayer on `feature/mosaix-raw-replayer`.
-An executable replayer, a hardware-compatible encoder, and a measured 1 kHz
-throughput result are not provided by this initial documentation change.
+Updated 2026-12-12. This directory defines the MOSAIX RAW Replayer boundary on
+`feature/mosaix-raw-replayer` and now includes an executable offline timing
+reference. It models an assumed periodic trigger, independent source clocks,
+finite counters, and explicit timestamp-counter resets.
+
+The reference generates synthetic JSONL for inspecting the timing contract.
+ROOT integration, hardware MXCR encoding, binary sandbox MSRAW compatibility,
+network replay, and measured 1 kHz throughput remain later integration stages.
+See [the timing contract](docs/timing-model.md) for assumptions and the proposed
+Composer/EDM timestamp representation.
+
+## Run the timing reference
+
+From the repository root, using standard Python 3.10 or later:
+
+```bash
+python3 mosaixReplayer/timing_model.py \
+  --config mosaixReplayer/configs/timing_assumed.json \
+  --out-dir output/mosaix_timing
+
+python3 -m unittest discover -s mosaixReplayer/tests -v
+```
+
+The first command creates a new output directory and refuses an existing one.
+`observed/` contains seven source streams. `truth.jsonl` and `manifest.json`
+contain validation information, including the true clock/fault configuration;
+they are not DAQ inputs. The example is explicitly an assumed profile, not a
+validated hardware configuration.
+
+## Intended integration
 
 The intended workflow is:
 
@@ -152,11 +178,16 @@ and then stop the sink according to the adapter contract.
 
 ## Implementation order
 
-1. Freeze the real RAW and trigger-board contracts, including empty periods,
-   boundary ordering, completion evidence, reset, and wrap semantics.
-2. Replay existing RAW without transformation and validate independent recording.
-3. Implement offline encoding and validate with the real decoder.
-4. Validate an offline TF builder, then the temporary online builder and NestDAQ.
+1. Implement and validate the explicitly assumed timing/periodic model. Use the
+   sandbox architecture for the pre-EICrecon path while documenting model limits.
+2. Prepare independent replay/recording and observed-data frame building; keep the
+   temporary builder in its separate application. Establish finite-counter
+   interpretation before applying the sandbox's monotonic-time frame matcher.
+3. Confirm the real RAW and trigger-board contracts, including empty periods,
+   boundary ordering, completion evidence, reset, and wrap semantics. This gates
+   hardware-compatibility claims, not development of the assumed model.
+4. Integrate offline ROOT-to-RAW encoding and validate with the real decoder, then
+   connect the temporary online builder and the NestDAQ adapter.
 5. Connect EICrecon and measure throughput, latency, and reconstruction behavior.
 
 Initially prefer correct failure/unknown reporting over speculative recovery of
