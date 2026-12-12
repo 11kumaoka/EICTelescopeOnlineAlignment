@@ -3,6 +3,9 @@
 この契約は 6 層の Geometry fixture を使うソフトウェア検証向け。実機の測量と
 Decoder の照合後に、本番用の配置と Hardware Mapping を確定する。
 
+6 層 compact の共通 API と `MosaixHits` / `MosaixRawHits` の利用手順は
+[共通 Geometry と Simulation](../../geometry/mosaix/README.md) を参照。
+
 ## 論理アドレス
 
 | 項目 | 有効範囲・個数 |

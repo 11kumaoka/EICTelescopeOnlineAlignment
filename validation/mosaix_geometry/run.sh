@@ -11,7 +11,7 @@ case "$build" in
   /work/build/*) ;;
   *) echo "Use a build directory in /work/build/" >&2; exit 64 ;;
 esac
-python3 -B validation/mosaix_geometry/fixture.py "$result"
+python3 -B -m validation.mosaix_geometry.fixture "$result"
 python3 -B -m geometry.prepare --initialize-metadata --output-dir "$result/baseline"
 cmake -S validation/mosaix_geometry -B "$build" 2>&1 | tee "$result/configure.log"
 cmake --build "$build" --target TelescopePhysicalGeometryAudit -j2 \
