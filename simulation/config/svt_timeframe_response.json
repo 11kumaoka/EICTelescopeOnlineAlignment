@@ -1,0 +1,14 @@
+{
+  "schema": "simulation-svt-window-response-v1",
+  "assumed_configuration": true,
+  "detector": "SiMAPS",
+  "threshold_ev": 540,
+  "sources": [
+    {"source_id": "layer0", "volume_id": 272629791},
+    {"source_id": "layer1", "volume_id": 272631839},
+    {"source_id": "layer2", "volume_id": 272633887},
+    {"source_id": "layer3", "volume_id": 272635935},
+    {"source_id": "layer4", "volume_id": 272637983}
+  ],
+  "effects": {"noise": false, "background": false, "dead_time": false}
+}

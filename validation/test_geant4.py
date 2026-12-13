@@ -1,12 +1,16 @@
 """Non-physics safety checks for explicit Geant4 input provenance and gun setup."""
 import json
 from pathlib import Path
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
 from calibration.controller import input_provenance
-from simulation.geant4 import gun_arguments, gun_configuration, simulation_geometry
+from simulation.geant4 import gun_arguments, gun_configuration, inspect_simulation, simulate, simulation_geometry
+from research_common import REPO
 
 
 class NativeGeant4InputSafety(unittest.TestCase):
@@ -97,6 +101,54 @@ class NativeGeant4InputSafety(unittest.TestCase):
         self.assertEqual(argv[argv.index('--gun.thetaMin')+1], '1*rad')
         self.assertIn('--gun.phiMin=-0.2*rad', argv)
         self.assertEqual(argv[argv.index('--gun.phiMax')+1], '0.3*rad')
+
+
+class ExternalBeamProfileQA(unittest.TestCase):
+    def test_simulation_rejects_mixed_generator_options(self):
+        args = {'output_dir': REPO / 'result/unused', 'geometry': Path('nominal.xml'),
+                'build': Path('build/telescope'), 'events': 1, 'seed': 12345, 'beam': 'profile'}
+        for options in ({}, {'beam_profile': Path('profile.json'), 'particle': 'e-'},
+                        {'beam': 'pencil', 'beam_profile': Path('profile.json')}):
+            with self.subTest(options=options), self.assertRaisesRegex(ValueError, '--beam-profile'):
+                simulate(SimpleNamespace(**(args | options)))
+
+    def test_readback_compares_global_vertex_momentum_and_time(self):
+        primary = SimpleNamespace(pdg_id=11, position_mm=(249., 3., -4.), momentum_gev=(2., .03, -.02))
+
+        def vector(values):
+            return SimpleNamespace(**dict(zip('xyz', values)))
+
+        particle = SimpleNamespace(getPDG=lambda: 11, getGeneratorStatus=lambda: 1,
+            getVertex=lambda: vector(primary.position_mm), getMomentum=lambda: vector(primary.momentum_gev),
+            getTime=lambda: 0.)
+        history = SimpleNamespace(getGeneratorStatus=lambda: 4)
+        hit = SimpleNamespace(getCellID=lambda: 1, getPosition=lambda: vector((250., 3., -4.)),
+            getEDep=lambda: .001, getTime=lambda: .00334)
+        frame = {'MCParticles': [history, particle], 'SiMAPSHits': [hit], 'MPGDHits': [], 'ACLGADHits': []}
+        podio = SimpleNamespace(reading=SimpleNamespace(get_reader=lambda path: {'events': [frame]}))
+        with patch.dict(sys.modules, {'ROOT': SimpleNamespace(), 'podio': podio}):
+            result = inspect_simulation('output.root', 1, generated_primaries=[primary])
+            self.assertEqual(result['event_details'][0]['hits']['SiMAPSHits'][0]['time_ns'], .00334)
+            result = inspect_simulation('output.root', 1, generated_primaries=[primary],
+                                        expected_primary_time_ns=0.)
+            self.assertEqual(result['event_details'][0]['primaries'][0]['time_ns'], 0.)
+            with self.assertRaisesRegex(RuntimeError, 'unexpected primary time origin'):
+                inspect_simulation('output.root', 1, generated_primaries=[primary],
+                                   expected_primary_time_ns=1.)
+            with self.assertRaisesRegex(RuntimeError, 'too few primary events'):
+                inspect_simulation('output.root', 1, generated_primaries=[])
+            with self.assertRaisesRegex(RuntimeError, 'more primary events'):
+                inspect_simulation('output.root', 1, generated_primaries=[primary, primary])
+            incorrect = SimpleNamespace(**(vars(primary) | {'position_mm': (0., 0., 0.)}))
+            with self.assertRaisesRegex(RuntimeError, 'vertex_mm differs'):
+                inspect_simulation('output.root', 1, generated_primaries=[incorrect])
+            frame['MCParticles'].append(particle)
+            with self.assertRaisesRegex(RuntimeError, 'expected one primary'):
+                inspect_simulation('output.root', 1, generated_primaries=[primary])
+            frame['MCParticles'].pop()
+            hit.getTime = lambda: float('nan')
+            with self.assertRaisesRegex(RuntimeError, 'invalid hit time'):
+                inspect_simulation('output.root', 1, generated_primaries=[primary])
 
 
 if __name__ == '__main__':

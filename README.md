@@ -50,6 +50,30 @@ high-chi2 Pede advisories remain visible and suggested error scaling is never
 applied. Integrity, observability and physical Geometry checks remain mandatory.
 Candidates remain unapproved and are never activated automatically.
 
+## KEK Simulation Timeframe
+
+固定環境と上記のビルドを使用する。既存の 7 層 Geometry の準備と各段階の詳細は
+[実行手順](docs/SIMULATION_TIMEFRAMES.md) を参照。次の例では新しい出力名を使用する。
+
+```bash
+d="result/tf_$(date +%Y%m%d_%H%M%S)"
+bash environment/run.sh python3 -B -m geometry.prepare --initialize-metadata --output-dir "${d}_geo"
+bash environment/run.sh python3 -B -m simulation.generate_beam --events 128 \
+  --beam-profile simulation/config/kek_pfar_dec2026.json --output-dir "${d}_gen"
+bash environment/run.sh python3 -B -m simulation.geant4 --beam generated --seed 12345 \
+  --generated-beam "${d}_gen" --geometry "${d}_geo/nominal.xml" --build build/telescope --output-dir "${d}_g4"
+bash environment/run.sh python3 -B -m simulation.timeframe_composer \
+  --input "${d}_g4/transport/events.edm4hep.root" --geometry "${d}_g4/simulation.xml" \
+  --beam-profile "${d}_gen/beam_profile.json" --config simulation/config/svt_timeframe_arrival.json --output-dir "${d}_composer"
+bash environment/run.sh python3 -B -m simulation.timeframe_response \
+  --input "${d}_composer/sim_timeframes.root" --geometry "${d}_g4/simulation.xml" --output-dir "${d}_response"
+bash environment/run.sh python3 -B -m simulation.timeframe_export \
+  --input "${d}_response/digitized_timeframes.root" --acquisition "${d}_response/acquisition.json" --output-dir "${d}_export"
+```
+
+中間結果は生成 HepMC3、粒子イベント ROOT、Composer ROOT、Digitized ROOT。観測 export は
+`manifest.json` と source 別の JSONL。 [入出力契約](docs/SIMULATION_TIMEFRAME_CONTRACT.md) · [検証記録](docs/SIMULATION_TIMEFRAME_STATUS.md)
+
 ## Documentation
 
 | Guide | Purpose |
