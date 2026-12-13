@@ -3,7 +3,7 @@ import unittest
 import zlib
 
 from mosaixReplayer.mxcr import (FILE_HEADER, FormatError, decode, decode_payload,
-                                  gta_to_uta, read_header, records, uta_to_gta)
+                                  gta_to_uta, packet_checksum, read_header, records, uta_to_gta)
 
 # Reconstructed from the handoff's fixed example. No measured bytes are tracked.
 GOLDEN = bytes.fromhex(
@@ -25,6 +25,18 @@ class MeasuredProfileTests(unittest.TestCase):
         multi = decode_payload((0xa00c, 0xac7d, 0x30a0, 0x30e0, 0xb001))
         self.assertEqual(multi['pixels'], [(0, 32, 194), (0, 32, 195)])
         self.assertEqual(decode_payload((0xe008,))['window8'], 8)
+
+    def test_run540_packet_checksum(self):
+        hit, = records(io.BytesIO(GOLDEN))
+        self.assertEqual(decode(hit, verify_checksum=True)['checksum_status'], 'verified')
+        self.assertEqual(packet_checksum((0xa00c, 0xac7d, 0x30a0, 0x30e0)), 0x01)
+        for mask, error in ((1, 'Packet Checksum mismatch'), (0x100, 'TRU status zero')):
+            mutated = bytearray(GOLDEN)
+            index = len(mutated) - 2 + bool(mask >> 8)
+            mutated[index] ^= mask & 255 or mask >> 8
+            record, = records(io.BytesIO(mutated))
+            with self.assertRaisesRegex(FormatError, error):
+                decode(record, verify_checksum=True)
 
     def test_address_boundaries(self):
         for gta in range(12):

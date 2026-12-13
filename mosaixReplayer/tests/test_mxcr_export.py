@@ -23,13 +23,16 @@ class MxcrExportTests(unittest.TestCase):
                              (window % 256, window % 65536, window % 256))
             self.assertEqual(len(raw), 30)
 
-    def test_multi_region_body_and_checksum_gate(self):
+    def test_multi_region_hit_roundtrip(self):
         hits = [(155, 443), (75, 12), (76, 1), (37, 168), (38, 0)]
         body = hit_body(5, 8, hits)
         self.assertEqual(body, [0xa00c, 0xac08, 0x2a25, 0xad08, 0,
                                 (12 << 6) | 37, 0xae08, 64, 0xaf08, (443 << 6) | 39])
-        with self.assertRaisesRegex(ValueError, 'No verified Packet Checksum'):
-            data_record(5, 8, 0, hits, self.profile)
+        record, = records(io.BytesIO(data_record(5, 8, 0, hits, self.profile)))
+        result = decode(record, verify_checksum=True)
+        self.assertEqual((result['gta'], result['window16']), (5, 8))
+        self.assertEqual(result['pixels'], [(0, 37, 168), (1, 38, 0), (1, 75, 12),
+                                            (2, 76, 1), (3, 155, 443)])
         with self.assertRaisesRegex(ValueError, 'Duplicate'):
             hit_body(5, 8, [(1, 1), (1, 1)])
 

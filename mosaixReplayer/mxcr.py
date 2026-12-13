@@ -106,6 +106,15 @@ def uta_to_gta(unit, tile, side):
     return 6 * side + 3 * unit + tile
 
 
+def packet_checksum(body_words):
+    """Compute the Run 540 hit checksum for a packet with TRU status zero."""
+    combined = 0
+    for word in body_words:
+        combined ^= word
+    pairs = combined ^ (combined >> 1)
+    return sum(((pairs >> (2 * bit)) & 1) << bit for bit in range(8))
+
+
 def decode_payload(words):
     if len(words) == 1 and words[0] & 0xf000 == 0xe000:
         return dict(kind='empty', window8=words[0] & 255, tru_status=(words[0] >> 8) & 15,
@@ -145,7 +154,7 @@ def decode_payload(words):
                 checksum_status='not_checked')
 
 
-def decode(record):
+def decode(record, *, verify_checksum=False):
     try:
         data = decode_payload(record.words)
         window = record.info_raw & 0xffff
@@ -154,6 +163,12 @@ def decode(record):
                 or data.get('gta', record.tile_raw) != record.tile_raw
                 or data['window8'] != (window & 255)):
             raise ValueError('wrapper and payload disagree')
+        if verify_checksum and data['kind'] == 'hit':
+            if data['tru_status'] != 0:
+                raise ValueError('Packet Checksum verification requires TRU status zero')
+            if data['checksum'] != packet_checksum(record.words[:-1]):
+                raise ValueError('Packet Checksum mismatch')
+            data['checksum_status'] = 'verified'
     except ValueError as error:
         raise FormatError(record.offset, str(error), kind=1) from error
     return dict(data, gta=record.tile_raw, uta=gta_to_uta(record.tile_raw), window16=window)
@@ -163,6 +178,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('input', type=Path)
     parser.add_argument('--pixel-limit', type=int, default=100)
+    parser.add_argument('--verify-checksum', action='store_true')
     args = parser.parse_args()
     if args.pixel_limit < 0:
         parser.error('--pixel-limit must be nonnegative')
@@ -172,7 +188,7 @@ def main():
             count = empty = pixel_count = 0
             pixels = []
             for record in records(stream):
-                packet = decode(record)
+                packet = decode(record, verify_checksum=args.verify_checksum)
                 count += 1
                 empty += packet['kind'] == 'empty'
                 hits = packet['pixels']
@@ -183,7 +199,9 @@ def main():
                                   json_bytes=len(header.json_bytes), extension_bytes=len(header.extension),
                                   json_crc32=zlib.crc32(header.json_bytes), uuid=str(UUID(bytes=header.uuid_raw)),
                                   timestamp_raw=header.timestamp_raw, records=count, empty=empty,
-                                  hit_packets=count-empty, pixel_count=pixel_count, pixels=pixels, checksum_status='not_checked',
+                                  hit_packets=count-empty, pixel_count=pixel_count, pixels=pixels,
+                                  checksum_status=('verified' if count > empty else 'not_applicable')
+                                  if args.verify_checksum else 'not_checked',
                                   stop_offset=stream.tell(), stop_reason='eof_at_record_boundary',
                                   hardware_readout_complete='unknown'), indent=2))
     except (OSError, ValueError) as error:

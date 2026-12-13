@@ -17,7 +17,7 @@ from simulation.timeframe_response import EMITTED, SIGNAL_COLUMNS, WINDOW_COLUMN
 from simulation.timeframe_root import read_columns, read_timeframes
 from simulation.timeframe_timing import TimingPlan
 
-from .mxcr import DATA_HEADER, FILE_HEADER, REGION_BOUNDS, gta_to_uta
+from .mxcr import DATA_HEADER, FILE_HEADER, REGION_BOUNDS, gta_to_uta, packet_checksum
 
 PROFILE = 'mosaix-mxcr-simulation-v1'
 
@@ -40,18 +40,13 @@ def hit_body(gta, window, pixels):
     return body
 
 
-def data_record(gta, window, seq, pixels, profile, checksum=None):
+def data_record(gta, window, seq, pixels, profile):
     gta_to_uta(gta)
     if pixels:
         body = hit_body(gta, window, pixels)
         if len(body) >= 65535:
             raise ValueError('Hit packet exceeds the DATA word-count field')
-        if checksum is None:
-            raise ValueError('No verified Packet Checksum codec for new hit DATA')
-        check = checksum(tuple(body), 0)
-        if type(check) is not int or not 0 <= check <= 255:
-            raise ValueError('Invalid Packet Checksum result')
-        words = [*body, 0xb000 | check]
+        words = [*body, 0xb000 | packet_checksum(body)]
     else:
         words = [0xe000 | (window & 255)]
     return DATA_HEADER.pack(1, len(words), (profile['info_high'] << 16) | (window & 65535),
@@ -126,9 +121,8 @@ def export(input_path, timing_path, profile_path, output):
         db.execute('CREATE TABLE hits (layer, window, start, end, tile, col, row, '
                    'PRIMARY KEY(layer,window,tile,col,row)) WITHOUT ROWID')
         collect_hits(db, read_columns(input_path, WINDOW_COLUMNS | SIGNAL_COLUMNS), slots)
-        # The CLI has no independently verified chip checksum implementation.
-        if db.execute('SELECT 1 FROM hits LIMIT 1').fetchone() is not None:
-            raise ValueError('No verified Packet Checksum codec for new hit DATA')
+        expected_pixels, = db.execute('SELECT COUNT(*) FROM hits').fetchone()
+        written_pixels = 0
         for layer, spec in enumerate(profile['layers']):
             source = f'layer{layer}'
             clock = next(item for item in timing['sensors'] if item['source_id'] == source)
@@ -161,7 +155,9 @@ def export(input_path, timing_path, profile_path, output):
                             raise ValueError('Signal window does not match timing profile')
                         pixels.setdefault(tile, []).append((col, row))
                     for logical, gta in enumerate(spec['logical_tile_to_gta']):
-                        put(data_record(gta, window.index, sequence, pixels.get(logical), profile), when)
+                        tile_pixels = pixels.get(logical, ())
+                        put(data_record(gta, window.index, sequence, tile_pixels, profile), when)
+                        written_pixels += len(tile_pixels)
                         sequence += 1
                 size = stream.tell()
             target = output / f'{source}.mxcr'
@@ -169,6 +165,8 @@ def export(input_path, timing_path, profile_path, output):
             entries.append(dict(layer=layer, chip=spec['chip'], file=target.name, bytes=size,
                                 records=sequence, sha256=digest(temp_file),
                                 index=str(index.relative_to(output)), index_sha256=digest(index)))
+        if written_pixels != expected_pixels:
+            raise ValueError('Some emitted pixels were outside the exported complete windows')
     for temp_file, target in completed:
         temp_file.rename(target)
     write_json(output / 'manifest.json', dict(schema=PROFILE, sources=entries,

@@ -32,11 +32,35 @@ against Region widths 38/38/40/40 and rows 0–443.
 
 Parsing stops with the failing offset at an unknown kind or incomplete
 record. Record-boundary EOF confirms the end of the supplied bytes.
-Packet Checksum bytes are retained as `not_checked`. The high info bits,
+Packet Checksum bytes are retained as `not_checked` by default.
+`--verify-checksum` checks hit packets in the empirical Run 540 profile and
+rejects nonzero TRU status, which was outside the measured checksum sample.
+The high info bits,
 field, sequence scope, non-DATA wrappers, hardware mapping and hardware
 readout completion remain unverified. The test fixture in
 `tests/test_mxcr.py` reconstructs the fixed byte example from the handoff.
 Measured files and extraction receipts are local under ignored `result/`.
+
+## Packet Checksum in the measured profile
+
+The low eight bits of the tile trailer hold the Packet Checksum. The
+[SVT Fiber Aggregation word table, slide 6](https://indico.bnl.gov/event/30532/contributions/118678/attachments/67569/116116/20260121_MVTX_Fiber_Aggregation.pdf#page=6)
+identifies the field. The calculation below was established by comparing
+against measured packets.
+
+For packets with TRU status zero, XOR the 16-bit tile header, every Region
+header and every pixel word. Checksum bit `i` is the XOR of bits `2i` and
+`2i+1` in that accumulator, with `i` from 0 through 7. The tile trailer and
+the MXCR wrapper are excluded. The accumulator starts at zero for each
+packet. The resulting byte matched all 929 hit packets (1,111 pixels),
+including eight multi-Region packets, in the 480,072-record Run 540 DATA
+prefix. This rule also reproduces the supplied fixed examples `0x75` and
+`0x01`. Nonzero TRU status and other acquisition profiles remain unverified.
+
+```bash
+python3 -B -m mosaixReplayer.mxcr result/mxcr_run540_benchmark_02/sample.mxcr \
+  --verify-checksum --pixel-limit 0
+```
 
 ## FileSink pilot
 
@@ -126,10 +150,13 @@ equality describe storage, while chip readout completion remains unknown.
 ## ROOT-derived DATA export
 
 ```bash
-r=result/mosaix_chain_01/response
+r=result/mosaix_chain_01/short-response
+out=result/mxcr_hit_validation_NEW
 bash environment/run.sh python3 -B -m mosaixReplayer.mxcr_export \
   --input "$r/digitized_timeframes.root" --timing "$r/timing_config.json" \
-  --profile mosaixReplayer/configs/mxcr_simulation.json --output result/mxcr_sim_empty_NEW
+  --profile mosaixReplayer/configs/mxcr_simulation.json --output "$out"
+bash environment/run.sh python3 -B -m validation.check_mxcr_root_export \
+  "$r/digitized_timeframes.root" "$r/timing_config.json" mosaixReplayer/configs/mxcr_simulation.json "$out"
 ```
 
 Inputs are MOSAIX window response ROOT and its exact timing snapshot. The exporter
@@ -148,18 +175,38 @@ time, and supports `--speed` for indexed playback.
 
 The all-empty ROOT produced 2,400 empty records for layer 0 and 2,388 for each
 other layer, matching complete windows after partial endpoints were excluded.
-The existing hit-bearing ROOT was rejected before any finalized .mxcr or
-success manifest. The hit-body builder groups integrated pixels by Region,
-including multiple pixels per tile and different Regions. A verified chip
-Packet Checksum implementation is still required to enable hit-file export.
+For hit-bearing ROOT, the exporter groups integrated pixels by tile and
+Region and writes each packet with the empirically verified checksum. It
+writes an empty DATA record for each tile without an emitted signal.
+The comparison command verifies the checksum, layer metadata, tile coverage,
+finite counters, emitted ROOT pixel coordinates, and empty tiles and windows.
 The existing periodic-trigger model and independent clocks remain in place;
 this DATA export emits no unsupported TRIGGER, HEARTBEAT, status or board
 records. Simulation tile orientation and the produced metadata have no
 independent hardware compatibility verification yet.
 
+### Hit-bearing ROOT validation
+
+The short response ROOT produced 13 hit packets with 13 pixels across all
+six layers. For a multi-pixel case, the same Geant4 transport ROOT was composed
+with five entries (`3, 5, 20, 4, 24`) arriving together at 1,010,000,000 ps
+within a run of five 1 ms TFs, then processed with the standard MOSAIX window
+response and timing profiles. The six output files matched all 30 emitted
+ROOT pixels by layer, tile, row, column and physical window. Each layer had
+two multi-hit, multi-Region packets. Across 1,195 complete layer windows,
+1,189 had no hits. Across 14,340 tile DATA records, 14,328 were empty. Strict
+checksum verification passed for every generated hit packet.
+
+Local files are in `result/mxcr_hit_validation_01/multi-export/`. The
+inputs and receipts in the parent directory include `multi-arrival.json`,
+`multi-response/digitized_timeframes.root`, `root-multi-comparison.json`
+and `run540-checksum.json`. This validates the simulation profile against
+ROOT content and the checksum against measured data. Real hardware mapping,
+other TRU status values and full hardware interoperability remain unverified.
+
 ## Local verification checkpoints
 
-The pinned EIC Docker Replay suite passed 41 tests. The measured DATA prefix
+The pinned EIC Docker Replay suite passed 42 tests. The measured DATA prefix
 was decoded on macOS and in the pinned EIC Docker image. Independently, one and six loopback PULL test clients received all
 150,651 bytes per source in order, verified against the measured SHA-256.
 These PULL clients were test harnesses. The sender was unpaced, with 64 KiB
@@ -236,8 +283,8 @@ byte for byte after restoration. The inputs held 2,400 empty records on layer
 0 and 2,388 on each other layer, for 14,340 records and 433,494 MXCR body
 bytes. The export and sink receipts are in ignored `result/mxcr_sim_empty_02/`
 and `result/mxcr_filesink_root_empty_02/`. This validates the generated empty
-data path through the pinned sink while hit-bearing export still requires the
-verified chip checksum.
+data path through the pinned sink. The hit-bearing export above was checked
+by file readback.
 
 The Docker runner accepts an optional fourth argument, replay speed. The
 speed check used the six ROOT-derived empty files with a private test index
