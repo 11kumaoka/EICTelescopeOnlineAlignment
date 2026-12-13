@@ -159,7 +159,7 @@ independent hardware compatibility verification yet.
 
 ## Local verification checkpoints
 
-The pinned EIC Docker Replay suite passed 40 tests. The measured DATA prefix
+The pinned EIC Docker Replay suite passed 41 tests. The measured DATA prefix
 was decoded on macOS and in the pinned EIC Docker image. Independently, one and six loopback PULL test clients received all
 150,651 bytes per source in order, verified against the measured SHA-256.
 These PULL clients were test harnesses. The sender was unpaced, with 64 KiB
@@ -172,9 +172,41 @@ both caused a send timeout with HWM 1. A longer 100,000-record measured
 prefix (3,001,755 bytes) was extracted and independently scanned for the
 FileSink benchmark.
 
-The fixed EIC Docker image has Python and ZeroMQ. FileSink is supplied by
-the separately built sandbox runtime. The capture and restoration recipes
-document the target interface; successful FileSink runs require the separate
-runtime and receipts. The measured prefix and generated six-layer empty
-sample are under ignored `result/mxcr_run540_prefix_01/` and
-`result/mxcr_sim_empty_01/`, respectively.
+### Real FileSink results
+
+The standalone linux/arm64 FileSink image was built from the pinned sandbox
+revisions above. Its local image ID was
+`sha256:6f78962e35648a886596abd380dbe01a4f3006b5dcb79d4e0ba6004c25c4625c`.
+The linux/amd64 sender used the pinned EIC Docker image in the shared loopback
+namespace, unpaced, with 64 KiB chunks and a send HWM of 8. All restored measured
+files were independently compared byte for byte to their input and to the
+body of the corresponding FileSink envelope. FileSink logged graceful STOP
+after the complete body had arrived.
+
+| Measured input | Sources | Records per source | Total MXCR body bytes | READY to drain | Slowest sender enqueue loop |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Run 540 prefix | 1 | 5,000 | 150,651 | 7.419 s | 15.13 ms |
+| Run 540 prefix | 6 | 5,000 | 903,906 | 2.560 s | 5.89 ms |
+| Run 540 longer prefix | 6 | 100,000 | 18,010,530 | 4.692 s | 100.55 ms |
+
+Each short-prefix copy matched the SHA-256 above. Each longer-prefix copy
+matched `fce9ca4b89202d94679d627299cc371a3860613064b7b2cdd78f51d126a05108`.
+READY-to-drain time includes sender container startup and DATA validation.
+The longer-prefix run averaged 3.84 MB/s over that interval. Enqueue time
+measures only the sender loop. These are short local tests of a single
+measured stream duplicated across six channels. Sustained rate, physical
+six-layer synchronization and receiver latency are outside these measurements.
+
+The ROOT-generated test used six distinct empty MXCR files and their
+exported sender schedules. All six passed structural DATA validation, ran
+through the real FileSink instances, and matched the original generated files
+byte for byte after restoration. The inputs held 2,400 empty records on layer
+0 and 2,388 on each other layer, for 14,340 records and 433,494 MXCR body
+bytes. The export and sink receipts are in ignored `result/mxcr_sim_empty_02/`
+and `result/mxcr_filesink_root_empty_02/`. This validates the generated empty
+data path through the pinned sink while hit-bearing export still requires the
+verified chip checksum.
+
+Build and capture logs and receipts are retained under ignored
+`result/mxcr_run540_prefix_01/`, `result/mxcr_filesink_one_01/`,
+`result/mxcr_filesink_six_01/`, and `result/mxcr_filesink_benchmark_01/`.

@@ -1,8 +1,13 @@
 import io
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
 from mosaixReplayer.mxcr import decode, decode_payload, records
-from mosaixReplayer.mxcr_export import data_record, hit_body
+from mosaixReplayer.mxcr_export import MOSAIX_OBSERVATION_SCHEMA, data_record, digest, export, hit_body
+from mosaixReplayer.mxcr_filesink import scheduled_ranges
 
 
 class MxcrExportTests(unittest.TestCase):
@@ -27,3 +32,31 @@ class MxcrExportTests(unittest.TestCase):
             data_record(5, 8, 0, hits, self.profile)
         with self.assertRaisesRegex(ValueError, 'Duplicate'):
             hit_body(5, 8, [(1, 1), (1, 1)])
+
+    def test_empty_export_schedule_is_readable_by_sender(self):
+        repo = Path(__file__).resolve().parents[2]
+        timing = repo / 'simulation/config/mosaix_timeframe_timing_assumed.json'
+        profile = repo / 'mosaixReplayer/configs/mxcr_simulation.json'
+        metadata = {
+            'response': {
+                'profile': MOSAIX_OBSERVATION_SCHEMA,
+                'timing_configuration_sha256': digest(timing),
+            },
+            'geometry': {'sha256': 'test'},
+            'run_duration_ps': 100_000_000,
+        }
+        with TemporaryDirectory() as temp, patch(
+                'mosaixReplayer.mxcr_export.read_timeframes', return_value=(metadata, ())), patch(
+                'mosaixReplayer.mxcr_export.read_columns', return_value=()):
+            source = Path(temp) / 'input.root'
+            source.touch()
+            output = Path(temp) / 'export'
+            export(source, timing, profile, output)
+            sources = json.loads((output / 'manifest.json').read_text())['sources']
+            self.assertEqual(len(sources), 6)
+            for row in sources:
+                row['index'] = output / row['index']
+                ranges = list(scheduled_ranges(row, row['bytes']))
+                self.assertEqual(len(ranges), row['records'] + 1)
+                self.assertEqual(ranges[0][0], 0)
+                self.assertGreater(ranges[-1][0], 0)

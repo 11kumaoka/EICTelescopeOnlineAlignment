@@ -136,8 +136,8 @@ def export(input_path, timing_path, profile_path, output):
             index = schedule / f'{source}.jsonl'
             with temp_file.open('xb') as stream, index.open('x') as index_stream:
                 def put(payload, when):
-                    index_stream.write(json.dumps(dict(offset=stream.tell(), length=len(payload),
-                                                       scheduled_ps=when)) + '\\n')
+                    print(json.dumps(dict(offset=stream.tell(), length=len(payload),
+                                          scheduled_ps=when)), file=index_stream)
                     stream.write(payload)
 
                 put(header(dict(schema='mxcr-metadata-v1', data_record_flags_version=1,
