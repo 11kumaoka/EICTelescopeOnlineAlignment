@@ -46,6 +46,8 @@ def simulation_geometry(source, destination):
 PARTICLE_PDGS = {'e-': 11, 'e+': -11, 'mu-': 13, 'mu+': -13,
                  'pi+': 211, 'pi-': -211, 'proton': 2212, 'neutron': 2112,
                  'gamma': 22}
+GUN_OPTIONS = ('particle', 'energy_gev', 'position_mm', 'direction',
+               'vertex_sigma_mm', 'theta_range_rad', 'phi_range_rad')
 
 
 def gun_configuration(beam='pencil', particle='e-', energy_gev=1.,
@@ -152,11 +154,15 @@ def software_snapshot(build):
             'npsim_version_note': 'The executable and npsim.py SHA identify the installed implementation; inspect its recorded source for its declared version.'}
 
 
-def inspect_simulation(path, expected, gun=None):
+def inspect_simulation(path, expected, gun=None, *, generated_primaries=None,
+                       expected_primary_time_ns=None,
+                       hit_collections=('SiMAPSHits', 'MPGDHits', 'ACLGADHits')):
     """Read real MC vertices and detector hits after transport, for QA only."""
     import ROOT  # Load the pinned EDM dictionaries before opening podio frames.
     from podio import reading
-    gun = gun_configuration() if gun is None else gun
+    generated = iter(generated_primaries) if generated_primaries is not None else None
+    if generated is None and gun is None:
+        gun = gun_configuration()
     events = []
     for frame in reading.get_reader(str(path)).get('events'):
         event = {'primaries': [], 'hits': {}}
@@ -164,10 +170,13 @@ def inspect_simulation(path, expected, gun=None):
             if particle.getGeneratorStatus() != 1:
                 continue
             v = particle.getVertex(); p = particle.getMomentum()
-            event['primaries'].append({'pdg': int(particle.getPDG()),
+            primary_record = {'pdg': int(particle.getPDG()),
                 'vertex_mm': [float(v.x), float(v.y), float(v.z)],
-                'momentum_GeV': [float(p.x), float(p.y), float(p.z)]})
-        for name in ('SiMAPSHits', 'MPGDHits', 'ACLGADHits'):
+                'momentum_GeV': [float(p.x), float(p.y), float(p.z)]}
+            if expected_primary_time_ns is not None:
+                primary_record['time_ns'] = float(particle.getTime())
+            event['primaries'].append(primary_record)
+        for name in hit_collections:
             hits = []
             for hit in frame.get(name):
                 p = hit.getPosition()
@@ -176,37 +185,90 @@ def inspect_simulation(path, expected, gun=None):
                     'energy_deposit_GeV': float(hit.getEDep()),
                     'time_ns': float(hit.getTime())})
             event['hits'][name] = hits
-        if len(event['primaries']) != 1 or event['primaries'][0]['pdg'] != gun['pdg']:
-            raise RuntimeError('Expected one primary of the declared gun particle per event')
-        for axis, sigma in enumerate(gun['vertex_sigma_mm']):
-            if sigma == 0 and abs(event['primaries'][0]['vertex_mm'][axis] - gun['position_mm'][axis]) > 1e-9:
-                raise RuntimeError('Unexpected unsmeared primary vertex coordinate')
+        if len(events) >= expected:
+            raise RuntimeError('Geant4 event count differs from the requested count')
+        if generated is None:
+            if len(event['primaries']) != 1 or event['primaries'][0]['pdg'] != gun['pdg']:
+                raise RuntimeError('Expected one primary of the declared gun particle per event')
+            for axis, sigma in enumerate(gun['vertex_sigma_mm']):
+                if sigma == 0 and abs(event['primaries'][0]['vertex_mm'][axis] - gun['position_mm'][axis]) > 1e-9:
+                    raise RuntimeError('Unexpected unsmeared primary vertex coordinate')
+        else:
+            primary = next(generated, None)
+            if primary is None:
+                raise RuntimeError('Saved beam contains too few primary events')
+            if len(event['primaries']) != 1 or event['primaries'][0]['pdg'] != primary.pdg_id:
+                raise RuntimeError(f'Geant4 event {len(events)}: expected one primary of PDG {primary.pdg_id}')
+            observed = event['primaries'][0]
+            if expected_primary_time_ns is not None and not math.isclose(
+                    observed['time_ns'], expected_primary_time_ns, rel_tol=0., abs_tol=1e-9):
+                raise RuntimeError(f'Geant4 event {len(events)}: unexpected primary time origin')
+            for key, values, abs_tol in (
+                ('vertex_mm', primary.position_mm, 1e-7),
+                ('momentum_GeV', primary.momentum_gev, 1e-8),
+            ):
+                if not all(math.isclose(a, b, rel_tol=2e-7, abs_tol=abs_tol)
+                           for a, b in zip(observed[key], values)):
+                    raise RuntimeError(f'Geant4 event {len(events)}: {key} differs from the generated primary')
+            if any(not math.isfinite(hit['time_ns']) or hit['time_ns'] < 0
+                   for hits in event['hits'].values() for hit in hits):
+                raise RuntimeError(f'Geant4 event {len(events)} has an invalid hit time')
         events.append(event)
     if len(events) != expected:
         raise RuntimeError('Geant4 event count differs from the requested count')
+    if generated is not None and next(generated, None) is not None:
+        raise RuntimeError('Saved beam contains more primary events than the transport output')
     return {'events': len(events), 'event_details': events,
         'sim_hit_counts': {name: sum(len(e['hits'][name]) for e in events)
-                           for name in ('SiMAPSHits', 'MPGDHits', 'ACLGADHits')},
+                           for name in hit_collections},
         'truth_used_for': 'post-transport validation only; never alignment inference'}
 
 
 def simulate(args):
-    from calibration.reconstruction.operations import environment
-    from geometry.operations import geometry_audit
     output = args.output_dir.resolve(); source = args.geometry.resolve()
     build = args.build.resolve()
     if not output.is_relative_to(REPO / 'result') or output == REPO / 'result':
         raise ValueError('Use a new child directory of result/')
-    if args.events <= 0 or not 0 < args.seed < 2**31:
-        raise ValueError('Positive events and a Geant4-compatible positive 31-bit seed required')
+    events = args.events
+    if not 0 < args.seed < 2**31:
+        raise ValueError('Geant4-compatible positive 31-bit seed required')
+    profile_path = getattr(args, 'beam_profile', None)
+    generation_dir = getattr(args, 'generated_beam', None)
+    generation = None
+    profile = None
+    if args.beam == 'profile':
+        if (profile_path is None or generation_dir is not None
+                or any(hasattr(args, key) for key in GUN_OPTIONS)):
+            raise ValueError('Profile mode requires --beam-profile and takes its settings from that file; '
+                             '--generated-beam and gun options are unavailable')
+        from simulation.beam_profile import loads_beam_profile
+        profile_path = profile_path.resolve()
+        profile_bytes = profile_path.read_bytes()
+        profile = loads_beam_profile(profile_bytes)
+    elif args.beam == 'generated':
+        if (generation_dir is None or profile_path is not None
+                or any(hasattr(args, key) for key in GUN_OPTIONS)):
+            raise ValueError('Generated mode requires --generated-beam and uses its saved primaries')
+        from simulation.generate_beam import load_generation
+        generation_dir = generation_dir.resolve()
+        profile, generation, generation_hashes = load_generation(generation_dir)
+        if events is not None and events != generation['events']:
+            raise ValueError('--events must match the saved generation event count')
+        events = generation['events']
+    elif profile_path is not None or generation_dir is not None:
+        raise ValueError('--beam-profile requires --beam profile and --generated-beam requires --beam generated')
+    if type(events) is not int or events <= 0:
+        raise ValueError('Positive event count required')
+
     npsim = shutil.which('npsim')
     if npsim is None:
         raise RuntimeError('Installed npsim is required; no silent ddsim fallback')
-    gun_options = {name: getattr(args, name, default) for name, default in (
-        ('particle', 'e-'), ('energy_gev', 1.), ('position_mm', (249., 0., 0.)),
-        ('direction', (1., 0., 0.)), ('vertex_sigma_mm', None),
-        ('theta_range_rad', None), ('phi_range_rad', None))}
-    gun = gun_configuration(args.beam, **gun_options)
+    from calibration.reconstruction.operations import environment
+    from geometry.operations import geometry_audit
+
+    if profile is None:
+        gun_options = {name: getattr(args, name) for name in GUN_OPTIONS if hasattr(args, name)}
+        gun = gun_configuration(args.beam, **gun_options)
     software = software_snapshot(build)
     output.mkdir(parents=True)
     geometry = output / 'simulation.xml'
@@ -215,16 +277,55 @@ def simulate(args):
     after = geometry_audit(build, output / 'simulation_geometry_audit', geometry)
     if before['sensors'] != after['sensors']:
         raise RuntimeError('Simulation bookkeeping changed physical sensor identity')
-    recipe = {'schema': 'native-npsim-v1', 'particle': gun['particle'], 'energy_GeV': gun['energy_GeV'],
-        'events': args.events, 'seed': args.seed, 'beam': args.beam,
-        'position_mm': gun['position_mm'], 'mean_direction': gun['direction'],
-        'generator': gun, 'generator_arguments': gun_arguments(args.beam, **gun_options), 'software': software,
-        'energy_semantics': 'Value passed unchanged to official gun.energy in GeV; actual MCParticles momenta are recorded in simulation_qa.json',
-        'native_reconstruction_contract': 'Existing fixed 1 GeV electron seed prior; other gun species or energies are simulation-only until separately validated',
-        'vertex_distribution': ('point' if not any(gun['vertex_sigma_mm']) else
-            'Independent Gaussian coordinate smearing with widths recorded in generator.vertex_sigma_mm'),
-        'angular_distribution': ('Fixed direction recorded in generator.direction' if args.beam == 'pencil' else
-            'DDSim independent uniform theta and phi in the recorded generator ranges'),
+    generated = None
+    if profile is None:
+        generator_arguments = gun_arguments(args.beam, **gun_options)
+        recipe = {'schema': 'native-npsim-v1', 'particle': gun['particle'], 'energy_GeV': gun['energy_GeV'],
+            'events': events, 'seed': args.seed, 'beam': args.beam,
+            'position_mm': gun['position_mm'], 'mean_direction': gun['direction'],
+            'generator': gun, 'generator_arguments': generator_arguments, 'software': software,
+            'energy_semantics': 'Value passed unchanged to official gun.energy in GeV; actual MCParticles momenta are recorded in simulation_qa.json',
+            'native_reconstruction_contract': 'Existing fixed 1 GeV electron seed prior; other gun species or energies are simulation-only until separately validated',
+            'vertex_distribution': ('point' if not any(gun['vertex_sigma_mm']) else
+                'Independent Gaussian coordinate smearing with widths recorded in generator.vertex_sigma_mm'),
+            'angular_distribution': ('Fixed direction recorded in generator.direction' if args.beam == 'pencil' else
+                'DDSim independent uniform theta and phi in the recorded generator ranges')}
+    else:
+        from simulation.generate_beam import (GENERATION_FILE, HEPMC_FILE, PROFILE_FILE,
+                                              event_reference, save_beam_payload)
+        from simulation.hepmc3_writer import read_beam_primaries
+        gun = None
+        if generation is None:
+            profile_snapshot, generator_input = save_beam_payload(output, profile_bytes, profile, events)
+        else:
+            for name in (GENERATION_FILE, PROFILE_FILE, HEPMC_FILE):
+                shutil.copyfile(generation_dir / name, output / name)
+                if digest(output / name) != generation_hashes[name]:
+                    raise ValueError(f'Generation file changed while snapshotting: {name}')
+            profile_path = generation_dir / PROFILE_FILE
+            profile_snapshot = output / PROFILE_FILE
+            generator_input = output / HEPMC_FILE
+        generated = read_beam_primaries(generator_input)
+        generator_arguments = ['--inputFiles', str(generator_input), '--hepmc3.useHepMC3', 'true']
+        recipe = {'schema': 'native-npsim-beam-profile-v1', 'particle': profile.particle,
+            'pdg': profile.pdg_id, 'events': events, 'seed': args.seed, 'beam': args.beam,
+            'seed_semantics': 'Geant4 transport uses seed; the independent generator uses generator.seed',
+            'generator': profile.to_mapping(), 'generator_arguments': generator_arguments,
+            'generator_basis_global': {'forward': list(profile.forward_axis),
+                'horizontal': list(profile.horizontal_axis), 'vertical': list(profile.vertical_axis)},
+            'generator_configuration': {'source': str(profile_path), 'snapshot': profile_snapshot.name,
+                'sha256': digest(profile_snapshot)},
+            'generator_input': {'format': 'HepMC3 ASCII', 'path': generator_input.name,
+                'sha256': digest(generator_input)},
+            'event_reference': event_reference(profile),
+            'native_reconstruction_contract': 'Standalone simulation only; the existing digitization producer binding accepts pencil and broad gun runs',
+            'software': software}
+        if generation is not None:
+            recipe['schema'] = 'native-npsim-generated-beam-v1'
+            recipe['saved_generation'] = {'source': str(generation_dir),
+                'manifest': GENERATION_FILE, 'sha256': generation_hashes[GENERATION_FILE]}
+            recipe['transport_source_sha256'] = digest(Path(__file__))
+    recipe.update({
         'synthetic_beam_equivalent': False,
         'source_geometry': {'path': str(source), 'sha256': digest(source)},
         'simulation_geometry_sha256': digest(geometry),
@@ -232,15 +333,18 @@ def simulate(args):
         'physical_sensor_identity_unchanged': True,
         'transport': 'Geant4 FTFP_BERT with installed npsim optical additions; real Air/Silicon',
         'material_map_created': False, 'geometry_activated': False,
-        'npsim': {'path': npsim, 'sha256': digest(Path(npsim).resolve())}}
+        'npsim': {'path': npsim, 'sha256': digest(Path(npsim).resolve())}})
     write_json(output / 'configuration.json', recipe)
     run = stage(output, 'transport'); target = run / 'events.edm4hep.root'
     command = [npsim, '--compactFile', geometry, '--runType', 'batch',
-        '--numberOfEvents', args.events, '--random.seed', args.seed,
+        '--numberOfEvents', events, '--random.seed', args.seed,
         '--physics.list', 'FTFP_BERT',
-        '--outputConfig.forceEDM4HEP', '--outputFile', target] + gun_arguments(args.beam, **gun_options)
+        '--outputConfig.forceEDM4HEP', '--outputFile', target] + generator_arguments
     execute(command, run, env=environment(build))
-    write_json(output / 'simulation_qa.json', inspect_simulation(target, args.events, gun))
+    qa = (inspect_simulation(target, events, gun) if generated is None else
+          inspect_simulation(target, events, generated_primaries=generated,
+                             expected_primary_time_ns=recipe['event_reference']['event_time_ns']))
+    write_json(output / 'simulation_qa.json', qa)
     done(output, passed=True, simulation_sha256=digest(target), geometry_activated=False)
 
 
@@ -250,18 +354,26 @@ def main():
     parser.add_argument('--geometry', type=Path, required=True,
                         help='Actual native radial Truth Geometry XML; never the old endcap XML')
     parser.add_argument('--build', type=Path, required=True)
-    parser.add_argument('--events', type=int, required=True)
+    parser.add_argument('--events', type=int, help='Required unless read from --generated-beam')
     parser.add_argument('--seed', type=int, required=True)
-    parser.add_argument('--beam', choices=('pencil', 'broad'), default='pencil')
-    parser.add_argument('--particle', choices=tuple(PARTICLE_PDGS), default='e-',
+    parser.add_argument('--beam', choices=('pencil', 'broad', 'profile', 'generated'), default='pencil')
+    parser.add_argument('--beam-profile', type=Path, help='Generator JSON required for --beam profile')
+    parser.add_argument('--generated-beam', type=Path, help='Completed beam generation directory for --beam generated')
+    parser.add_argument('--particle', choices=tuple(PARTICLE_PDGS), default=argparse.SUPPRESS,
                         help='Geant4 particle; alternative particles are simulation-only')
-    parser.add_argument('--energy-gev', type=float, default=1., help='Value passed to official gun.energy in GeV')
-    parser.add_argument('--position-mm', type=float, nargs=3, default=(249., 0., 0.))
-    parser.add_argument('--direction', type=float, nargs=3, default=(1., 0., 0.), help='Fixed direction for pencil beam')
-    parser.add_argument('--vertex-sigma-mm', type=float, nargs=3, help='Gaussian widths; defaults to 0/0/0 pencil or 0/12/10 broad')
-    parser.add_argument('--theta-range-rad', type=float, nargs=2, help='Broad recipe: uniform theta endpoints')
-    parser.add_argument('--phi-range-rad', type=float, nargs=2, help='Broad recipe: uniform phi endpoints')
-    simulate(parser.parse_args())
+    parser.add_argument('--energy-gev', type=float, default=argparse.SUPPRESS, help='Value passed to official gun.energy in GeV')
+    parser.add_argument('--position-mm', type=float, nargs=3, default=argparse.SUPPRESS)
+    parser.add_argument('--direction', type=float, nargs=3, default=argparse.SUPPRESS, help='Fixed direction for pencil beam')
+    parser.add_argument('--vertex-sigma-mm', type=float, nargs=3, default=argparse.SUPPRESS,
+                        help='Gaussian widths; defaults to 0/0/0 pencil or 0/12/10 broad')
+    parser.add_argument('--theta-range-rad', type=float, nargs=2, default=argparse.SUPPRESS,
+                        help='Broad recipe: uniform theta endpoints')
+    parser.add_argument('--phi-range-rad', type=float, nargs=2, default=argparse.SUPPRESS,
+                        help='Broad recipe: uniform phi endpoints')
+    args = parser.parse_args()
+    if args.beam != 'generated' and args.events is None:
+        parser.error('the following arguments are required: --events')
+    simulate(args)
 
 
 if __name__ == '__main__':

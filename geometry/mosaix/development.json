@@ -1,0 +1,10 @@
+{
+  "layer_x_mm": [250, 300, 350, 400, 450, 500],
+  "tile_spacing_mm": [4.5, 11],
+  "module_size_mm": [31, 25, 2],
+  "tube_radial_margins_mm": [5, 7],
+  "tube_length_mm": 32,
+  "pixel_pitch_mm": [0.0228, 0.0208],
+  "sensor_thickness_mm": 0.05,
+  "updates": []
+}

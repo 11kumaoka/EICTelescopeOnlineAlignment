@@ -2,27 +2,23 @@
 
 ## Status and scope
 
-Updated 2026-12-12. This directory defines the MOSAIX RAW Replayer boundary on
-`feature/mosaix-raw-replayer` and now includes an executable offline timing
-reference. It models an assumed periodic trigger, independent source clocks,
-finite counters, and explicit timestamp-counter resets.
-
-The reference generates synthetic JSONL for inspecting the timing contract.
-ROOT integration, hardware MXCR encoding, binary sandbox MSRAW compatibility,
-network replay, and measured 1 kHz throughput remain later integration stages.
-See [the timing contract](docs/timing-model.md) for assumptions and the proposed
-Composer/EDM timestamp representation.
+Updated 2026-12-12. The MOSAIX development chain connects saved KEK beam,
+Geant4, Composer, six-layer window response and byte-preserving seven-source
+replay. It uses assumed periodic triggers, independent source clocks and finite
+counters. The hardware codec and mapping remain open. See the
+[run instructions, validation and benchmark](docs/implementation-status.md) and
+the [timing contract](docs/timing-model.md).
 
 ## Run the timing reference
 
-From the repository root, using standard Python 3.10 or later:
+From the repository root (the tests also require pyzmq):
 
 ```bash
 python3 mosaixReplayer/timing_model.py \
   --config mosaixReplayer/configs/timing_assumed.json \
   --out-dir output/mosaix_timing
 
-python3 -m unittest discover -s mosaixReplayer/tests -v
+bash environment/run.sh python3 -B -m unittest discover -s mosaixReplayer/tests -v
 ```
 
 The first command creates a new output directory and refuses an existing one.
@@ -36,8 +32,9 @@ validated hardware configuration.
 The intended workflow is:
 
 1. Compose simulation timeframes and digitize offline.
-2. Encode the digitized observations into one hardware-compatible RAW stream per
-   MOSAIX layer and a separate trigger-board stream.
+2. Eventually encode the continuous-readout observations into one verified
+   hardware-compatible RAW stream per MOSAIX layer and a separate trigger-board
+   stream. The current development profile does not perform this encoding.
 3. Replay the prepared bytes using a common playback scheduler and independent
    source workers, initially through ZeroMQ over TCP.
 4. Record and build DAQ timeframes in a separate application, with an adapter for

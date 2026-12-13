@@ -1,0 +1,11 @@
+{
+  "schema": "simulation-timeframe-arrival-v1",
+  "tf_duration_ps": 1000000000,
+  "tf_count": 5,
+  "allow_reuse": true,
+  "arrival": {
+    "model": "explicit",
+    "times_ps": [999900000, 999999997, 1000100000],
+    "entries": [0, 1, 0]
+  }
+}
