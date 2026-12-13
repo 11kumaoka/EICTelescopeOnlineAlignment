@@ -2,8 +2,8 @@
 # Exercise one or six measured MXCR sources through the pinned FileSink runtime.
 set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
-if [[ $# != 3 || ( $2 != one && $2 != six ) || $3 != result/* ]]; then
-  echo 'Usage: run_mxcr_filesink_docker.sh FILESINK_IMAGE one|six result/NEW_DIR' >&2
+if [[ $# != 3 || $3 != result/* ]]; then
+  echo 'Usage: run_mxcr_filesink_docker.sh FILESINK_IMAGE one|six|CONFIG.json result/NEW_DIR' >&2
   exit 2
 fi
 image=$1
@@ -11,7 +11,12 @@ mode=$2
 out=$3
 cd "$repo"
 test ! -e "$out"
-cfg="mosaixReplayer/configs/mxcr_run540_${mode}.json"
+case "$mode" in
+  one|six) cfg="mosaixReplayer/configs/mxcr_run540_${mode}.json" ;;
+  *.json) cfg=$mode ;;
+  *) echo 'Expected one, six or a source JSON config' >&2; exit 2 ;;
+esac
+test -f "$cfg"
 sender_image=${TESTBENCH_IMAGE:-eicweb/eic_xl@sha256:67c914295a92396040c3051360d70786df9c1ee8458264ad0b83cd1a8ccf3d05}
 container=$(docker run -d -v "$repo:/work" -w /work --entrypoint /opt/conda/bin/python   "$image" -B -m mosaixReplayer.mxcr_filesink capture "$cfg" "$out"   --binary /opt/nestdaq/bin/FileSink --timeout 60)
 trap 'docker rm -f "$container" >/dev/null 2>&1 || true' EXIT

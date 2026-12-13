@@ -82,7 +82,9 @@ bash validation/run_mxcr_filesink_docker.sh local/mosaix-filesink:native one res
 bash validation/run_mxcr_filesink_docker.sh local/mosaix-filesink:native six result/mxcr_filesink_six_NEW
 ```
 
-Use the six-source config and a fresh output for the fan-out check. The capture
+Use the six-source config and a fresh output for the fan-out check. For a
+longer measured prefix, pass a custom source JSON in place of one or six.
+Paths within the JSON are resolved beside that file. The capture
 command waits for FileSink to create each 304-byte header before declaring
 READY. The sender waits for writable PUSH peers and sends the full file in
 single-part messages, including the original header and JSON. Chunks can split
@@ -143,7 +145,11 @@ These PULL clients were test harnesses. The sender was unpaced, with 64 KiB
 messages and HWM 8. End-to-end harness time, including the sender's DATA scan,
 was 0.254 s for one source and 1.368 s for six; the slowest send loop took
 4.5 and 24 ms respectively. These small-prefix diagnostics do not measure
-sustained rate or FileSink performance.
+sustained rate or FileSink performance. In separate fixed-container PULL
+checks, a stalled receiver and a receiver disconnect after the first message
+both caused a send timeout with HWM 1. A longer 100,000-record measured
+prefix (3,001,755 bytes) was extracted and independently scanned for the
+FileSink benchmark.
 
 The fixed EIC Docker image has Python and ZeroMQ. FileSink is supplied by
 the separately built sandbox runtime. The capture and restoration recipes
