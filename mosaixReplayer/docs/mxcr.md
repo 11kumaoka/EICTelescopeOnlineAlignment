@@ -239,6 +239,15 @@ and `result/mxcr_filesink_root_empty_02/`. This validates the generated empty
 data path through the pinned sink while hit-bearing export still requires the
 verified chip checksum.
 
+The Docker runner accepts an optional fourth argument, replay speed. The
+speed check used the six ROOT-derived empty files with a private test index
+whose timestamps were scaled from 5 ms to a 1 s schedule. At 0.5× and 2×,
+the slowest sender elapsed times were 2.013 s and 0.517 s respectively.
+Both trials recovered all six original MXCR files byte for byte. Local
+inputs and receipts are in `result/mxcr_speed_fixture_01/`,
+`result/mxcr_filesink_speed_slow_01/`, and
+`result/mxcr_filesink_speed_fast_01/`.
+
 Build and capture logs and receipts are retained under ignored
 `result/mxcr_run540_prefix_01/`, `result/mxcr_filesink_one_01/`,
 `result/mxcr_filesink_six_01/`, and `result/mxcr_filesink_benchmark_01/`.

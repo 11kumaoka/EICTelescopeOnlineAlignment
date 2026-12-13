@@ -2,13 +2,14 @@
 # Exercise one or six measured MXCR sources through the pinned FileSink runtime.
 set -euo pipefail
 repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
-if [[ $# != 3 || $3 != result/* ]]; then
-  echo 'Usage: run_mxcr_filesink_docker.sh FILESINK_IMAGE one|six|CONFIG.json result/NEW_DIR' >&2
+if [[ ( $# != 3 && $# != 4 ) || $3 != result/* ]]; then
+  echo 'Usage: run_mxcr_filesink_docker.sh FILESINK_IMAGE one|six|CONFIG.json result/NEW_DIR [SPEED]' >&2
   exit 2
 fi
 image=$1
 mode=$2
 out=$3
+speed=${4:-1}
 cd "$repo"
 test ! -e "$out"
 case "$mode" in
@@ -28,7 +29,7 @@ while [[ ! -f "$out/ready" ]]; do
   fi
   sleep 0.1
 done
-docker run --rm --network "container:$container" --platform "${TESTBENCH_PLATFORM:-linux/amd64}"   -v "$repo:/work" -w /work "$sender_image"   bash -lc 'exec python3 -B -m mosaixReplayer.mxcr_filesink send "$1" --data-only' pilot "$cfg"   > "$out/send.json"
+docker run --rm --network "container:$container" --platform "${TESTBENCH_PLATFORM:-linux/amd64}"   -v "$repo:/work" -w /work "$sender_image"   bash -lc 'exec python3 -B -m mosaixReplayer.mxcr_filesink send "$1" --data-only --speed "$2"' pilot "$cfg" "$speed"   > "$out/send.json"
 test "$(docker wait "$container")" = 0
 test -f "$out/receipt.json"
 cat "$out/receipt.json"
