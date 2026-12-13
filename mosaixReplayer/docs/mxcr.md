@@ -74,6 +74,27 @@ wait "$sink"
 cmp result/mxcr_run540_prefix_01/sample.mxcr "$out/layer0.mxcr"
 ```
 
+To reproduce the standalone FileSink image, use the pinned test-beam-sandbox
+checkout. Build the sandbox base, then use the upstream NestDAQ Dockerfile
+through its FileSink build step. This uses the upstream FileSink and FairMQ
+sources and omits the session and GUI image layers.
+
+```bash
+git clone https://github.com/BongHwi/test-beam-sandbox.git
+cd test-beam-sandbox
+git checkout --detach 319c599c406967ad348dfb684796345a29ea15ba
+source scripts/lib/native_arch.sh
+base=local/mosaix-replay-validation-base:native
+docker build --platform "$NATIVE_PLATFORM" --target full \
+  --build-arg "ROOT_IMAGE=$NATIVE_ROOT_IMAGE" --build-arg "TARGETARCH=$NATIVE_ARCH" \
+  -f docker/base/Dockerfile -t "$base" .
+awk '/^RUN .*build.sh filesink / {print; exit} {print}' docker/nestdaq/Dockerfile |
+  docker build --platform "$NATIVE_PLATFORM" --build-arg "BASE_IMAGE=$base" \
+    --build-arg "TARGETARCH=$NATIVE_ARCH" -f - -t local/mosaix-filesink:native .
+```
+
+Return to this repository before running the pilot.
+
 For an image that contains the pinned FileSink build, the repository also supplies
 a Docker runner that starts the sink and sender in the same network namespace:
 
