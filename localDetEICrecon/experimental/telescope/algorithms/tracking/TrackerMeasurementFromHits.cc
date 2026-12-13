@@ -120,6 +120,11 @@ void TrackerMeasurementFromHits::init() {
 }
 
 void TrackerMeasurementFromHits::process(const Input& input, const Output& output) const {
+  process(input, output, m_acts_context->getActsGeometryContext());
+}
+
+void TrackerMeasurementFromHits::process(const Input& input, const Output& output,
+                     const Acts::GeometryContext& gctx) const {
   const auto [trk_hits] = input;
   auto [meas2Ds]        = output;
 
@@ -127,7 +132,6 @@ void TrackerMeasurementFromHits::process(const Input& input, const Output& outpu
   constexpr double mm_conv = mm_acts / dd4hep::mm; // = 1/0.1
 
   // Get run-scoped geometry context from service
-  const auto& gctx = m_acts_context->getActsGeometryContext();
 
   // output collections
   auto const& surfaceMap = m_acts_context->surfaceMap();

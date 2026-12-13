@@ -87,7 +87,7 @@ public:
     }
     const auto index =
         static_cast<std::size_t>(eventNumber - kFirstEventNumber);
-    const auto* context = event->GetSingle<telescope::EventAlignmentContext>();
+    const auto* context = event->GetSingle<telescope::EventAlignmentContext>("TelescopeAlignment");
     const auto version = index < kAlignmentBoundary ? 0U : 1U;
     if (!context || context->sequence != index || context->version != version) {
       throw std::runtime_error("Alignment context differs from the input assignment");

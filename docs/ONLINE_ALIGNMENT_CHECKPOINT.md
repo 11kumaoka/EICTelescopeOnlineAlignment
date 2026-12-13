@@ -91,3 +91,64 @@ bash environment/run.sh bash -c 'export LD_LIBRARY_PATH="/work/$1:$LD_LIBRARY_PA
 ZeroMQ Source に補正サービスを注入した場合、DATA を JEvent に変換する受付処理で wire sequence を使って Assignment を固定する。JEvent がその snapshot を所有する。AlignmentContextFactory は要求された事象の Assignment を読み、同じ snapshot を GeometryContext に保持する。今回の Source は1 DATAを1 JEventに変換する。通常の plugin generator は補正サービスを注入しない。
 
 固定ランタイムの単一・4 worker の Source 試験では、合成の64 DATA を sequence 32 で version 0 から 1 へ切り替えた。各事象の sequence、版、GeometryContext 内の補正値を確認し、既存の identity・payload・EOS の検証も維持した。ログは `result/online_alignment_jana_20261214/{build,ctest}.log`。実 SVT 再構成への context 伝播と同一 EICrecon PID の ROOT 比較は未実装。
+
+## 実 EICrecon への接続
+
+固定 EICrecon revision `195966d41899800eaeca6fbafd63cd53735e6543` の
+`ActsGeometryProvider.cc` に
+`localDetEICrecon/experimental/telescope/upstream_support/eicrecon/aligned-detector-element.patch`
+を適用する。今回の分離 build では `git archive` で展開したソースに
+`patch -p1` を適用し、固定イメージ内の CMake に
+`-DCMAKE_CXX_FLAGS=-I/work/localDetEICrecon/experimental/telescope/alignment`
+を渡して `algorithms_tracking_library` をビルドした。既存の EICrecon
+インストールは保持した。起動時は、固定イメージの組み込み RPATH に先立って
+この同一 ABI のライブラリを明示的にロードするため、起動プロセスに
+`LD_PRELOAD` で分離 build の `libalgorithms_tracking.so` を指定する。
+
+実行は通常の `eicrecon` CLI と `TelescopeStreaming`、`TelescopeTracking`、
+`TelescopeMille` プラグインを使う。入力 URL は `telescope-zmq-ack:` の
+既存形式。SVT の既知 Global Y 切替を有効にするパラメーターは次のとおり。
+
+```text
+-PTelescopeTracking:channelInput=true
+-PTelescopeTracking:eventAlignment=true
+-Ptelescope_zmq_source:alignment_volume=272631839
+-Ptelescope_zmq_source:alignment_first_sequence=4
+-Ptelescope_zmq_source:alignment_global_y_mm=0.15
+```
+
+volume は起動時に実 geometry で解決される。補正版 0 は起動 XML を参照し、
+指定 sequence 以降は補正版 1 を割り当てる。出力される hit は公式の RawHit
+復号を経由し、位置を snapshot の ACTS 要素で変換する。seed はこの hit を
+使い、measurement、CKF、Mille の伝播・微分と監査には同じ事象の context
+を渡す。補正版と sequence は audit と Mille report に記録する。
+切替試験の Mille binary は診断用の file 出力で、Pede batch には使わない。
+今回の接続対象は SVT の既知 Global Y 補正。
+
+結果は `result/online_alignment_eicrecon_20261214/verification-3/`。
+保存済み SVT シミュレーションの先頭8事象（run 0、event 1～8）を
+同じ8事象の入力 ROOT に固定した。切替 run はコンテナ内 EICrecon PID 92。
+sequence 0～3 を version 0、sequence 4～7 を version 1 で処理し、EOS 8
+で終了した。8 ROOT entries、8 accepted tracks、8 Mille records。
+各事象を対応する静的 XML A/B と照合し、ROOT の Channel payload、hit
+の CellID と XYZ、track 位置・運動量・chi²・NDF、seed と smoothed states、
+Mille binary のデコード行を確認した。数値比較許容差は絶対1e-5、相対1e-5。
+L1 Global Y が +0.15 mm 変わることと、3 run すべてで navigation 監査が通る
+ことも確認した。固定環境の CTest は7件通過。
+ロードしたパッチ済みライブラリの実パスは
+`verification-3/switch/loaded-tracking-library.log` にある。
+
+同じ環境で新規出力に再試験するコマンド。
+
+```sh
+unset TESTBENCH_CONTAINER TESTBENCH_IMAGE TESTBENCH_PLATFORM
+export MILLEPEDE_PREFIX=external/online_alignment_runtime_20261213_local/install
+d=result/online_alignment_eicrecon_20261214
+bash environment/run.sh ctest --test-dir "$d/telescope-build" --output-on-failure
+bash environment/run.sh python3 -B "$d/verify.py" verification-new
+```
+
+比較スクリプトと全コマンド・出力はローカル結果ディレクトリに保持した。
+単一 worker、1 DATA = 1 JEvent、ゼロ磁場・物質効果なしの既存
+NativeMilleModel による保存 SVT シミュレーションの検証である。
+自動 Pede、過去入力の再処理、実測 SVT の物理検証はこの実行の対象外。

@@ -56,6 +56,12 @@ private:
       this, "advertised_endpoint", "",
       "Sender-visible endpoint recorded separately from the bind endpoint"};
 
+  Parameter<std::uint64_t> m_alignmentVolume{
+      this, "alignment_volume", 0, "SVT sensor volume for the known correction"};
+  Parameter<std::uint64_t> m_alignmentBoundary{
+      this, "alignment_first_sequence", 0, "First DATA sequence using the known correction"};
+  Parameter<double> m_alignmentY{
+      this, "alignment_global_y_mm", 0., "Known SVT Global Y translation in mm"};
   std::unique_ptr<telescope::GeometryAlignmentService> m_alignment;
 
   std::unique_ptr<ReceiverWorker> m_receiver;

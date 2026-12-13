@@ -1,3 +1,4 @@
+#include "alignment/AlignmentContextFactory.h"
 // Validation observer only; no fitting or event-data mutation.
 #pragma once
 #include <JANA/JEventProcessor.h>
@@ -45,13 +46,20 @@ public:
         std::make_shared<Acts::ConstVectorTrackContainer>(*containers.front()),
         std::make_shared<Acts::ConstVectorMultiTrajectory>(*states.front()));
     auto provider=GetApplication()->GetService<ACTSGeo_service>()->actsGeoProvider();
-    const auto& context=provider->getActsGeometryContext();
+    const auto alignment=event->Get<::telescope::EventAlignmentContext>("TelescopeAlignment",false);
+    const auto& nominal=provider->getActsGeometryContext();
+    const auto* assigned=alignment.empty() ? nullptr : &alignment.front()->geometry;
+    const auto& context=assigned ? *assigned : nominal;
     nlohmann::json report={{"synthetic_input",inputOrigin=="synthetic"},{"material_free",true},
       {"hits",hits->size()},{"measurements",measurements->size()},{"seeds",seeds->size()},
       {"native_tracks",native.size()},{"edm_tracks",tracks->size()},{"edm_trajectories",trajectories->size()}};
     if(inputOrigin=="geant4") {
       report["input_origin"]="geant4_digitized";
       report["material_free_scope"]="ACTS reconstruction model";
+    }
+    if(assigned) {
+      report["input_sequence"]=alignment.front()->sequence;
+      report["alignment_version"]=alignment.front()->version;
     }
     report["event_number"]=event->GetEventNumber();
     report["run_number"]=event->GetRunNumber();
@@ -83,7 +91,7 @@ public:
       events.push_back(report);return;
     }
     if(invalidStates) throw std::runtime_error("Unexpected CKF states");
-    if(geometryAwareHoles) report["navigation_audit"]=auditSensitiveNavigation(track,*provider,*measurements);
+    if(geometryAwareHoles) report["navigation_audit"]=auditSensitiveNavigation(track,*provider,*measurements,assigned);
     for(const auto& measurement:*measurements) {
       const auto hit=measurement.getHits()[0];
       const auto converter=algorithms::GeoSvc::instance().cellIDPositionConverter();
@@ -100,7 +108,11 @@ public:
       // Independently retain a strict geometric check before EDM rounding. The
       // DD4hep channel center must lie on its real ACTS surface within 1e-6 mm.
       const auto ddPoint=converter->position(hit.getCellID());
-      const Acts::Vector3 exactPoint(ddPoint.x()/dd4hep::mm,ddPoint.y()/dd4hep::mm,ddPoint.z()/dd4hep::mm);
+      Acts::Vector3 exactPoint(ddPoint.x()/dd4hep::mm,ddPoint.y()/dd4hep::mm,ddPoint.z()/dd4hep::mm);
+      if(assigned)
+        exactPoint=surface->localToGlobalTransform(context) *
+                   (surface->localToGlobalTransform(nominal).inverse() * exactPoint);
+
       const auto exactLocal=surface->globalToLocal(context,exactPoint,Acts::Vector3::UnitX(),1e-6).value();
       if((surface->localToGlobal(context,exactLocal,Acts::Vector3::UnitX())-exactPoint).norm()>1e-6)
         throw std::runtime_error("DD4hep channel center/ACTS surface mismatch before EDM rounding");
@@ -111,7 +123,7 @@ public:
         {"geometry_id",measurement.getSurface()},{"position_mm",{point.x,point.y,point.z}},{"loc_mm",{measurement.getLoc().a,measurement.getLoc().b}},
         {"covariance_mm2",{cov.xx,cov.yy,cov.xy}}});
       if(geometryAwareHoles)
-        report["measurement_details"].back()["serialization_audit"]=auditMeasurementSerialization(hit,measurement,*provider);
+        report["measurement_details"].back()["serialization_audit"]=auditMeasurementSerialization(hit,measurement,*provider,assigned);
     }
     for(const auto state:track.trackStatesReversed()) {
       const auto flags=state.typeFlags();

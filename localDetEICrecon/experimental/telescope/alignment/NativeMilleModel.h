@@ -20,6 +20,9 @@ struct NativeEquation {
 // Reference coordinates are (loc0,loc1,phi,theta); q/p and time are unmeasured.
 NativeEquation nativeEquation(const ActsGeometryProvider& geometry,
     const Acts::BoundTrackParameters& reference, const Acts::Surface& surface);
+NativeEquation nativeEquation(const ActsGeometryProvider& geometry,
+    const Acts::BoundTrackParameters& reference, const Acts::Surface& surface,
+    const Acts::GeometryContext& gctx);
 void requireDeterministicGeometry(const ActsGeometryProvider& geometry);
 // Independent ray/plane calculation for finite differences only.
 Acts::Vector2 rayMeasurement(const Acts::Transform3& transform,

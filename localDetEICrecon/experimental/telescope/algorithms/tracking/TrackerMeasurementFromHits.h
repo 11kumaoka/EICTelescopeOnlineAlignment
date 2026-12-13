@@ -35,6 +35,7 @@ public:
 
   void init() final;
   void process(const Input&, const Output&) const final;
+  void process(const Input&, const Output&, const Acts::GeometryContext&) const;
 
 private:
   const algorithms::GeoSvc& m_geo{algorithms::GeoSvc::instance()};

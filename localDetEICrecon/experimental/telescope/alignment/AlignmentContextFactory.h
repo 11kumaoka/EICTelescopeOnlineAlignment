@@ -14,11 +14,20 @@ struct EventAlignmentContext {
 };
 
 class AlignmentContextFactory final : public JFactoryT<EventAlignmentContext> {
+public:
+  AlignmentContextFactory() { SetTag("TelescopeAlignment"); }
+
+private:
   void Process(const std::shared_ptr<const JEvent>& event) override {
-    const auto* assignment = event->GetSingle<GeometryAlignmentService::Assignment>();
-    if (!assignment || !assignment->snapshot) {
-      throw std::runtime_error("Source did not attach an alignment assignment");
+    const auto assignments = event->Get<GeometryAlignmentService::Assignment>("", false);
+    if (assignments.empty()) {
+      Set(std::vector<EventAlignmentContext*>{});
+      return;
     }
+    if (assignments.size() != 1 || !assignments.front()->snapshot) {
+      throw std::runtime_error("Invalid input alignment assignment");
+    }
+    const auto* assignment = assignments.front();
     Set(std::vector<EventAlignmentContext*>{new EventAlignmentContext{
         assignment->sequence, assignment->snapshot->version, alignmentContext(*assignment)}});
   }

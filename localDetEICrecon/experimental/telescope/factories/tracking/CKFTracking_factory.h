@@ -6,6 +6,7 @@
 
 #include <ActsExamples/EventData/Track.hpp>
 #include <JANA/JEvent.h>
+#include "../../alignment/AlignmentContextFactory.h"
 #include <edm4eic/TrackParametersCollection.h>
 #include <edm4eic/TrajectoryCollection.h>
 #include <memory>
@@ -46,6 +47,7 @@ private:
       "Use the electron hypothesis; false retains the upstream pion default"};
 
   Service<ACTSGeo_service> m_ACTSGeoSvc{this};
+  Input<::telescope::EventAlignmentContext, true> m_alignment{this};
 
 public:
   void Configure() {
@@ -56,9 +58,14 @@ public:
   }
 
   void Process(int32_t /* run_number */, uint64_t /* event_number */) {
-    m_algo->process(AlgoT::Input{m_seeds_input(), m_measurements_input()},
-                    AlgoT::Output{&m_acts_trajectories_output().emplace_back(),
-                                  &m_acts_tracks_output().emplace_back()});
+    const AlgoT::Input input{m_seeds_input(), m_measurements_input()};
+    const AlgoT::Output output{&m_acts_trajectories_output().emplace_back(),
+                              &m_acts_tracks_output().emplace_back()};
+    if (m_alignment().empty()) {
+      m_algo->process(input, output);
+    } else {
+      m_algo->process(input, output, m_alignment().front()->geometry);
+    }
   }
 };
 

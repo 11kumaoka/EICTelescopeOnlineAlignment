@@ -5,6 +5,7 @@
 #pragma once
 
 #include <JANA/JEvent.h>
+#include "../../alignment/AlignmentContextFactory.h"
 #include <edm4eic/Measurement2DCollection.h>
 #include <memory>
 #include <string>
@@ -31,6 +32,7 @@ private:
 
   Service<DD4hep_service> m_DD4hepSvc{this};
   Service<ACTSGeo_service> m_ACTSGeoSvc{this};
+  Input<::telescope::EventAlignmentContext, true> m_alignment{this};
 
 public:
   void Configure() {
@@ -41,7 +43,12 @@ public:
   }
 
   void Process(int32_t /* run_number */, uint64_t /* event_number */) {
-    m_algo->process({m_hits_input()}, {m_measurements_output().get()});
+    if (m_alignment().empty()) {
+      m_algo->process({m_hits_input()}, {m_measurements_output().get()});
+    } else {
+      m_algo->process({m_hits_input()}, {m_measurements_output().get()},
+                      m_alignment().front()->geometry);
+    }
   }
 };
 

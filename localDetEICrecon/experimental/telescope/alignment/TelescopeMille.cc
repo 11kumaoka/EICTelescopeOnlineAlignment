@@ -1,3 +1,4 @@
+#include "AlignmentContextFactory.h"
 // Opt-in native ACTS-to-Mille validation processor. No Geometry correction/activation.
 #include "NativeMilleModel.h"
 #include "MilleRecordOutput.h"
@@ -193,7 +194,11 @@ public:
     if(track.nMeasurements()!=5 || track.nOutliers()!=0)throw std::runtime_error("Expected five accepted SiMAPS measurements");
     auto geometry=GetApplication()->GetService<ACTSGeo_service>()->actsGeoProvider();
     requireDeterministicGeometry(*geometry);
-    const auto& context=geometry->getActsGeometryContext();
+    const auto alignment=event->Get<::telescope::EventAlignmentContext>("TelescopeAlignment",false);
+    if(!alignment.empty() && outputMode!="file")
+      throw std::runtime_error("Event-scoped alignment requires file-mode Mille output");
+    const auto& context=alignment.empty() ? geometry->getActsGeometryContext()
+                                         : alignment.front()->geometry;
     std::vector<std::pair<double,Acts::TrackIndexType>> indices;
     for(const auto state:track.trackStatesReversed()) if(state.typeFlags().isMeasurement())
       indices.emplace_back(state.pathLength(),state.index());
@@ -208,6 +213,10 @@ public:
       {"reference_geometry_id",first.referenceSurface().geometryId().value()},
       {"raw_measurement_covariance_used",true},{"smoothed_covariance_used_as_measurement_error",false},
       {"seed_prior_written",false},{"geometry_activated",false}};
+    if(!alignment.empty()) {
+      report["input_sequence"]=alignment.front()->sequence;
+      report["alignment_version"]=alignment.front()->version;
+    }
     const auto refPosition=reference.position(context);const auto refDirection=reference.direction();
     report["reference_position_mm"]={refPosition.x(),refPosition.y(),refPosition.z()};
     report["reference_direction"]={refDirection.x(),refDirection.y(),refDirection.z()};
@@ -246,7 +255,7 @@ public:
       const Acts::SquareMatrix2 covariance=state.template calibratedCovariance<2>();
       if((measured-Acts::Vector2(measurement.getLoc().a,measurement.getLoc().b)).norm()>1e-8)
         throw std::runtime_error("Native/EDM calibrated measurement mismatch");
-      const auto equation=nativeEquation(*geometry,reference,*surface);
+      const auto equation=nativeEquation(*geometry,reference,*surface,context);
       Eigen::LLT<Acts::SquareMatrix2> factor(covariance);
       if(factor.info()!=Eigen::Success)throw std::runtime_error("Non-positive measurement covariance");
       const Acts::SquareMatrix2 whitening=factor.matrixL().solve(Acts::SquareMatrix2::Identity());

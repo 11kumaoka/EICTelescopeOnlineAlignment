@@ -3,7 +3,11 @@
 #include "TelescopeTimeframeSerialization.h"
 #include "TelescopeZmqTransport.h"
 
+#include <JANA/JApplication.h>
 #include <JANA/JEvent.h>
+#include <algorithms/tracking/ActsGeometryProvider.h>
+#include <algorithms/interfaces/ActsSvc.h>
+#include <cmath>
 #include <JANA/JException.h>
 #include <edm4eic/RawTrackerHitCollection.h>
 #include <edm4hep/EventHeaderCollection.h>
@@ -466,6 +470,31 @@ TelescopeZmqEventSource::TelescopeZmqEventSource(
 TelescopeZmqEventSource::~TelescopeZmqEventSource() = default;
 
 void TelescopeZmqEventSource::Open() {
+  if (*m_alignmentVolume) {
+    bool eventAlignment = false;
+    GetApplication()->SetDefaultParameter("TelescopeTracking:eventAlignment", eventAlignment);
+    if (!eventAlignment) {
+      throw JException("SVT alignment requires TelescopeTracking:eventAlignment=true");
+    }
+    if (m_alignment || !std::isfinite(*m_alignmentY) ||
+        (*m_alignmentVolume & 255U) != 31U) {
+      throw JException("Invalid SVT alignment configuration");
+    }
+    const auto geometry = algorithms::ActsSvc::instance().acts_geometry_provider();
+    const auto* surface = geometry->surfaceMap().at(*m_alignmentVolume);
+    const auto* element = dynamic_cast<const telescope::AlignedDD4hepDetectorElement*>(
+        surface->surfacePlacement());
+    if (!element) {
+      throw JException("SVT alignment requires the patched EICrecon geometry provider");
+    }
+    auto moved = element->nominalTransform();
+    moved.translation().y() += *m_alignmentY;
+    m_alignment = std::make_unique<telescope::GeometryAlignmentService>(
+        telescope::SensorTransforms{});
+    if (!m_alignment->schedule(0, 1, *m_alignmentBoundary, {{*m_alignmentVolume, moved}})) {
+      throw JException("Could not schedule SVT alignment transition");
+    }
+  }
   const auto resource = parseResource(GetResourceName());
   m_endpoint = resource.endpoint;
   m_protocol = resource.deliveryMode ==

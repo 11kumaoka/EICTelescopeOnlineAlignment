@@ -73,8 +73,10 @@ if(TELESCOPE_BUILD_ZMQ_EVENT_SOURCE)
   target_include_directories(TelescopeZmqEventSourceCore PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/streaming)
+  target_include_directories(TelescopeZmqEventSourceCore PUBLIC ${EICRECON_INCLUDE_DIR})
   target_link_libraries(TelescopeZmqEventSourceCore PUBLIC
     Acts::Core Acts::PluginDD4hep DD4hep::DDCore
+    EICrecon::algorithms_tracking_library algorithms::core
     JANA::jana2_shared_lib
     nlohmann_json::nlohmann_json
     Threads::Threads
