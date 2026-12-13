@@ -32,6 +32,10 @@ option(TELESCOPE_BUILD_STREAMING_SERIALIZATION
   "Build the JANA/ZeroMQ-independent PODIO FlatBuffers prototype" OFF)
 if(TELESCOPE_BUILD_STREAMING_SERIALIZATION)
   include(CTest)
+  if(BUILD_TESTING)
+    add_executable(AlignmentServiceTest tools/AlignmentServiceTest.cc)
+    add_test(NAME AlignmentServiceTest COMMAND AlignmentServiceTest)
+  endif()
   add_subdirectory(
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/serialization
     ${CMAKE_CURRENT_BINARY_DIR}/streaming_serialization)
