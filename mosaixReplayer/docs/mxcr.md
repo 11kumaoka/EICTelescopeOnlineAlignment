@@ -197,6 +197,18 @@ measures only the sender loop. These are short local tests of a single
 measured stream duplicated across six channels. Sustained rate, physical
 six-layer synchronization and receiver latency are outside these measurements.
 
+A follow-up requested 1,000,000 records from the original Run 540 file.
+The extractor stopped at file offset 14,408,697 before the first unsupported
+record (kind `3`). It preserved 480,072 complete DATA records, including
+479,143 empty and 929 hit records, with SHA-256
+`6a5cabb6f7a61dad61f1411eae8bb404c973a434d798a9c32f96a384cdfe19d0`.
+No semantics or length were assigned to kind `3`. All six exact copies of
+this bounded prefix passed the real FileSink round trip. The aggregate
+86,452,182 bytes drained in 16.068 s from READY (5.38 MB/s including container
+startup and DATA validation). The slowest sender loop took 135.85 ms to
+enqueue its input. Local artifacts are in `result/mxcr_run540_benchmark_02/`
+and `result/mxcr_filesink_benchmark_02/`.
+
 The ROOT-generated test used six distinct empty MXCR files and their
 exported sender schedules. All six passed structural DATA validation, ran
 through the real FileSink instances, and matched the original generated files
