@@ -222,6 +222,13 @@ record boundary. The replay does not decode those records or establish
 hardware run completeness. Logs and receipts are in
 `result/mxcr_run540_opaque_01/`.
 
+A negative real-FileSink test sent the measured 5,000-record prefix minus
+its last byte. The sender closed after 150,650 bytes while capture expected
+150,651. FileSink preserved every transmitted byte. Capture timed out after
+25 s waiting for the final byte and exited with status 1 without publishing
+a restored MXCR or success receipt. Local logs and the incomplete FileSink
+file are in `result/mxcr_filesink_late_cutoff_01/`.
+
 The ROOT-generated test used six distinct empty MXCR files and their
 exported sender schedules. All six passed structural DATA validation, ran
 through the real FileSink instances, and matched the original generated files
