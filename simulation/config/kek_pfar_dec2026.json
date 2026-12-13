@@ -1,0 +1,21 @@
+{
+  "schema": "beam-profile-v1",
+  "particle": "e-",
+  "pdg_id": 11,
+  "momentum_gev": 2.0,
+  "relative_momentum_spread": 0.0,
+  "center_mm": [0.0, 0.0],
+  "sigma_mm": [11.1, 4.9],
+  "mean_angle_mrad": [0.0, 0.0],
+  "sigma_angle_mrad": [0.0, 0.0],
+  "correlation": [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0]
+  ],
+  "origin_mm": [249.0, 0.0, 0.0],
+  "forward": [1.0, 0.0, 0.0],
+  "horizontal": [0.0, 1.0, 0.0],
+  "seed": 12345
+}

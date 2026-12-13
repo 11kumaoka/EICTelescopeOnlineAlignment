@@ -1,0 +1,119 @@
+{
+  "schema": "mosaix-offline-timing-config-v1",
+  "profile": "assumed",
+  "assumed_configuration": true,
+  "description": "Offline reference assumptions only; no current hardware clock, counter width, reset behavior or binary compatibility is claimed. Physics input may be an empty list. Counter resets and missed pulses default to none.",
+  "frame_count": 3,
+  "board": {
+    "source_id": "trigger-board",
+    "nominal_hz": 100000000,
+    "width_bits": 32,
+    "drift_ppb": 0,
+    "phase_ps": 0,
+    "initial_counter": 0,
+    "period_ticks": 100000,
+    "counter_resets": [],
+    "periodic_counter_bits": 16,
+    "physics_counter_bits": 16
+  },
+  "sensors": [
+    {
+      "source_id": "layer0",
+      "nominal_hz": 40000000,
+      "width_bits": 32,
+      "drift_ppb": 0,
+      "phase_ps": 0,
+      "initial_counter": 0,
+      "sync_period_ticks": 1000,
+      "counter_resets": [],
+      "missed_periodic_ids": [],
+      "sync_phase_ticks": 0,
+      "window_counter_bits": 16,
+      "trigger_counter_bits": 16
+    },
+    {
+      "source_id": "layer1",
+      "nominal_hz": 40000000,
+      "width_bits": 32,
+      "drift_ppb": 1000,
+      "phase_ps": 3000,
+      "initial_counter": 17,
+      "sync_period_ticks": 1000,
+      "counter_resets": [],
+      "missed_periodic_ids": [],
+      "sync_phase_ticks": 200,
+      "window_counter_bits": 16,
+      "trigger_counter_bits": 16
+    },
+    {
+      "source_id": "layer2",
+      "nominal_hz": 40000000,
+      "width_bits": 32,
+      "drift_ppb": -1000,
+      "phase_ps": 6000,
+      "initial_counter": 29,
+      "sync_period_ticks": 1000,
+      "counter_resets": [],
+      "missed_periodic_ids": [],
+      "sync_phase_ticks": 400,
+      "window_counter_bits": 16,
+      "trigger_counter_bits": 16
+    },
+    {
+      "source_id": "layer3",
+      "nominal_hz": 40000000,
+      "width_bits": 32,
+      "drift_ppb": 2000,
+      "phase_ps": 9000,
+      "initial_counter": 41,
+      "sync_period_ticks": 1000,
+      "counter_resets": [],
+      "missed_periodic_ids": [],
+      "sync_phase_ticks": 600,
+      "window_counter_bits": 16,
+      "trigger_counter_bits": 16
+    },
+    {
+      "source_id": "layer4",
+      "nominal_hz": 40000000,
+      "width_bits": 32,
+      "drift_ppb": -2000,
+      "phase_ps": 12000,
+      "initial_counter": 53,
+      "sync_period_ticks": 1000,
+      "counter_resets": [],
+      "missed_periodic_ids": [],
+      "sync_phase_ticks": 800,
+      "window_counter_bits": 16,
+      "trigger_counter_bits": 16
+    },
+    {
+      "source_id": "layer5",
+      "nominal_hz": 40000000,
+      "width_bits": 32,
+      "drift_ppb": 3000,
+      "phase_ps": 15000,
+      "initial_counter": 65,
+      "sync_period_ticks": 1000,
+      "counter_resets": [],
+      "missed_periodic_ids": [],
+      "sync_phase_ticks": 100,
+      "window_counter_bits": 16,
+      "trigger_counter_bits": 16
+    }
+  ],
+  "physics_triggers": [
+    {
+      "time_ps": 250000000,
+      "pattern": 3
+    },
+    {
+      "time_ps": 1000000000,
+      "pattern": 5
+    },
+    {
+      "time_ps": 1750000000,
+      "pattern": 3
+    }
+  ]
+}
