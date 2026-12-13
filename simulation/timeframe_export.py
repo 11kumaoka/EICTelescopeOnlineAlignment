@@ -2,19 +2,24 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
+from contextlib import ExitStack, closing
 import json
 from pathlib import Path
 import re
 import sqlite3
 from tempfile import TemporaryDirectory
 
-from research_common import REPO, write_json
+from research_common import REPO, digest, write_json
+from geometry.mosaix.cellid import TILES, COLUMNS, ROWS
 
 
 ACQUISITION_SCHEMA = 'simulation-timing-acquisition-v1'
 OBSERVATION_SCHEMA = 'simulation-timeframe-observation-v1'
 EXPORT_SCHEMA = 'simulation-timeframe-observation-export-v1'
+MOSAIX_OBSERVATION_SCHEMA = 'simulation-mosaix-observation-v1'
+MOSAIX_EXPORT_SCHEMA = 'simulation-mosaix-observation-export-v1'
+MOSAIX_OBSERVATION_COLUMNS = {'ObsTile': 'u32', 'ObsScheduledPs': 'i64'}
+
 
 # Discriminant meanings are fixed by this schema. Unused payload columns are zero
 # on disk and omitted from JSON. A counter whose actual value is zero is valid.
@@ -79,7 +84,7 @@ def _payload_value(value, column, source):
     return integer(value, column, 0, 2**(source[width_key] if width_key is not None else 64) - 1)
 
 
-def append_observation(columns, sources, slots, record):
+def append_observation(columns, sources, slots, record, scheduled_ps=None):
     """Encode a timing or pixel observation to the exact ROOT column allowlist."""
     slot = slots[record['source_id']]
     source = sources[slot]
@@ -94,14 +99,20 @@ def append_observation(columns, sources, slots, record):
         values[column] = _payload_value(record[PAYLOAD[column][0]], column, source)
     for column in OBSERVATION_COLUMNS:
         columns[column].append(values.get(column, 0))
+    if 'ObsTile' in columns:
+        tile = integer(record['tile'], 'tile', 0, TILES - 1) if kind_id == 5 else 0
+        columns['ObsTile'].append(tile)
+        columns['ObsScheduledPs'].append(integer(scheduled_ps, 'scheduled_ps', 0, 2**63 - 1))
 
 
 def observation_rows(columns, sources):
     """Decode validated public rows only. This function receives no ROOT metadata."""
-    if set(columns) != set(OBSERVATION_COLUMNS) or len({len(values) for values in columns.values()}) != 1:
+    mosaix = 'ObsTile' in columns
+    declared = OBSERVATION_COLUMNS | (MOSAIX_OBSERVATION_COLUMNS if mosaix else {})
+    if set(columns) != set(declared) or len({len(values) for values in columns.values()}) != 1:
         raise ValueError('Public observation columns must have the same length and exact schema')
-    for values in zip(*(columns[column] for column in OBSERVATION_COLUMNS)):
-        row = dict(zip(OBSERVATION_COLUMNS, values))
+    for values in zip(*(columns[column] for column in declared)):
+        row = dict(zip(declared, values))
         slot = integer(row['ObsSource'], 'ObsSource', 0, len(sources) - 1)
         source = sources[slot]
         code = integer(row['ObsKind'], 'ObsKind', 1, len(KINDS))
@@ -109,17 +120,26 @@ def observation_rows(columns, sources):
         if kind_scope != source['kind'] or any(row[column] != 0 for column in PAYLOAD if column not in active):
             raise ValueError('Observation kind does not match source or has a nonzero unused field')
         record = {
-            'schema': OBSERVATION_SCHEMA, 'source_id': source['source_id'], 'kind': kind,
+            'schema': MOSAIX_OBSERVATION_SCHEMA if mosaix else OBSERVATION_SCHEMA, 'source_id': source['source_id'], 'kind': kind,
             'sequence': integer(row['ObsSequence'], 'sequence', 0, 2**64 - 1),
             'clock_counter': integer(row['ObsClockCounter'], 'clock_counter', 0,
                                      2**source['timestamp_counter_bits'] - 1),
         }
         for column in active:
             record[PAYLOAD[column][0]] = _payload_value(row[column], column, source)
-        yield slot, record
+        if mosaix:
+            if code == 5:
+                record['tile'] = integer(row['ObsTile'], 'tile', 0, TILES - 1)
+                integer(record['pixel_x'], 'column', 0, COLUMNS - 1)
+                integer(record['pixel_z'], 'row', 0, ROWS - 1)
+            elif row['ObsTile'] != 0:
+                raise ValueError('Timing observations cannot carry a tile')
+            yield slot, record, integer(row['ObsScheduledPs'], 'scheduled_ps', 0, 2**63 - 1)
+        else:
+            yield slot, record
 
 
-def export_observations(frames, acquisition, output):
+def export_observations(frames, acquisition, output, *, mosaix=None):
     """Produce one JSONL per source, with unrestricted reordering on disk."""
     sources = validate_acquisition(acquisition)
     output.mkdir(parents=True)
@@ -127,35 +147,65 @@ def export_observations(frames, acquisition, output):
     observed.mkdir()
     files = {source['source_id']: f'observed/{source["source_id"]}.jsonl' for source in sources}
     counts = {}
+    if mosaix is not None:
+        if set(files) != {'trigger-board', *(f'layer{i}' for i in range(6))}:
+            raise ValueError('Expected the MOSAIX six-layer source roster')
+        schedule_dir = output / 'sender-schedule'
+        schedule_dir.mkdir()
+        duration = integer(mosaix['duration_ps'], 'duration_ps', 1, 2**63 - 1)
+    schedules = {}
     # SQLite keeps the reorder buffer on disk even for very long runs. A 20-digit
     # key sorts the full uint64 domain without SQLite's signed integer conversion.
     with TemporaryDirectory(dir=output, prefix='.sequence-') as temporary:
         with closing(sqlite3.connect(Path(temporary) / 'records.sqlite')) as connection:
             connection.execute('CREATE TABLE records (source INTEGER, sequence TEXT, record TEXT, '
-                               'PRIMARY KEY(source, sequence)) WITHOUT ROWID')
+                               'scheduled_ps INTEGER, PRIMARY KEY(source, sequence)) WITHOUT ROWID')
             for columns in frames:
+                if ('ObsTile' in columns) != (mosaix is not None):
+                    raise ValueError('Observation columns disagree with export profile')
                 rows = observation_rows(columns, sources)
                 try:
-                    connection.executemany('INSERT INTO records VALUES (?, ?, ?)', (
-                        (slot, f'{record["sequence"]:020d}', json.dumps(record, sort_keys=True))
-                        for slot, record in rows))
+                    connection.executemany('INSERT INTO records VALUES (?, ?, ?, ?)', (
+                        (slot, f'{record["sequence"]:020d}', json.dumps(record, sort_keys=True),
+                         schedule[0] if schedule else None)
+                        for slot, record, *schedule in rows))
                 except sqlite3.IntegrityError as error:
                     raise ValueError('Duplicate observation source sequence') from error
             connection.commit()
             for slot, source in enumerate(sources):
                 name = source['source_id']
                 count = 0
-                with (output / files[name]).open('x') as stream:
-                    for sequence, record in connection.execute(
-                            'SELECT sequence, record FROM records WHERE source = ? ORDER BY sequence', (slot,)):
+                with ExitStack() as stack:
+                    stream = stack.enter_context((output / files[name]).open('x'))
+                    if mosaix is not None:
+                        schedule_path = schedule_dir / f'{name}.jsonl'
+                        sender = stack.enter_context(schedule_path.open('x'))
+                    last = 0
+                    for sequence, record, when in connection.execute(
+                            'SELECT sequence, record, scheduled_ps FROM records '
+                            'WHERE source = ? ORDER BY sequence', (slot,)):
                         if int(sequence) != count:
                             raise ValueError(f'Noncontiguous observation sequence for {name} at {count}')
                         stream.write(record + '\n')
+                        if mosaix is not None:
+                            if not last <= when <= duration:
+                                raise ValueError(f'Invalid sender time for {name} at {count}')
+                            sender.write(json.dumps({'sequence': count, 'scheduled_ps': when}) + '\n')
+                            last = when
                         count += 1
+                if mosaix is not None:
+                    schedules[name] = {'schedule_sha256': digest(schedule_path),
+                                       'observation_sha256': digest(output / files[name])}
                 counts[name] = count
-    write_json(output / 'manifest.json', {'schema': EXPORT_SCHEMA, 'acquisition': acquisition,
-        'observation_files': files, 'observation_counts': counts,
-        'pixel_signal_unit': 'integer eV equivalent of deposited-energy sum'})
+    manifest = {'schema': EXPORT_SCHEMA, 'acquisition': acquisition,
+                'observation_files': files, 'observation_counts': counts,
+                'pixel_signal_unit': 'integer eV equivalent of deposited-energy sum'}
+    if mosaix is not None:
+        write_json(schedule_dir / 'manifest.json', {'duration_ps': duration, 'sources': schedules})
+        manifest.update(schema=MOSAIX_EXPORT_SCHEMA, geometry_sha256=mosaix['geometry_sha256'],
+                        pixel_address='source=layer, tile, pixel_x=column, pixel_z=row',
+                        sender_schedule_sha256=digest(schedule_dir / 'manifest.json'))
+    write_json(output / 'manifest.json', manifest)
     return counts
 
 
@@ -164,6 +214,7 @@ def main():
     parser.add_argument('--input', required=True, type=Path, help='Digitized timeframe ROOT')
     parser.add_argument('--acquisition', required=True, type=Path, help='Public acquisition.json')
     parser.add_argument('--output-dir', required=True, type=Path)
+    parser.add_argument('--mosaix', action='store_true', help='Export MOSAIX and its sender-only schedule')
     args = parser.parse_args()
     output = args.output_dir.resolve()
     if output == REPO / 'result' or not output.is_relative_to(REPO / 'result'):
@@ -171,7 +222,18 @@ def main():
     from simulation.timeframe_root import read_columns
     try:
         acquisition = json.loads(args.acquisition.read_text())
-        counts = export_observations(read_columns(args.input, OBSERVATION_COLUMNS), acquisition, output)
+        declared = OBSERVATION_COLUMNS
+        mosaix = None
+        if args.mosaix:
+            from simulation.timeframe_root import read_timeframes
+            metadata, _ = read_timeframes(args.input)
+            if (metadata.get('response', {}).get('profile') != MOSAIX_OBSERVATION_SCHEMA
+                    or metadata['response']['acquisition_sha256'] != digest(args.acquisition)):
+                raise ValueError('Expected MOSAIX response ROOT and its bound acquisition file')
+            declared = declared | MOSAIX_OBSERVATION_COLUMNS
+            mosaix = {'duration_ps': metadata['run_duration_ps'],
+                      'geometry_sha256': metadata['geometry']['sha256']}
+        counts = export_observations(read_columns(args.input, declared), acquisition, output, mosaix=mosaix)
     except (ValueError, OSError) as error:
         parser.exit(1, f'{error}\n')
     print(f'Exported observation counts: {counts}')

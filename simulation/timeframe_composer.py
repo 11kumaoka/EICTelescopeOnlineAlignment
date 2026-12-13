@@ -217,6 +217,18 @@ def run(input_path, geometry, profile_path, config_path, output):
                              'root_io_sha256': digest(Path(__file__).with_name('timeframe_root.py'))},
                 'configuration': config,
                 **{key: {'path': str(path), 'sha256': digest(path)} for key, path in files.items()}}
+    if 'MosaixHits' in collections:
+        receipt_path = input_path.parent / 'complete.json'
+        receipt_sha = digest(receipt_path)
+        receipt = json.loads(receipt_path.read_text())
+        if (receipt.get('passed') is not True or receipt.get('stage') != 'mosaix-generated-transport'
+                or collections != ['MosaixHits'] or receipt.get('collection') != 'MosaixHits'
+                or receipt.get('geometry_sha256') != metadata['geometry']['sha256']
+                or receipt['output_hashes'].get('events.edm4hep.root') != metadata['input']['sha256']
+                or receipt['output_hashes'].get('beam_profile.json') != metadata['beam_profile']['sha256']):
+            raise ValueError('MOSAIX ROOT, compact and beam profile must match the transport receipt')
+        files['mosaix_transport_receipt'] = receipt_path
+        metadata['mosaix_transport_receipt'] = {'path': str(receipt_path), 'sha256': receipt_sha}
     output.mkdir(parents=True)
     counters = Counter()
     with (output / 'arrival_ledger.jsonl').open('x') as stream:

@@ -155,7 +155,8 @@ def software_snapshot(build):
 
 
 def inspect_simulation(path, expected, gun=None, *, generated_primaries=None,
-                       expected_primary_time_ns=None):
+                       expected_primary_time_ns=None,
+                       hit_collections=('SiMAPSHits', 'MPGDHits', 'ACLGADHits')):
     """Read real MC vertices and detector hits after transport, for QA only."""
     import ROOT  # Load the pinned EDM dictionaries before opening podio frames.
     from podio import reading
@@ -175,7 +176,7 @@ def inspect_simulation(path, expected, gun=None, *, generated_primaries=None,
             if expected_primary_time_ns is not None:
                 primary_record['time_ns'] = float(particle.getTime())
             event['primaries'].append(primary_record)
-        for name in ('SiMAPSHits', 'MPGDHits', 'ACLGADHits'):
+        for name in hit_collections:
             hits = []
             for hit in frame.get(name):
                 p = hit.getPosition()
@@ -219,7 +220,7 @@ def inspect_simulation(path, expected, gun=None, *, generated_primaries=None,
         raise RuntimeError('Saved beam contains more primary events than the transport output')
     return {'events': len(events), 'event_details': events,
         'sim_hit_counts': {name: sum(len(e['hits'][name]) for e in events)
-                           for name in ('SiMAPSHits', 'MPGDHits', 'ACLGADHits')},
+                           for name in hit_collections},
         'truth_used_for': 'post-transport validation only; never alignment inference'}
 
 

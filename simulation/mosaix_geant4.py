@@ -9,7 +9,9 @@ import shutil
 from geometry.mosaix import Geometry, LAYERS, READOUT, TILES, decode, load_config, volume_id
 from geometry.transforms import matvec
 from research_common import REPO, digest, done, execute, stage, write_json
-from simulation.geant4 import gun_arguments
+from simulation.geant4 import gun_arguments, inspect_simulation
+from simulation.generate_beam import GENERATION_FILE, HEPMC_FILE, PROFILE_FILE, load_generation
+from simulation.hepmc3_writer import read_beam_primaries
 
 
 DIRECTION = (1.0, 0.0, 0.0)
@@ -182,16 +184,66 @@ def simulate(output_dir, *, config=None, pose="nominal", events=1, seed=20261212
     done(output, passed=True, geometry_sha256=geometry_sha)
 
 
+
+def simulate_generated(output, generation, *, config=None, pose="nominal", seed=20261212):
+    """Transport saved global KEK primaries through the common MOSAIX compact."""
+    output = output.resolve()
+    if output == REPO / "result" or not output.is_relative_to(REPO / "result"):
+        raise ValueError("Use a new child directory of result/")
+    if not 0 < seed < 2**31:
+        raise ValueError("Use a positive 31-bit seed")
+    npsim = shutil.which("npsim")
+    if npsim is None:
+        raise RuntimeError("The installed npsim command is required")
+    _, manifest, hashes = load_generation(generation)
+    geometry = Geometry(config, pose=pose)
+    output.mkdir(parents=True)
+    compact = output / "geometry.xml"
+    geometry.write_xml(compact)
+    compact_sha = digest(compact)
+    for name in (PROFILE_FILE, HEPMC_FILE, GENERATION_FILE):
+        shutil.copyfile(generation / name, output / name)
+        if digest(output / name) != hashes[name]:
+            raise ValueError(f"Generation changed while copying {name}")
+
+    primaries = output / HEPMC_FILE
+    target = output / "events.edm4hep.root"
+    execute([npsim, "--compactFile", compact, "--runType", "batch",
+             "--numberOfEvents", manifest["events"], "--random.seed", seed,
+             "--physics.list", "FTFP_BERT", "--inputFiles", primaries,
+             "--hepmc3.useHepMC3", "true", "--outputConfig.forceEDM4HEP",
+             "--outputFile", target], output)
+    qa = inspect_simulation(target, manifest["events"],
+                            generated_primaries=read_beam_primaries(primaries),
+                            expected_primary_time_ns=0., hit_collections=(READOUT,))
+    for event in qa["event_details"]:
+        for hit in event["hits"][READOUT]:
+            decode(hit["cell_id"])
+    if digest(compact) != compact_sha or any(digest(output / name) != sha for name, sha in hashes.items()):
+        raise ValueError("Transport inputs changed during production")
+    write_json(output / "simulation_qa.json", qa)
+    done(output, passed=True, stage="mosaix-generated-transport",
+         geometry_sha256=compact_sha, generator_sha256=hashes[GENERATION_FILE],
+         collection=READOUT)
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--pose", default="nominal", help="Named configuration pose, default nominal")
-    parser.add_argument("--events", type=int, default=1, help="Events per pencil position")
+    parser.add_argument("--events", type=int, help="Events per pencil position (default 1)")
     parser.add_argument("--seed", type=int, default=20261212, help="First of three consecutive seeds")
+    parser.add_argument("--generated-beam", type=Path)
     args = parser.parse_args()
     config = load_config(args.config) if args.config else None
-    simulate(args.output_dir, config=config, pose=args.pose, events=args.events, seed=args.seed)
+    if args.generated_beam is not None:
+        if args.events is not None:
+            parser.error("--generated-beam uses the saved event count")
+        simulate_generated(args.output_dir, args.generated_beam.resolve(),
+                           config=config, pose=args.pose, seed=args.seed)
+    else:
+        simulate(args.output_dir, config=config, pose=args.pose,
+                 events=1 if args.events is None else args.events, seed=args.seed)
 
 
 if __name__ == "__main__":

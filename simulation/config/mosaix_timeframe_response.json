@@ -1,0 +1,10 @@
+{
+  "schema": "simulation-mosaix-window-response-v1",
+  "assumed_configuration": true,
+  "threshold_ev": 540,
+  "effects": {
+    "noise": false,
+    "background": false,
+    "dead_time": false
+  }
+}

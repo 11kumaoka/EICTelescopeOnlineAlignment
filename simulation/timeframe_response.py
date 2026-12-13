@@ -1,4 +1,4 @@
-"""Apply an assumed SiMAPS window response with independent source clocks."""
+"""Apply an assumed tracker window response with independent source clocks."""
 from __future__ import annotations
 
 import argparse
@@ -10,13 +10,18 @@ import math
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
+from geometry.mosaix import READOUT, decode as decode_mosaix
+from geometry.mosaix.cellid import DESCRIPTOR, LAYERS, SYSTEM, TILES
 from research_common import REPO, digest, done, write_json
 from simulation.digitization import bit_fields, decode
-from simulation.timeframe_export import OBSERVATION_COLUMNS, append_observation, integer, validate_acquisition
+from simulation.timeframe_export import (MOSAIX_OBSERVATION_COLUMNS, MOSAIX_OBSERVATION_SCHEMA,
+                                         OBSERVATION_COLUMNS, append_observation, integer,
+                                         validate_acquisition)
 from simulation.timeframe_timing import REFERENCE_COMMIT, TimingCursor, TimingPlan
 
 
 RESPONSE_SCHEMA = 'simulation-svt-window-response-v1'
+MOSAIX_RESPONSE_SCHEMA = 'simulation-mosaix-window-response-v1'
 DIGITIZED_SCHEMA = 'simulation-digitized-timeframes-v1'
 EV_PER_GEV = 1_000_000_000
 MAX_PS = 2**63 - 1
@@ -36,6 +41,7 @@ class Pixel:
     cell_id: int
     x: int
     z: int
+    tile: int | None = None
 
 
 @dataclass(frozen=True)
@@ -53,8 +59,48 @@ class SiMAPSAdapter:
         return Pixel(self.sources[volume], cell_id, decode(cell_id, self.x_field), decode(cell_id, self.z_field))
 
 
+
+@dataclass(frozen=True)
+class MosaixAdapter:
+    hit_collection = READOUT
+
+    def pixel(self, cell_id):
+        layer, tile, column, row = decode_mosaix(cell_id)
+        return Pixel(f'layer{layer}', cell_id, column, row, tile)
+
+
+def load_mosaix_adapter(geometry, config, sensor_ids):
+    if (set(config) != {'schema', 'assumed_configuration', 'threshold_ev', 'effects'}
+            or config['assumed_configuration'] is not True
+            or config['effects'] != NOISELESS_EFFECTS
+            or any(value is not False for value in config['effects'].values())
+            or set(sensor_ids) != {f'layer{i}' for i in range(LAYERS)}):
+        raise ValueError('Expected assumed MOSAIX response and six logical layer sources')
+    integer(config['threshold_ev'], 'threshold_ev', 0, 2**64 - 1)
+    root = ET.parse(geometry).getroot()
+    detector = root.find("./detectors/detector[@name='Mosaix']")
+    readout = root.find(f"./readouts/readout[@name='{READOUT}']")
+    if (detector is None or detector.get('id') != str(SYSTEM) or detector.get('readout') != READOUT
+            or detector.get('type') != 'DD4hep_SiTrackerBarrel' or readout is None
+            or readout.findtext('id', '').strip() != DESCRIPTOR):
+        raise ValueError('Expected the common MOSAIX compact and CellID descriptor')
+    segmentation = readout.find('segmentation')
+    layers = detector.findall('layer')
+    if (segmentation is None or (segmentation.get('type'), segmentation.get('identifier_x'),
+                                 segmentation.get('identifier_y')) != ('CartesianGridXY', 'column', 'row')
+            or sorted(int(layer.get('id')) for layer in layers) != list(range(LAYERS))):
+        raise ValueError('Expected six MOSAIX layers with column/row segmentation')
+    modules = {module.get('name'): module for module in detector.findall('module')}
+    for layer in layers:
+        module = modules.get(layer.get('module'))
+        if module is None or len(module.findall("module_component[@sensitive='true']")) != TILES:
+            raise ValueError('Expected twelve sensitive tiles per MOSAIX layer')
+    return MosaixAdapter()
+
 def load_adapter(geometry, config, sensor_ids):
     """Map actual DD4hep SiMAPS volume/segmentation fields to assumed sources."""
+    if isinstance(config, dict) and config.get('schema') == MOSAIX_RESPONSE_SCHEMA:
+        return load_mosaix_adapter(geometry, config, sensor_ids)
     fields = {'schema', 'assumed_configuration', 'detector', 'threshold_ev', 'sources', 'effects'}
     if (not isinstance(config, dict) or set(config) != fields or config['schema'] != RESPONSE_SCHEMA
             or config['assumed_configuration'] is not True or config['effects'] != NOISELESS_EFFECTS
@@ -145,6 +191,7 @@ class WindowResponse:
         self.sources = validate_acquisition(plan.acquisition_config())
         self.slots = {source['source_id']: index for index, source in enumerate(self.sources)}
         self.adapter = adapter
+        self.columns = COLUMNS | (MOSAIX_OBSERVATION_COLUMNS if isinstance(adapter, MosaixAdapter) else {})
         self.stop = integer(duration_ps, 'run_duration_ps', 1, MAX_PS)
         self.width = integer(width_ps, 'tf_duration_ps', 1, MAX_PS)
         if self.stop != plan.stop_ps:
@@ -200,7 +247,7 @@ class WindowResponse:
                 raise ValueError('Window response input must contain canonical Composer hits')
             energy = hit['energy_gev']
             if not math.isfinite(energy) or energy < 0:
-                raise ValueError('SiMAPS hit energy must be finite and nonnegative')
+                raise ValueError('Tracker hit energy must be finite and nonnegative')
             cell_id = integer(hit['cell_id'], 'hit CellID', 0, 2**64 - 1)
             pixel = self.adapter.pixel(cell_id)
             buffered = self.buffer(self.plan.window_for(pixel.source, time))
@@ -218,7 +265,7 @@ class WindowResponse:
             target = self.frames[self.owner(truth['truth_time_ps'])]['columns']
             self.record_timing_truth(truth)
             if observation is not None:
-                append_observation(target, self.sources, self.slots, observation)
+                append_observation(target, self.sources, self.slots, observation, truth['truth_time_ps'])
                 self.summary['timing_records'] += 1
 
     def close(self, buffered):
@@ -243,7 +290,9 @@ class WindowResponse:
                 disposition = EMITTED
                 observation = self.timing.data_record(window)
                 observation.update(pixel_x=signal.pixel.x, pixel_z=signal.pixel.z, signal=integrated)
-                append_observation(columns, self.sources, self.slots, observation)
+                if signal.pixel.tile is not None:
+                    observation['tile'] = signal.pixel.tile
+                append_observation(columns, self.sources, self.slots, observation, window.end_ps)
                 sequence = observation['sequence']
                 self.summary['pixel_data'] += 1
             signal_index = len(columns['SignalWindow'])
@@ -274,7 +323,7 @@ class WindowResponse:
                 raise ValueError('Inconsistent input TF extent, order or Composer column schema')
             if self.adapter.hit_collection not in frame['hits']:
                 raise ValueError(f'Missing mapped collection {self.adapter.hit_collection}')
-            frame['columns'] = {column: [] for column in COLUMNS}
+            frame['columns'] = {column: [] for column in self.columns}
             self.frames[index] = frame
             release = max(end, *(self.plan.window_for(sensor, end - 1).end_ps for sensor in self.plan.sensor_ids))
             self.release_queue.append((min(self.stop, release), index))
@@ -317,7 +366,7 @@ def run_response(input_path, geometry, config_path, timing_path, output):
             truth_stream.write(json.dumps(row, sort_keys=True) + '\n')
 
         response = WindowResponse(timing, adapter, stop, width, config['threshold_ev'], merge_truth, record_truth)
-        records = {'schema': DIGITIZED_SCHEMA, 'columns': COLUMNS, 'response': {
+        records = {'schema': DIGITIZED_SCHEMA, 'columns': response.columns, 'response': {
             'assumed_configuration': True, 'hit_collection': adapter.hit_collection,
             'signal_unit': 'integer eV equivalent of deposited-energy sum',
             'rounding': 'round half to even after summing deposited energy',
@@ -336,6 +385,9 @@ def run_response(input_path, geometry, config_path, timing_path, output):
                 'simulation/timeframe_root.py', 'simulation/timeframe_timing.py',
                 'simulation/_timing_reference/timing_model.py', 'simulation/digitization.py')}},
             'composer_input': {'path': str(input_path), 'sha256': input_sha}}
+        if isinstance(adapter, MosaixAdapter):
+            records['response'].update(profile=MOSAIX_OBSERVATION_SCHEMA,
+                                       acquisition_sha256=digest(output / 'acquisition.json'))
         write_timeframes(output / 'digitized_timeframes.root', metadata | records, response.apply(frames))
     if digest(input_path) != input_sha or digest(geometry) != geometry_sha:
         raise RuntimeError('Composer ROOT or compact XML changed during response production')
