@@ -1,0 +1,118 @@
+{
+  "schema": "mosaix-mxcr-simulation-v1",
+  "assumed_configuration": true,
+  "info_high": 1,
+  "field": 1,
+  "flags": 0,
+  "sequence_modulus": 256,
+  "layers": [
+    {
+      "layer": 0,
+      "chip": "SIM_MOSAIX_L0",
+      "logical_tile_to_gta": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ]
+    },
+    {
+      "layer": 1,
+      "chip": "SIM_MOSAIX_L1",
+      "logical_tile_to_gta": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ]
+    },
+    {
+      "layer": 2,
+      "chip": "SIM_MOSAIX_L2",
+      "logical_tile_to_gta": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ]
+    },
+    {
+      "layer": 3,
+      "chip": "SIM_MOSAIX_L3",
+      "logical_tile_to_gta": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ]
+    },
+    {
+      "layer": 4,
+      "chip": "SIM_MOSAIX_L4",
+      "logical_tile_to_gta": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ]
+    },
+    {
+      "layer": 5,
+      "chip": "SIM_MOSAIX_L5",
+      "logical_tile_to_gta": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11
+      ]
+    }
+  ]
+}

@@ -9,6 +9,9 @@ counters. The hardware codec and mapping remain open. See the
 [run instructions, validation and benchmark](docs/implementation-status.md) and
 the [timing contract](docs/timing-model.md).
 
+See [MXCR DATA, FileSink pilot and ROOT export](docs/mxcr.md) for the measured
+prefix and the six-source pilot configuration.
+
 ## Run the timing reference
 
 From the repository root (the tests also require pyzmq):

@@ -37,3 +37,117 @@ field, sequence scope, non-DATA wrappers, hardware mapping and hardware
 readout completion remain unverified. The test fixture in
 `tests/test_mxcr.py` reconstructs the fixed byte example from the handoff.
 Measured files and extraction receipts are local under ignored `result/`.
+
+## FileSink pilot
+
+The adapter targets the uncompressed, single-message input of nestdaq-user-impl
+FileSink at `3dd6b69f9b3c37eaa6b97f11c11d0b659c5ab064` with
+FairMQ 1.10.0 (`dcea48fcee9217992b0f304ab1691f9996ce60e3`). These are the
+revisions pinned by test-beam-sandbox at
+`319c599c406967ad348dfb684796345a29ea15ba` with nestDAQ
+`eda728718362cc0ee169bea9b111ffc3fda7ca6b`.
+
+The source table binds logical layer, chip name, file and sender endpoint.
+`configs/mxcr_run540_one.json` selects logical layer 0.
+`configs/mxcr_run540_six.json` selects layers 0–5 on ports 28120–28125.
+These addresses and layers are pilot assignments. The six-source config copies
+one chip's input to six independent channels. It establishes transport fan-out
+only. Each layer has a separate FileSink and output path, so no STF header, FEM
+identifier or TF ID is required or added. No board channel is opened.
+
+Run the following commands in a Linux environment with the pinned FileSink
+binary and Python with pyzmq. For separate Docker containers, mount the same
+checkout as /work in both and join the sender to the sink container's network
+namespace (`--network container:NAME`) so the loopback address is shared.
+
+```bash
+cfg=mosaixReplayer/configs/mxcr_run540_one.json
+out=result/mxcr_filesink_one_NEW
+python3 -B -m mosaixReplayer.mxcr_filesink capture "$cfg" "$out" --binary /opt/nestdaq/bin/FileSink &
+sink=$!
+while [ ! -f "$out/ready" ]; do
+  kill -0 "$sink" 2>/dev/null || { wait "$sink"; exit 1; }
+  sleep 0.05
+done
+python3 -B -m mosaixReplayer.mxcr_filesink send "$cfg" --data-only
+wait "$sink"
+cmp result/mxcr_run540_prefix_01/sample.mxcr "$out/layer0.mxcr"
+```
+
+For an image that contains the pinned FileSink build, the repository also supplies
+a Docker runner that starts the sink and sender in the same network namespace:
+
+```bash
+bash validation/run_mxcr_filesink_docker.sh local/mosaix-filesink:native one result/mxcr_filesink_one_NEW
+bash validation/run_mxcr_filesink_docker.sh local/mosaix-filesink:native six result/mxcr_filesink_six_NEW
+```
+
+Use the six-source config and a fresh output for the fan-out check. The capture
+command waits for FileSink to create each 304-byte header before declaring
+READY. The sender waits for writable PUSH peers and sends the full file in
+single-part messages, including the original header and JSON. Chunks can split
+DATA records and have no relationship to TF boundaries. PUSH HWM and send
+timeouts bound backpressure. `--data-only` prevalidates every record; omit it
+for opaque replay after file-header validation.
+
+EOF is the sender's local end of input. Nothing is appended to MXCR. The sender
+receipt records only the bytes it enqueued. Capture waits until every sink has
+written the expected body size using unbuffered output, then sends SIGINT to
+FairMQ for graceful STOP. This order matters because FileSink discards messages
+received during PostRun. Capture waits for each process to finish, checks the
+v1 FILESNK/FILETRL envelopes, compares the body against the input and publishes
+the recovered MXCR and receipt. `restore SINK_DAT ORIGINAL_MXCR OUTPUT_MXCR`
+can repeat the comparison independently. Transport drain and restored-byte
+equality describe storage, while chip readout completion remains unknown.
+
+## ROOT-derived DATA export
+
+```bash
+r=result/mosaix_chain_01/response
+bash environment/run.sh python3 -B -m mosaixReplayer.mxcr_export \
+  --input "$r/digitized_timeframes.root" --timing "$r/timing_config.json" \
+  --profile mosaixReplayer/configs/mxcr_simulation.json --output result/mxcr_sim_empty_NEW
+```
+
+Inputs are MOSAIX window response ROOT and its exact timing snapshot. The exporter
+uses physical window identity and emitted CellIDs from the response, and
+enumerates complete windows from the six clock timelines. For the selected
+model it writes one DATA per tile per complete window. The simulated chips
+have distinct identities and a logical tile → GTA identity permutation.
+The wrapper uses info high=1, field=1, flags=0, sequence starting at 0 and
+incrementing per layer/file modulo 256. These are simulation assumptions.
+The file retains finite window counters and a simulation creation timestamp.
+Exact scheduling times, offsets and hashes stay in a separate sender index.
+To replay scheduled output, add endpoint/method to each source row in a copy of
+the manifest beside the original manifest and use it as the sender config.
+The sender verifies file and index digests, full byte coverage and nondecreasing
+time, and supports `--speed` for indexed playback.
+
+The all-empty ROOT produced 2,400 empty records for layer 0 and 2,388 for each
+other layer, matching complete windows after partial endpoints were excluded.
+The existing hit-bearing ROOT was rejected before any finalized .mxcr or
+success manifest. The hit-body builder groups integrated pixels by Region,
+including multiple pixels per tile and different Regions. A verified chip
+Packet Checksum implementation is still required to enable hit-file export.
+The existing periodic-trigger model and independent clocks remain in place;
+this DATA export emits no unsupported TRIGGER, HEARTBEAT, status or board
+records. Simulation tile orientation and the produced metadata have no
+independent hardware compatibility verification yet.
+
+## Local verification checkpoints
+
+The pinned EIC Docker Replay suite passed 40 tests. The measured DATA prefix
+was decoded on macOS and in the pinned EIC Docker image. Independently, one and six loopback PULL test clients received all
+150,651 bytes per source in order, verified against the measured SHA-256.
+These PULL clients were test harnesses. The sender was unpaced, with 64 KiB
+messages and HWM 8. End-to-end harness time, including the sender's DATA scan,
+was 0.254 s for one source and 1.368 s for six; the slowest send loop took
+4.5 and 24 ms respectively. These small-prefix diagnostics do not measure
+sustained rate or FileSink performance.
+
+The fixed EIC Docker image has Python and ZeroMQ. FileSink is supplied by
+the separately built sandbox runtime. The capture and restoration recipes
+document the target interface; successful FileSink runs require the separate
+runtime and receipts. The measured prefix and generated six-layer empty
+sample are under ignored `result/mxcr_run540_prefix_01/` and
+`result/mxcr_sim_empty_01/`, respectively.
