@@ -209,6 +209,19 @@ startup and DATA validation). The slowest sender loop took 135.85 ms to
 enqueue its input. Local artifacts are in `result/mxcr_run540_benchmark_02/`
 and `result/mxcr_filesink_benchmark_02/`.
 
+The original 1,500,000,000-byte file was also mounted read-only into the
+sender and FileSink containers for a one-source opaque replay, including all
+bytes after the kind `3` boundary. The sender checked the file header, sent
+1,431 chunks (up to 1 MiB) and enqueued the payload in 16.330 s. FileSink
+drained in 40.762 s from READY (36.80 MB/s including sender startup and
+input hashing), wrote 1,431 messages, and closed normally. Independent
+`cmp` confirmed the restored file equals the original, with SHA-256
+`f1a950b085551fdd66c50859a6dcdcfcf5be897a3fff726ebbb258100175b002`.
+The result establishes opaque transport and storage across the unsupported
+record boundary. The replay does not decode those records or establish
+hardware run completeness. Logs and receipts are in
+`result/mxcr_run540_opaque_01/`.
+
 The ROOT-generated test used six distinct empty MXCR files and their
 exported sender schedules. All six passed structural DATA validation, ran
 through the real FileSink instances, and matched the original generated files
