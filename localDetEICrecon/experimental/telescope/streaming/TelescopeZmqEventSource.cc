@@ -453,9 +453,11 @@ private:
   bool m_workerStopped{};
 };
 
-TelescopeZmqEventSource::TelescopeZmqEventSource(std::string resourceName,
-                                                 JApplication *application)
-    : JEventSource(std::move(resourceName), application) {
+TelescopeZmqEventSource::TelescopeZmqEventSource(
+    std::string resourceName, JApplication *application,
+    std::unique_ptr<telescope::GeometryAlignmentService> alignment)
+    : JEventSource(std::move(resourceName), application),
+      m_alignment(std::move(alignment)) {
   SetTypeName("TelescopeZmqEventSource");
   SetPrefix("telescope_zmq_source");
   SetCallbackStyle(CallbackStyle::ExpertMode);
@@ -636,6 +638,12 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
     const auto rawHitObjects = decoded.metadata.rawTrackerHitObjects;
     auto frame = std::make_unique<podio::Frame>(std::move(decoded.frame));
     insertFrameIntoEvent(event, std::move(frame), m_collectionTypes);
+    if (m_alignment) {
+      auto assignment = std::make_unique<telescope::GeometryAlignmentService::Assignment>(
+          m_alignment->accept(received.sequence));
+      event.Insert(assignment.get());
+      assignment.release();
+    }
     ++m_dataMessagesEmitted;
     m_lastStreamId = received.streamId;
     m_lastDataSequence = received.sequence;

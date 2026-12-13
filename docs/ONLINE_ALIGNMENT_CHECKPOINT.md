@@ -85,3 +85,9 @@ b=build/online_alignment_svt_20261213
 bash environment/run.sh bash -c 'export LD_LIBRARY_PATH="/work/$1:$LD_LIBRARY_PATH"; exec "$1/TelescopeAlignmentGeometryTest" "$2" 272631839' \
   checkpoint "$b" result/native_smoke/controller/input/initial.xml
 ```
+
+## JANA 入力境界の接続
+
+ZeroMQ Source に補正サービスを注入した場合、DATA を JEvent に変換する受付処理で wire sequence を使って Assignment を固定する。JEvent がその snapshot を所有する。AlignmentContextFactory は要求された事象の Assignment を読み、同じ snapshot を GeometryContext に保持する。今回の Source は1 DATAを1 JEventに変換する。通常の plugin generator は補正サービスを注入しない。
+
+固定ランタイムの単一・4 worker の Source 試験では、合成の64 DATA を sequence 32 で version 0 から 1 へ切り替えた。各事象の sequence、版、GeometryContext 内の補正値を確認し、既存の identity・payload・EOS の検証も維持した。ログは `result/online_alignment_jana_20261214/{build,ctest}.log`。実 SVT 再構成への context 伝播と同一 EICrecon PID の ROOT 比較は未実装。

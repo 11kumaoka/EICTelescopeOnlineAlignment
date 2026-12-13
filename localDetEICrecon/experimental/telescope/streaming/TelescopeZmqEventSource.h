@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../alignment/AlignedDD4hepDetectorElement.h"
+
 #include <JANA/JEventSource.h>
 #include <JANA/JEventSourceGeneratorT.h>
 
@@ -13,7 +15,9 @@ class JApplication;
 
 class TelescopeZmqEventSource final : public JEventSource {
 public:
-  TelescopeZmqEventSource(std::string resourceName, JApplication *application);
+  TelescopeZmqEventSource(
+      std::string resourceName, JApplication *application,
+      std::unique_ptr<telescope::GeometryAlignmentService> alignment = nullptr);
   ~TelescopeZmqEventSource() override;
 
   void Open() override;
@@ -51,6 +55,8 @@ private:
   Parameter<std::string> m_advertisedEndpoint{
       this, "advertised_endpoint", "",
       "Sender-visible endpoint recorded separately from the bind endpoint"};
+
+  std::unique_ptr<telescope::GeometryAlignmentService> m_alignment;
 
   std::unique_ptr<ReceiverWorker> m_receiver;
   std::string m_endpoint;
