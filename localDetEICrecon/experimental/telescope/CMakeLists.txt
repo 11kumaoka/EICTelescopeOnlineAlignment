@@ -28,14 +28,18 @@ target_link_libraries(TelescopeTracking PRIVATE EICrecon::algorithms_tracking_li
   JANA::jana2_shared_lib DD4hep::DDCore DD4hep::DDRec Acts::Core Acts::PluginDD4hep
   ${ACTS_EXAMPLES_FRAMEWORK} EDM4EIC::edm4eic algorithms::core nlohmann_json::nlohmann_json spdlog::spdlog)
 
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(AlignmentServiceTest tools/AlignmentServiceTest.cc)
+  add_test(NAME AlignmentServiceTest COMMAND AlignmentServiceTest)
+  add_executable(TelescopeAlignmentGeometryTest tools/TelescopeAlignmentGeometryTest.cc)
+  target_link_libraries(TelescopeAlignmentGeometryTest PRIVATE
+    Acts::Core Acts::PluginDD4hep DD4hep::DDCore)
+endif()
+
 option(TELESCOPE_BUILD_STREAMING_SERIALIZATION
   "Build the JANA/ZeroMQ-independent PODIO FlatBuffers prototype" OFF)
 if(TELESCOPE_BUILD_STREAMING_SERIALIZATION)
-  include(CTest)
-  if(BUILD_TESTING)
-    add_executable(AlignmentServiceTest tools/AlignmentServiceTest.cc)
-    add_test(NAME AlignmentServiceTest COMMAND AlignmentServiceTest)
-  endif()
   add_subdirectory(
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/serialization
     ${CMAKE_CURRENT_BINARY_DIR}/streaming_serialization)

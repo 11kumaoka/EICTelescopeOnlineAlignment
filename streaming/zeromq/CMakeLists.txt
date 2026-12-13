@@ -13,6 +13,14 @@ endif()
 
 find_package(cppzmq CONFIG REQUIRED)
 
+# Some ZeroMQ find modules expose paths without the target used by cppzmq.
+if(NOT TARGET libzmq AND ZeroMQ_LIBRARY AND ZeroMQ_INCLUDE_DIR)
+  add_library(libzmq UNKNOWN IMPORTED)
+  set_target_properties(libzmq PROPERTIES
+    IMPORTED_LOCATION "${ZeroMQ_LIBRARY}"
+    INTERFACE_INCLUDE_DIRECTORIES "${ZeroMQ_INCLUDE_DIR}")
+endif()
+
 if(NOT TARGET TelescopeTimeframeSerialization)
   add_subdirectory(
     ${CMAKE_CURRENT_SOURCE_DIR}/../serialization
