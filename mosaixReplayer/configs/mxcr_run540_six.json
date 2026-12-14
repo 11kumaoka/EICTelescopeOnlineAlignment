@@ -1,0 +1,46 @@
+{
+  "sources": [
+    {
+      "layer": 0,
+      "chip": "BAM16_L1W11_S5",
+      "file": "../../result/mxcr_run540_prefix_01/sample.mxcr",
+      "method": "connect",
+      "endpoint": "tcp://127.0.0.1:28120"
+    },
+    {
+      "layer": 1,
+      "chip": "BAM16_L1W11_S5",
+      "file": "../../result/mxcr_run540_prefix_01/sample.mxcr",
+      "method": "connect",
+      "endpoint": "tcp://127.0.0.1:28121"
+    },
+    {
+      "layer": 2,
+      "chip": "BAM16_L1W11_S5",
+      "file": "../../result/mxcr_run540_prefix_01/sample.mxcr",
+      "method": "connect",
+      "endpoint": "tcp://127.0.0.1:28122"
+    },
+    {
+      "layer": 3,
+      "chip": "BAM16_L1W11_S5",
+      "file": "../../result/mxcr_run540_prefix_01/sample.mxcr",
+      "method": "connect",
+      "endpoint": "tcp://127.0.0.1:28123"
+    },
+    {
+      "layer": 4,
+      "chip": "BAM16_L1W11_S5",
+      "file": "../../result/mxcr_run540_prefix_01/sample.mxcr",
+      "method": "connect",
+      "endpoint": "tcp://127.0.0.1:28124"
+    },
+    {
+      "layer": 5,
+      "chip": "BAM16_L1W11_S5",
+      "file": "../../result/mxcr_run540_prefix_01/sample.mxcr",
+      "method": "connect",
+      "endpoint": "tcp://127.0.0.1:28125"
+    }
+  ]
+}

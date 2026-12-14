@@ -187,7 +187,7 @@ class WindowResponse:
     def __init__(self, plan, adapter, duration_ps, width_ps, threshold_ev, merge_truth,
                  record_timing_truth):
         self.plan = plan
-        self.timing = TimingCursor(plan)
+        self.timing = TimingCursor(plan, observe_resets=isinstance(adapter, MosaixAdapter))
         self.sources = validate_acquisition(plan.acquisition_config())
         self.slots = {source['source_id']: index for index, source in enumerate(self.sources)}
         self.adapter = adapter

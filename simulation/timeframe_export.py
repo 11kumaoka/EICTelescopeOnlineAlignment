@@ -43,6 +43,8 @@ KINDS = {
     4: ('board', 'physics_trigger', ('ObsPhysicsCount', 'ObsPattern')),
     5: ('sensor', 'pixel_data', ('ObsLocalSyncCount', 'ObsLocalTriggerCount',
                                  'ObsPixelX', 'ObsPixelZ', 'ObsSignal')),
+    6: ('board', 'counter_reset', ('ObsPattern',)),
+    7: ('sensor', 'counter_reset', ('ObsPattern',)),
 }
 KIND_IDS = {(scope, kind): code for code, (scope, kind, _) in KINDS.items()}
 
@@ -96,7 +98,13 @@ def append_observation(columns, sources, slots, record, scheduled_ps=None):
               'ObsClockCounter': integer(record['clock_counter'], 'clock_counter', 0,
                                          2**source['timestamp_counter_bits'] - 1)}
     for column in fields:
-        values[column] = _payload_value(record[PAYLOAD[column][0]], column, source)
+        if record['kind'] == 'counter_reset':
+            if 'ObsTile' not in columns:
+                raise ValueError('Reset observations require MOSAIX columns')
+            values[column] = integer(record['previous_clock_counter'], column, 0,
+                                     2**source['timestamp_counter_bits'] - 1)
+        else:
+            values[column] = _payload_value(record[PAYLOAD[column][0]], column, source)
     for column in OBSERVATION_COLUMNS:
         columns[column].append(values.get(column, 0))
     if 'ObsTile' in columns:
@@ -126,7 +134,13 @@ def observation_rows(columns, sources):
                                      2**source['timestamp_counter_bits'] - 1),
         }
         for column in active:
-            record[PAYLOAD[column][0]] = _payload_value(row[column], column, source)
+            if kind == 'counter_reset':
+                if not mosaix:
+                    raise ValueError('Reset observations require MOSAIX columns')
+                record['previous_clock_counter'] = integer(row[column], column, 0,
+                                                           2**source['timestamp_counter_bits'] - 1)
+            else:
+                record[PAYLOAD[column][0]] = _payload_value(row[column], column, source)
         if mosaix:
             if code == 5:
                 record['tile'] = integer(row['ObsTile'], 'tile', 0, TILES - 1)

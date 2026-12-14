@@ -247,8 +247,9 @@ class TimingPlan:
 class TimingCursor:
     """Monotonic observation sequence and local receive counts across entries."""
 
-    def __init__(self, plan):
+    def __init__(self, plan, *, observe_resets=False):
         self.plan = plan
+        self.observe_resets = observe_resets
         self._events = iter(plan._events())
         self._pending = next(self._events, None)
         self._time_ps = -1
@@ -288,6 +289,18 @@ class TimingCursor:
             'observation_sequence': None,
         }
         self._truth_count += 1
+        if kind == 'counter_reset' and self.observe_resets:
+            # The simulation observes both register values on the same oscillator edge.
+            # Before the reset, account for an oscillator tick on the reset edge itself.
+            before = clock.initial_counter
+            if time_ps:
+                previous_ps = time_ps - 1
+                advance = clock.oscillator_ticks(time_ps) - clock.oscillator_ticks(previous_ps)
+                before = (clock.sample(previous_ps).raw_counter + advance) % clock.modulus
+            record = self._observation(source, kind, sample.raw_counter)
+            record['previous_clock_counter'] = before
+            truth['observation_sequence'] = record['sequence']
+            return record, truth
         if kind in ('counter_reset', 'initial_window_state') or payload.get('received') is False:
             return None, truth
         record = self._observation(source, kind, sample.raw_counter)
