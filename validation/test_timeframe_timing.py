@@ -151,6 +151,19 @@ class TimingAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'backward'):
             list(cursor.advance_through(first.end_ps))
 
+    def test_observed_reset_latches_the_counter_on_the_same_edge(self):
+        config = fast_config()
+        sensor = config['sensors'][0]
+        sensor.update(initial_counter=7, counter_resets=[{'time_ps': 3, 'value': 5}])
+        cursor = TimingCursor(TimingPlan(config), observe_resets=True)
+        observations = [record for record, _ in cursor.advance_through(3)
+                        if record is not None and record['source_id'] == 'layer0']
+        reset = next(row for row in observations if row['kind'] == 'counter_reset')
+        self.assertEqual((reset['previous_clock_counter'], reset['clock_counter']), (2, 5))
+        self.assertEqual(observations[-1]['clock_counter'], 5)
+        self.assertLess(reset['sequence'], observations[-1]['sequence'])
+        self.assertNotIn('time_ps', reset)
+
     def test_large_schedule_can_be_traversed_incrementally(self):
         config = fast_config()
         config['board']['period_ticks'] = 1

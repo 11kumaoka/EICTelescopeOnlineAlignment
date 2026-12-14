@@ -83,6 +83,8 @@ def _observation_inputs(directory):
                     raise ValueError(f"Invalid observation in {source}")
                 kind = record.get("kind")
                 extra = fields.get((scope, kind)) if isinstance(kind, str) else None
+                if kind == "counter_reset" and schema == MOSAIX_OBSERVATION_SCHEMA:
+                    extra = {"previous_clock_counter"}
                 if kind == "pixel_data":
                     if schema == MOSAIX_OBSERVATION_SCHEMA:
                         extra = extra | {"tile"} if extra is not None else None

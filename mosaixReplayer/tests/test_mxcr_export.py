@@ -8,6 +8,7 @@ from unittest.mock import patch
 from mosaixReplayer.mxcr import decode, decode_payload, records
 from mosaixReplayer.mxcr_export import MOSAIX_OBSERVATION_SCHEMA, data_record, digest, export, hit_body
 from mosaixReplayer.mxcr_filesink import scheduled_ranges
+from mosaixReplayer.mxcr_sync import builder_rows
 
 
 class MxcrExportTests(unittest.TestCase):
@@ -63,3 +64,8 @@ class MxcrExportTests(unittest.TestCase):
                 self.assertEqual(len(ranges), row['records'] + 1)
                 self.assertEqual(ranges[0][0], 0)
                 self.assertGreater(ranges[-1][0], 0)
+            self.assertEqual(list(builder_rows(output)), [])
+            sidecar = output / 'sync-observations.jsonl'
+            sidecar.write_text('{}\n')
+            with self.assertRaisesRegex(ValueError, 'sidecar digest mismatch'):
+                list(builder_rows(output))

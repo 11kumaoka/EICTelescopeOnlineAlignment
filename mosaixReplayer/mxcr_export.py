@@ -12,13 +12,15 @@ import zlib
 
 from geometry.mosaix import decode as decode_cell
 from research_common import digest, write_json
-from simulation.timeframe_export import MOSAIX_OBSERVATION_SCHEMA
+from simulation.timeframe_export import (MOSAIX_OBSERVATION_COLUMNS, MOSAIX_OBSERVATION_SCHEMA,
+                                         OBSERVATION_COLUMNS, observation_rows)
 from simulation.timeframe_response import EMITTED, SIGNAL_COLUMNS, WINDOW_COLUMNS
 from simulation.timeframe_root import read_columns, read_timeframes
 from simulation.timeframe_timing import TimingPlan
 
 from .mxcr import DATA_HEADER, FILE_HEADER, REGION_BOUNDS, gta_to_uta, packet_checksum
 
+SYNC_SCHEMA = 'mosaix-mxcr-sync-v1'
 PROFILE = 'mosaix-mxcr-simulation-v1'
 
 
@@ -89,15 +91,52 @@ def collect_hits(database, columns, slots):
     for frame in columns:
         windows = zip(*(frame[key] for key in WINDOW_COLUMNS))
         windows = list(windows)
-        for index, cell, _, disposition, _ in zip(*(frame[key] for key in SIGNAL_COLUMNS)):
+        for index, cell, _, disposition, sequence in zip(*(frame[key] for key in SIGNAL_COLUMNS)):
             if disposition != EMITTED:
                 continue
             slot, window, start, end, flags = windows[index]
             layer, tile, column, row = decode_cell(cell)
             if flags or slots[slot]['source_id'] != f'layer{layer}':
                 raise ValueError('Emitted signal disagrees with its physical window')
-            database.execute('INSERT INTO hits VALUES (?,?,?,?,?,?,?)',
-                             (layer, window, start, end, tile, column, row))
+            database.execute('INSERT INTO hits VALUES (?,?,?,?,?,?,?,?)',
+                             (layer, window, start, end, tile, column, row, f'{sequence:020d}'))
+
+
+
+def write_sync(database, input_path, acquisition, path, reset_counts):
+    sources = acquisition['sources']
+    # The public decoder requires the schedule column in its shape. Supply zeros
+    # locally so this export never reads actual sender times.
+    declared = OBSERVATION_COLUMNS | {'ObsTile': MOSAIX_OBSERVATION_COLUMNS['ObsTile']}
+    for frame in read_columns(input_path, declared):
+        frame['ObsScheduledPs'] = [0] * len(frame['ObsKind'])
+        for slot, row, _ in observation_rows(frame, sources):
+            key = f"{row['sequence']:020d}"
+            if row['kind'] == 'counter_reset':
+                reset_counts[row['source_id']] -= 1
+            if row['kind'] == 'pixel_data':
+                link = database.execute(
+                    'SELECT packet,pixel,tile,col,row FROM links WHERE layer=? AND sequence=?',
+                    (int(row['source_id'][5:]), key)).fetchone()
+                expected = tuple(row.pop(k) for k in ('tile', 'pixel_x', 'pixel_z'))
+                if link is None or link[2:] != expected:
+                    raise ValueError('MXCR pixel link disagrees with response observation')
+                row['packet'], row['pixel'] = link[:2]
+                database.execute('DELETE FROM links WHERE layer=? AND sequence=?',
+                                 (int(row['source_id'][5:]), key))
+            database.execute('INSERT INTO observations VALUES (?,?,?)', (slot, key, json.dumps(row)))
+    if any(reset_counts.values()):
+        raise ValueError('ROOT lacks the configured reset observations; rerun the MOSAIX response')
+    if database.execute('SELECT 1 FROM links LIMIT 1').fetchone():
+        raise ValueError('An MXCR pixel had no response observation')
+    with path.open('x') as stream:
+        previous_slot = None
+        for slot, key, row in database.execute('SELECT * FROM observations ORDER BY slot,sequence'):
+            sequence = 0 if slot != previous_slot else sequence + 1
+            if int(key) != sequence:
+                raise ValueError('Invalid response observation sequence')
+            previous_slot = slot
+            print(row, file=stream)
 
 
 def export(input_path, timing_path, profile_path, output):
@@ -118,8 +157,10 @@ def export(input_path, timing_path, profile_path, output):
     entries = []
     completed = []
     with TemporaryDirectory(dir=output) as work, closing(sqlite3.connect(Path(work) / 'hits.db')) as db:
-        db.execute('CREATE TABLE hits (layer, window, start, end, tile, col, row, '
+        db.execute('CREATE TABLE hits (layer, window, start, end, tile, col, row, sequence, '
                    'PRIMARY KEY(layer,window,tile,col,row)) WITHOUT ROWID')
+        db.execute('CREATE TABLE links (layer,sequence,packet,pixel,tile,col,row, PRIMARY KEY(layer,sequence))')
+        db.execute('CREATE TABLE observations (slot,sequence,record, PRIMARY KEY(slot,sequence))')
         collect_hits(db, read_columns(input_path, WINDOW_COLUMNS | SIGNAL_COLUMNS), slots)
         expected_pixels, = db.execute('SELECT COUNT(*) FROM hits').fetchone()
         written_pixels = 0
@@ -148,15 +189,19 @@ def export(input_path, timing_path, profile_path, output):
                     if window.partial_at_start or window.partial_at_end:
                         continue
                     pixels = {}
-                    for start, end, tile, col, row in db.execute(
-                            'SELECT start,end,tile,col,row FROM hits WHERE layer=? AND window=?',
+                    for start, end, tile, col, row, obs_sequence in db.execute(
+                            'SELECT start,end,tile,col,row,sequence FROM hits WHERE layer=? AND window=?',
                             (layer, window.index)):
                         if (start, end) != (window.start_ps, window.end_ps):
                             raise ValueError('Signal window does not match timing profile')
-                        pixels.setdefault(tile, []).append((col, row))
+                        pixels.setdefault(tile, []).append((col, row, obs_sequence))
                     for logical, gta in enumerate(spec['logical_tile_to_gta']):
-                        tile_pixels = pixels.get(logical, ())
-                        put(data_record(gta, window.index, sequence, tile_pixels, profile), when)
+                        tile_pixels = sorted(pixels.get(logical, ()))
+                        put(data_record(gta, window.index, sequence,
+                                        [(col, row) for col, row, _ in tile_pixels], profile), when)
+                        for pixel, (col, row, obs_sequence) in enumerate(tile_pixels):
+                            db.execute('INSERT INTO links VALUES (?,?,?,?,?,?,?)',
+                                       (layer, obs_sequence, sequence, pixel, logical, col, row))
                         written_pixels += len(tile_pixels)
                         sequence += 1
                 size = stream.tell()
@@ -167,9 +212,19 @@ def export(input_path, timing_path, profile_path, output):
                                 index=str(index.relative_to(output)), index_sha256=digest(index)))
         if written_pixels != expected_pixels:
             raise ValueError('Some emitted pixels were outside the exported complete windows')
+        sync = output / 'sync-observations.jsonl'
+        acquisition = plan.acquisition_config()
+        write_sync(db, input_path, acquisition, sync, {
+            item['source_id']: len(item.get('counter_resets', ()))
+            for item in [timing['board'], *timing['sensors']]
+        })
     for temp_file, target in completed:
         temp_file.rename(target)
     write_json(output / 'manifest.json', dict(schema=PROFILE, sources=entries,
+                   sync={'schema': SYNC_SCHEMA, 'file': sync.name, 'sha256': digest(sync),
+                         'acquisition': acquisition,
+                         'logical_tile_to_gta': {f"layer{row['layer']}": row['logical_tile_to_gta']
+                                                 for row in profile['layers']}},
                    duration_ps=plan.stop_ps, geometry_sha256=metadata['geometry']['sha256'],
                    timing_sha256=digest(timing_path), profile_sha256=digest(profile_path),
                    input_sha256=digest(input_path), hardware_compatibility='unverified'))
