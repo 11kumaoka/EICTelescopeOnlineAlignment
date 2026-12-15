@@ -203,6 +203,10 @@ std::size_t verifyOfficialFile(const std::filesystem::path &path,
 
 } // namespace
 
+std::size_t inspectMilleFile(const std::filesystem::path& path, bool doublePrecision) {
+  return verifyOfficialFile(path, doublePrecision);
+}
+
 const char *dataReusePolicyName(DataReusePolicy policy) {
   switch (policy) {
   case DataReusePolicy::disjointAcceptedTracks:

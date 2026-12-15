@@ -207,3 +207,33 @@ Collector の連続・非再利用セッションでは、`--expected-batches 0`
 結果は `stage-b-ctest.log`。この試験の Collector セッションは単一
 geometry ID。補正版別の分離、再構成と並行した Pede、独立入力での候補
 検証、受理した候補の自動適用は未接続。
+
+### 補正版別のMille出力
+
+`TelescopeMille:outputMode=versioned-file` は補正版の付いた事象を要求する。
+`TelescopeMille:output` に新規ディレクトリを指定する。既定の完全 batch
+サイズは1000 accepted tracks。補正版が変わった場合や EOS で残った短い
+ファイルは `.incomplete` に確定する。遅延 worker の旧版事象も、新版に
+混ぜず旧版の別ファイルへ格納する。完全 batch は公式 Mille reader で件数を
+再確認し、書き込み終了後に completion receipt を公開する。
+この receipt の `pede_eligible` は件数による区分で、候補の品質や
+適用可能な parent version を判定するものではない。
+
+保存済み SVT シミュレーション8事象を batch サイズ2で再生した。
+1 worker と4 worker の両方で、version 0/1/2 の完全 batch が各1件、
+端数が計2件だった。全レコードを監査の受付 sequence と照合し、ROOT の
+Channel payload と再構成監査は従来の A/B/C 試験と一致した。
+4 worker 側では、先に完了した新版事象の後で完了した旧版事象も
+別の旧版端数ファイルに残った。固定環境の CTest 全8件が通過した。
+ログは `verification-versioned-mille-compare-1.log`、
+`verification-versioned-mille-pass-4.log` と `stage-b-versioned-ctest.log`。
+
+```sh
+unset TESTBENCH_CONTAINER TESTBENCH_IMAGE TESTBENCH_PLATFORM
+export MILLEPEDE_PREFIX=external/online_alignment_runtime_20261213_local/install
+d=result/online_alignment_eicrecon_20261214
+bash environment/run.sh python3 -B "$d/verify-versioned-mille.py" verification-versioned-new 4
+```
+
+Pede の非同期起動、独立事象を使う候補検証、古い結果の照合と
+後続事象への自動適用は未接続。MOSAIX 実入力は未検証。

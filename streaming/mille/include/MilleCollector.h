@@ -12,6 +12,8 @@ class TimeframeReceiver;
 
 namespace eic::telescope::streaming::mille {
 
+std::size_t inspectMilleFile(const std::filesystem::path& path, bool doublePrecision);
+
 struct CollectorConfig {
   std::filesystem::path outputPath;
   std::filesystem::path reportPath;
