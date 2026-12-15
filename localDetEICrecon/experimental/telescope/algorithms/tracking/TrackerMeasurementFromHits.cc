@@ -180,7 +180,7 @@ void TrackerMeasurementFromHits::process(const Input& input, const Output& outpu
       const auto z = vol_ctx->localToWorld(dd4hep::Position(0, 0, dd4hep::mm));
       const Acts::Vector3 gx((x.x()-origin.x())/dd4hep::mm, (x.y()-origin.y())/dd4hep::mm, (x.z()-origin.z())/dd4hep::mm);
       const Acts::Vector3 gz((z.x()-origin.x())/dd4hep::mm, (z.y()-origin.y())/dd4hep::mm, (z.z()-origin.z())/dd4hep::mm);
-      const auto rotation = surface->localToGlobalTransform(gctx).linear().eval();
+      const auto rotation = surface->localToGlobalTransform(m_acts_context->getActsGeometryContext()).linear().eval();
       Acts::SquareMatrix2 jacobian;
       jacobian << rotation.col(0).dot(gx), rotation.col(0).dot(gz),
                   rotation.col(1).dot(gx), rotation.col(1).dot(gz);

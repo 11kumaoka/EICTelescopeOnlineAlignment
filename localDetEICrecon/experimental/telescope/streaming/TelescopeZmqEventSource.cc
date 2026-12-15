@@ -8,6 +8,8 @@
 #include <algorithms/tracking/ActsGeometryProvider.h>
 #include <algorithms/interfaces/ActsSvc.h>
 #include <cmath>
+#include <array>
+#include <fstream>
 #include <JANA/JException.h>
 #include <edm4eic/RawTrackerHitCollection.h>
 #include <edm4hep/EventHeaderCollection.h>
@@ -470,30 +472,65 @@ TelescopeZmqEventSource::TelescopeZmqEventSource(
 TelescopeZmqEventSource::~TelescopeZmqEventSource() = default;
 
 void TelescopeZmqEventSource::Open() {
-  if (*m_alignmentVolume) {
+  if (*m_alignmentVolume || !(*m_alignmentPlan).empty()) {
     bool eventAlignment = false;
     GetApplication()->SetDefaultParameter("TelescopeTracking:eventAlignment", eventAlignment);
     if (!eventAlignment) {
       throw JException("SVT alignment requires TelescopeTracking:eventAlignment=true");
     }
     if (m_alignment || !std::isfinite(*m_alignmentY) ||
-        (*m_alignmentVolume & 255U) != 31U) {
+        (*m_alignmentVolume && (!(*m_alignmentPlan).empty() || (*m_alignmentVolume & 255U) != 31U))) {
       throw JException("Invalid SVT alignment configuration");
     }
     const auto geometry = algorithms::ActsSvc::instance().acts_geometry_provider();
-    const auto* surface = geometry->surfaceMap().at(*m_alignmentVolume);
-    const auto* element = dynamic_cast<const telescope::AlignedDD4hepDetectorElement*>(
-        surface->surfacePlacement());
-    if (!element) {
-      throw JException("SVT alignment requires the patched EICrecon geometry provider");
+    telescope::SensorTransforms transforms;
+    auto addUpdate = [&](std::uint64_t sequence, std::uint64_t volume,
+                         const Acts::Vector3& translation, const Acts::Vector3& rotation) {
+      if ((!m_alignmentUpdates.empty() && sequence <= m_alignmentUpdates.back().firstSequence) ||
+          !translation.allFinite() || !rotation.allFinite() || !std::isfinite(rotation.norm())) {
+        throw JException("Invalid alignment update");
+      }
+      const auto* surface = geometry->surfaceMap().at(volume);
+      const auto* element = dynamic_cast<const telescope::AlignedDD4hepDetectorElement*>(
+          surface->surfacePlacement());
+      if (!element) {
+        throw JException("Alignment requires the patched EICrecon geometry provider");
+      }
+      auto& moved = transforms.try_emplace(volume, element->nominalTransform()).first->second;
+      moved.translation() += translation;
+      const double angle = rotation.norm();
+      if (angle != 0.) {
+        moved.linear() = (Eigen::AngleAxisd(angle, rotation / angle) * moved.linear()).eval();
+      }
+      if (!moved.matrix().allFinite()) {
+        throw JException("Invalid composed alignment transform");
+      }
+      m_alignmentUpdates.push_back({sequence, transforms});
+    };
+    if (*m_alignmentVolume) {
+      addUpdate(*m_alignmentBoundary, *m_alignmentVolume, {0., *m_alignmentY, 0.},
+                Acts::Vector3::Zero());
+    } else {
+      std::ifstream input(*m_alignmentPlan);
+      const auto plan = nlohmann::json::parse(input);
+      if (!plan.is_array() || plan.empty()) {
+        throw JException("Alignment plan must contain ordered updates");
+      }
+      for (const auto& update : plan) {
+        if (!update.at("first_sequence").is_number_unsigned() ||
+            !update.at("volume_id").is_number_unsigned()) {
+          throw JException("Alignment sequence and volume must be unsigned integers");
+        }
+        const auto shift = update.at("translation_mm").get<std::array<double, 3>>();
+        const auto rotation = update.at("rotation_vector_rad").get<std::array<double, 3>>();
+        addUpdate(update.at("first_sequence").get<std::uint64_t>(),
+                  update.at("volume_id").get<std::uint64_t>(),
+                  Eigen::Map<const Acts::Vector3>(shift.data()),
+                  Eigen::Map<const Acts::Vector3>(rotation.data()));
+      }
     }
-    auto moved = element->nominalTransform();
-    moved.translation().y() += *m_alignmentY;
     m_alignment = std::make_unique<telescope::GeometryAlignmentService>(
         telescope::SensorTransforms{});
-    if (!m_alignment->schedule(0, 1, *m_alignmentBoundary, {{*m_alignmentVolume, moved}})) {
-      throw JException("Could not schedule SVT alignment transition");
-    }
   }
   const auto resource = parseResource(GetResourceName());
   m_endpoint = resource.endpoint;
@@ -667,6 +704,21 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
     const auto rawHitObjects = decoded.metadata.rawTrackerHitObjects;
     auto frame = std::make_unique<podio::Frame>(std::move(decoded.frame));
     insertFrameIntoEvent(event, std::move(frame), m_collectionTypes);
+    std::optional<AlignmentUpdate> due;
+    auto version = m_alignmentVersion;
+    while (!m_alignmentUpdates.empty() &&
+           received.sequence >= m_alignmentUpdates.front().firstSequence) {
+      due = std::move(m_alignmentUpdates.front());
+      m_alignmentUpdates.pop_front();
+      ++version;
+    }
+    if (due) {
+      if (!m_alignment->schedule(m_alignmentVersion, version, due->firstSequence,
+                                 std::move(due->transforms))) {
+        throw JException("Could not schedule alignment update");
+      }
+      m_alignmentVersion = version;
+    }
     if (m_alignment) {
       auto assignment = std::make_unique<telescope::GeometryAlignmentService::Assignment>(
           m_alignment->accept(received.sequence));

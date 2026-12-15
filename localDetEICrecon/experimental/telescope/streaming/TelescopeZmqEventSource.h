@@ -6,6 +6,7 @@
 #include <JANA/JEventSourceGeneratorT.h>
 
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -62,6 +63,14 @@ private:
       this, "alignment_first_sequence", 0, "First DATA sequence using the known correction"};
   Parameter<double> m_alignmentY{
       this, "alignment_global_y_mm", 0., "Known SVT Global Y translation in mm"};
+  Parameter<std::string> m_alignmentPlan{
+      this, "alignment_plan", "", "JSON array of ordered rigid sensor corrections"};
+  struct AlignmentUpdate {
+    std::uint64_t firstSequence;
+    telescope::SensorTransforms transforms;
+  };
+  std::deque<AlignmentUpdate> m_alignmentUpdates;
+  std::uint64_t m_alignmentVersion{};
   std::unique_ptr<telescope::GeometryAlignmentService> m_alignment;
 
   std::unique_ptr<ReceiverWorker> m_receiver;

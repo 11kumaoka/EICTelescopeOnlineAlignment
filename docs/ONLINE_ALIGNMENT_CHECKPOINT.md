@@ -152,3 +152,42 @@ bash environment/run.sh python3 -B "$d/verify.py" verification-new
 単一 worker、1 DATA = 1 JEvent、ゼロ磁場・物質効果なしの既存
 NativeMilleModel による保存 SVT シミュレーションの検証である。
 自動 Pede、過去入力の再処理、実測 SVT の物理検証はこの実行の対象外。
+
+## 4 worker と予定済みの連続更新
+
+`-Ptelescope_zmq_source:alignment_plan=PATH` は、受付境界順に並んだ
+JSON 配列を読み込む。以下は保存 SVT シミュレーション試験の例。
+
+```json
+[
+  {"first_sequence": 3, "volume_id": 272631839, "translation_mm": [0, 0.15, 0], "rotation_vector_rad": [0, 0, 0]},
+  {"first_sequence": 6, "volume_id": 272631839, "translation_mm": [0, 0, 0], "rotation_vector_rad": [0.001, 0, 0]}
+]
+```
+
+更新は volume ID ごとに継承する。並進は Global mm。回転ベクトルは
+Global 軸と角度をラジアンで表し、その時点のセンサー中心を pivot とする。
+複数境界を越えて受付した場合は、該当する最後の補正まで合成済みの
+snapshot を使用する。入力受付で固定する snapshot 自体は検出器固有の
+読み出しを持たない。測定 covariance はセンサー軸と surface が一緒に
+回転するので、対応する局所座標間の変換に基準姿勢を使う。
+
+結果と実行スクリプトは `result/online_alignment_eicrecon_20261214/`。
+既存の並進のみの A/B を4 worker で再実行し、8事象について静的結果と
+照合した。ログは `verification-4workers.log`。
+予定済み A/B/C を比較するスクリプトは `verify-rotation-updates.py`。
+
+```sh
+unset TESTBENCH_CONTAINER TESTBENCH_IMAGE TESTBENCH_PLATFORM
+export MILLEPEDE_PREFIX=external/online_alignment_runtime_20261213_local/install
+d=result/online_alignment_eicrecon_20261214
+bash environment/run.sh python3 -B "$d/verify-rotation-updates.py" verification-rotation-new
+```
+
+4 worker の A/B/C 切替は `verification-rotation-updates/` に保存した。
+sequence 0～2 は A、3～5 は B、6～7 は C。対応する固定 XML の ROOT、
+hit、track、smoothed states、Mille 行と照合した。比較ログは
+`verification-rotation-comparison.log`。Mille の局所微分では省略された
+係数をゼロとして比較した。固定 XML で省略された3係数が動的経路では
+約 -1.2e-33 だった。大域ラベルには同じ照合条件を維持した。
+A 固定 ROOT は前回の A と一致し、CTest は7件通過した。
