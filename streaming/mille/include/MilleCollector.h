@@ -58,6 +58,7 @@ struct BatchCollectorConfig {
   // Zero disables the Collector-side idle deadline. This is intended for a
   // receiver-first run whose external producer may connect much later.
   int maximumConsecutiveTimeouts{10};
+  bool preserveIncompleteAtEos{false};
 };
 
 struct BatchResult {
@@ -89,7 +90,7 @@ CollectorResult collectMilleRecords(transport::TimeframeReceiver &receiver,
 // Receives one long-lived stream and durably publishes a complete Alignment
 // Batch after every acceptedTracksPerBatch DATA records. The DATA completing a
 // batch is acknowledged only after its official Mille binary, report, and
-// completion marker have all been published. EOS is valid only at a boundary.
+// completion marker have all been published. By default EOS requires a boundary.
 BatchCollectorResult
 collectMilleBatches(transport::TimeframeReceiver &receiver,
                     const BatchCollectorConfig &config);

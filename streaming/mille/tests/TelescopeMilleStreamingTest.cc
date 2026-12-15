@@ -50,7 +50,9 @@ std::vector<char> bytes(const std::filesystem::path &path) {
 
 } // namespace
 
-int main() {
+int main(int argc, char**) {
+  const bool continuous = argc > 1;
+  const std::uint64_t batchSize = continuous ? 1000 : 2;
   const auto directory = std::filesystem::temp_directory_path() /
       ("telescope-mille-streaming-test-" + std::to_string(::getpid()));
   if (!std::filesystem::create_directory(directory)) {
@@ -167,8 +169,8 @@ int main() {
     if (!direct) {
       throw std::runtime_error("official direct Batch writer unavailable");
     }
-    for (std::uint64_t local = 0; local < 2; ++local) {
-      fillRecord(*direct, 10. + static_cast<double>(2 * batchSequence + local));
+    for (std::uint64_t local = 0; local < batchSize; ++local) {
+      fillRecord(*direct, 10. + static_cast<double>(batchSize * batchSequence + local));
       direct->writeRecord();
     }
     direct->flushOutputFile();
@@ -189,15 +191,15 @@ int main() {
       eic::telescope::streaming::mille::BatchCollectorConfig config{
           batchDirectory,
           sessionReport,
-          2,
-          2,
+          batchSize,
+          continuous ? 0U : 2U,
           model,
           configuration,
           geometry,
           dataIdentity,
           eic::telescope::streaming::mille::DataReusePolicy::
               disjointAcceptedTracks,
-          0};
+          0, continuous};
       batchResultPromise.set_value(
           eic::telescope::streaming::mille::collectMilleBatches(receiver,
                                                                 config));
@@ -218,11 +220,11 @@ int main() {
     auto output = eicrecon::telescope::makeZmqMilleRecordOutput(
         {batchEndpoint, batchStreamId, model, configuration,
          geometry, 2000, 3});
-    for (std::uint64_t sequence = 0; sequence < 4; ++sequence) {
+    for (std::uint64_t sequence = 0; sequence < 2 * batchSize + (continuous ? 1 : 0); ++sequence) {
       auto &record = output->beginRecord({18, 200 + sequence});
       fillRecord(record, 10. + static_cast<double>(sequence));
       output->commitRecord(2);
-      if (sequence == 1) {
+      if (sequence + 1 == batchSize) {
         if (!std::filesystem::is_regular_file(
                 batchDirectory / "batch-000000.mille.dat") ||
             !std::filesystem::is_regular_file(
@@ -238,7 +240,7 @@ int main() {
     output->finish();
     const auto batchResult = batchResultFuture.get();
     if (batchResult.streamId != batchStreamId || batchResult.batches != 2 ||
-        batchResult.records != 4 || batchResult.batchResults.size() != 2) {
+        batchResult.records != 2 * batchSize + (continuous ? 1 : 0) || batchResult.batchResults.size() != 2) {
       throw std::runtime_error("Batch Collector result is incomplete");
     }
   } catch (...) {
@@ -257,6 +259,16 @@ int main() {
   }
   if (!std::filesystem::is_regular_file(sessionReport)) {
     throw std::runtime_error("Batch session report was not published at EOS");
+  }
+
+  if (continuous) {
+    const auto partial = batchDirectory / "batch-000002.incomplete.mille.dat";
+    const auto report = batchDirectory / "batch-000002.incomplete.json";
+    if (!std::filesystem::is_regular_file(partial) ||
+        !std::filesystem::is_regular_file(report) ||
+        std::filesystem::exists(batchDirectory / "batch-000002.complete.json")) {
+      throw std::runtime_error("Incomplete tail was not preserved separately");
+    }
   }
 
   // Cross-Geometry replay is a Controller policy: each Geometry runs in a

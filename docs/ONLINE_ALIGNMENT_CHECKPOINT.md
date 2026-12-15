@@ -191,3 +191,19 @@ hit、track、smoothed states、Mille 行と照合した。比較ログは
 係数をゼロとして比較した。固定 XML で省略された3係数が動的経路では
 約 -1.2e-33 だった。大域ラベルには同じ照合条件を維持した。
 A 固定 ROOT は前回の A と一致し、CTest は7件通過した。
+
+## 段階BのCollectorチェックポイント
+
+Collector の連続・非再利用セッションでは、`--expected-batches 0` と
+`--preserve-incomplete-at-eos true` を組み合わせると、EOS 時の端数を
+公式 Mille reader で検証・確定する。ファイル名に `.incomplete` を含め、
+専用 report に `pede_eligible: false` を記録する。端数には完全 batch
+の completion marker を発行しない。従来の厳密な EOS 検証は既定値。
+
+`TelescopeMilleContinuous1000Test` は合成の2,001 records を実 Mille writer
+と ZeroMQ で処理した。最初の1,000件が EOS 前に確定し、次の1,000件が
+別ファイルへ続き、両ファイルは直接書いたバイナリと一致した。末尾1件の
+別保存も確認した。固定イメージの全 CTest 8件が通過。
+結果は `stage-b-ctest.log`。この試験の Collector セッションは単一
+geometry ID。補正版別の分離、再構成と並行した Pede、独立入力での候補
+検証、受理した候補の自動適用は未接続。

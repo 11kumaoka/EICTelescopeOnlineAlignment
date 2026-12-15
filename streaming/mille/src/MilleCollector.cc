@@ -426,6 +426,12 @@ collectMilleBatches(transport::TimeframeReceiver &receiver,
          "per Collector session");
   }
 
+  if (config.preserveIncompleteAtEos &&
+      (config.expectedBatches != 0 ||
+       config.dataReusePolicy != DataReusePolicy::disjointAcceptedTracks)) {
+    fail("Incomplete batch preservation requires a continuous disjoint session");
+  }
+
   struct ActiveBatch {
     std::size_t sequence{};
     std::uint64_t firstSequence{};
@@ -477,12 +483,7 @@ collectMilleBatches(transport::TimeframeReceiver &receiver,
     }
   };
 
-  auto finishBatch = [&](std::uint64_t streamId,
-                         std::uint64_t lastSequence) {
-    if (!batch.writer ||
-        batch.events.size() != config.acceptedTracksPerBatch) {
-      fail("attempted to publish an incomplete Alignment Batch");
-    }
+  auto closeBatch = [&] {
     batch.writer->flushOutputFile();
     batch.writer.reset();
     if (std::filesystem::file_size(batch.partialOutputPath) !=
@@ -491,9 +492,19 @@ collectMilleBatches(transport::TimeframeReceiver &receiver,
     }
     fsyncFile(batch.partialOutputPath);
     if (verifyOfficialFile(batch.partialOutputPath, batch.doublePrecision) !=
-        config.acceptedTracksPerBatch) {
-      fail("official reader record count differs for completed batch");
+        batch.events.size()) {
+      fail("official reader record count differs for batch");
     }
+
+  };
+
+  auto finishBatch = [&](std::uint64_t streamId,
+                         std::uint64_t lastSequence) {
+    if (!batch.writer ||
+        batch.events.size() != config.acceptedTracksPerBatch) {
+      fail("attempted to publish an incomplete Alignment Batch");
+    }
+    closeBatch();
 
     publishExclusive(batch.partialOutputPath, batch.outputPath);
     const nlohmann::json report = {
@@ -566,9 +577,6 @@ collectMilleBatches(transport::TimeframeReceiver &receiver,
     }
 
     if (message.kind == transport::StreamMessageKind::endOfStream) {
-      if (batch.writer || !batch.events.empty()) {
-        fail("EOS arrived with an incomplete Alignment Batch");
-      }
       if (result.records == 0 || message.streamId != result.streamId ||
           message.sequence != result.records) {
         fail("Batch session EOS stream/sequence is invalid");
@@ -577,7 +585,26 @@ collectMilleBatches(transport::TimeframeReceiver &receiver,
           result.batches != config.expectedBatches) {
         fail("EOS arrived before the configured number of Batches");
       }
-      const nlohmann::json session = {
+      nlohmann::json incomplete;
+      if (batch.writer) {
+        if (!config.preserveIncompleteAtEos) {
+          fail("EOS arrived with an incomplete Alignment Batch");
+        }
+        closeBatch();
+        const auto stem = batchStem(batch.sequence) + ".incomplete";
+        const auto binary = config.outputDirectory / (stem + ".mille.dat");
+        const auto report = config.outputDirectory / (stem + ".json");
+        publishExclusive(batch.partialOutputPath, binary);
+        incomplete = {{"schema", "telescope-mille-incomplete-batch-v1"},
+                      {"pede_eligible", false}, {"stream_id", result.streamId},
+                      {"batch_sequence", batch.sequence}, {"geometry_id", config.geometryId},
+                      {"accepted_tracks", batch.events.size()},
+                      {"accepted_tracks_per_batch", config.acceptedTracksPerBatch},
+                      {"mille", binary.string()}, {"events", batch.events}};
+        publishJson(report, incomplete);
+        incomplete = report.string();
+      }
+      nlohmann::json session = {
           {"schema", "telescope-mille-batch-session-v1"},
           {"passed", true},
           {"protocol_version", 3},
@@ -596,6 +623,9 @@ collectMilleBatches(transport::TimeframeReceiver &receiver,
           {"data_id", config.dataId},
           {"data_reuse_policy", dataReusePolicyName(config.dataReusePolicy)},
           {"batch_reports", publishedBatches}};
+      if (!incomplete.is_null()) {
+        session["incomplete_batch_report"] = incomplete;
+      }
       publishJson(config.sessionReportPath, session);
       receiver.acknowledgeLast();
       return result;
