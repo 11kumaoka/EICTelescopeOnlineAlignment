@@ -411,3 +411,63 @@ identity の異なる候補を source が拒否し、Geometry・alignment 設定
 それぞれ変更した試験では worker が Pede 起動前に拒否した。
 `verification-identity-mismatch/results.log` を参照。
 全 CTest 8件通過。ROOT は `verification-250ms/reco.root`。
+
+## 回転・複数層と保存入力の再処理
+
+SVT holdout adapter は、登録済み回転・複数層 profile で既存の XML 補正、
+幾何・包含・姿勢検証を使う。候補と親 XML を ACTS で読み戻した姿勢の差を
+Global の並進と回転ベクトルとして公開する。単層 Global Y の既存経路を
+維持した。MOSAIX 向けの独立再構成 adapter は未実装。
+
+ビーム頂点幅を設定した別の実 SVT シミュレーションを使い、各 profile で
+4 worker、オンライン入力240事象、独立 holdout 100事象、試験 batch
+サイズ120、緩和係数0.5で検証した。試験 sender は batch 境界で検証完了を
+待った。両 run で同一 EICrecon 内の sequence 120 から版1を適用した。
+
+| profile | 適用値 | holdout 残差 RMS | holdout 平均χ² | 効率 |
+| --- | --- | --- | --- | --- |
+| L1 Global Rx | +3.6042 mrad | 15.431 → 13.875 µm | 23.812 → 19.253 | 100/100 → 100/100 |
+| L1/L2 Global Y | +39.127 / −30.683 µm | 32.478 → 19.665 µm | 105.485 → 38.671 | 100/100 → 100/100 |
+
+結果と再試験スクリプトは `result/online_alignment_extended_20261215/`。
+上記以外の複合 profile、回転・複数層での1000件連続自動適用の性能、
+MOSAIX 実入力は未検証。
+
+保存された Channel ROOT の半開区間を別プロセスで再構成する。
+
+```sh
+export MILLEPEDE_PREFIX=external/online_alignment_runtime_20261213_local/install
+d=result/online_alignment_continuous_20261215
+bash environment/run.sh python3 -B -m calibration.reconstruction.replay \
+  --source "$d/channels.root" --first 900 --stop 4150 --version 1 \
+  --geometry "$d/verification-250ms/mailbox/geometry-1.xml" \
+  --build "$d/build" --output "$d/replay-v1-new"
+```
+
+新しい適用 receipt があれば `--geometry` の代わりに `--mailbox` で
+適用済み版と XML SHA-256 を照合できる。入力範囲は保存 ROOT の entry
+位置。オンラインの適用境界と再処理の物理的な対象区間は独立であり、
+後者は利用者が指定する。再処理ではオンラインへの送信も Mille 生成も
+行わない。
+
+連続試験の版1で entry `[900,4150)` を再処理した。fit に使った1,000
+事象すべてと計算・検証中の事象、sequence 3840 以降を含む。
+出力 `replay-v1/reconstruction/reco.root` は3,250 entries、3,248
+accepted tracks。入力 identity と Channel payload は同一区間と一致。
+オンラインROOTは保持した。範囲と SHA-256 は `replay-v1/replay.json`。
+
+### Pede 不一致と ACK 再試行
+
+連続試験の不一致2件は、Pede が局所χ²の大きい1レコードずつを棄却し、
+独立計算は全1,000件を使っていたため。独立計算から最大局所χ²の事象
+985/7666（受付 sequence）をそれぞれ除くと、Pede の印字精度内で一致した。
+全件との不一致時に候補を棄却する既存条件は維持した。
+`pede-rejections.log` に数値を記録した。
+
+213回は送信側のACK受信 timeout による同一sequenceの再送。
+再構成を外した600件対照は IPC/TCP とも0回。再構成付き320件は既定の
+受信上限10で IPC 4回・TCP 2回、上限512の IPC では0回だった。
+受信上限はアプリケーションFIFOとZeroMQの双方に効くため、この試験で
+両者の寄与は分離していない。元の213回の個別原因を示す履歴はない。
+対照ログは `ack-probe.log` と `ack-trace-*/sender.log`。
+transport の既定設定と再送検証は変更しなかった。CTest 8件通過。

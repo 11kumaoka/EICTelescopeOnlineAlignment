@@ -118,7 +118,7 @@ def validate_and_publish(args, receipt, job, result, config, identities):
     trial = {label: value * args.relaxation for label, value in result["parameters"].items()}
     validation_started = time.monotonic()
     passed, xml, corrections = validate_svt_batch(
-        job, args.build.resolve(), geometry, args.holdout, identities, training, config, trial)
+        job, args.build.resolve(), geometry, args.holdout, identities, training, args.config, config, trial)
     result["validation_seconds"] = time.monotonic() - validation_started
     result["trial_parameters"] = trial
     result["holdout_validated"] = passed
@@ -133,7 +133,8 @@ def validate_and_publish(args, receipt, job, result, config, identities):
     candidate = job / "validated-candidate.json"
     write_json(candidate, {"schema": "telescope-validated-alignment-v1",
                            "run_id": state["run_id"], "parent_version": parent,
-                           "validated": True, "identity": state["identity"], "corrections": corrections})
+                           "validated": True, "identity": state["identity"],
+                           "geometry_sha256": digest(xml), "corrections": corrections})
     destination = mailbox / f"parent-{parent}.json"
     temporary = mailbox / f".candidate-{os.getpid()}.partial"
     with temporary.open("xb") as stream:
