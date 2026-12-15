@@ -36,6 +36,7 @@
 
 namespace {
 
+constexpr std::string_view kParentPrefix = "mosaix-tf-ack:";
 constexpr std::string_view kResourcePrefix = "telescope-zmq:";
 constexpr std::string_view kAcknowledgedResourcePrefix = "telescope-zmq-ack:";
 constexpr char kReadySchema[] = "telescope-zmq-source-ready-v1";
@@ -43,10 +44,11 @@ constexpr char kEosSchema[] = "telescope-zmq-source-eos-v1";
 constexpr char kProgressSchema[] = "telescope-zmq-source-progress-v1";
 constexpr char kPayloadEncoding[] = "telescope-flatbuffers";
 
-nlohmann::json withPayloadCompatibility(nlohmann::json receipt) {
+nlohmann::json withPayloadCompatibility(bool parent, nlohmann::json receipt) {
   receipt["payload_encoding"] = kPayloadEncoding;
   receipt["timeframe_wire_schema_version"] =
-      eic::telescope::streaming::kWireSchemaVersion;
+      parent ? eic::telescope::streaming::kMosaixWireVersion
+             : eic::telescope::streaming::kWireSchemaVersion;
   receipt["event_header_podio_schema_version"] =
       edm4hep::EventHeaderCollection{}.getSchemaVersion();
   receipt["raw_tracker_hit_podio_schema_version"] =
@@ -197,7 +199,10 @@ struct ParsedResource {
 ParsedResource parseResource(std::string_view resourceName) {
   std::string_view endpoint;
   auto mode = eic::telescope::streaming::transport::DeliveryMode::pushPull;
-  if (resourceName.starts_with(kAcknowledgedResourcePrefix)) {
+  if (resourceName.starts_with(kParentPrefix)) {
+    endpoint = resourceName.substr(kParentPrefix.size());
+    mode = eic::telescope::streaming::transport::DeliveryMode::acknowledgedRequestReply;
+  } else if (resourceName.starts_with(kAcknowledgedResourcePrefix)) {
     endpoint = resourceName.substr(kAcknowledgedResourcePrefix.size());
     mode = eic::telescope::streaming::transport::DeliveryMode::
         acknowledgedRequestReply;
@@ -456,6 +461,8 @@ private:
 TelescopeZmqEventSource::TelescopeZmqEventSource(std::string resourceName,
                                                  JApplication *application)
     : JEventSource(std::move(resourceName), application) {
+  if (std::string_view(GetResourceName()).starts_with(kParentPrefix))
+    SetLevel(JEventLevel::Timeslice);
   SetTypeName("TelescopeZmqEventSource");
   SetPrefix("telescope_zmq_source");
   SetCallbackStyle(CallbackStyle::ExpertMode);
@@ -525,7 +532,7 @@ void TelescopeZmqEventSource::Open() {
       if (!m_readyPath.empty()) {
         writeNewJson(
             m_readyPath,
-            withPayloadCompatibility(
+            withPayloadCompatibility(std::string_view(GetResourceName()).starts_with(kParentPrefix),
                 {{"schema", kReadySchema},
                  {"pid", ::getpid()},
                  {"run_id", *m_runId},
@@ -598,7 +605,7 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
         if (!m_eosPath.empty()) {
           writeNewJson(
               m_eosPath,
-              withPayloadCompatibility(
+              withPayloadCompatibility(std::string_view(GetResourceName()).starts_with(kParentPrefix),
                   {{"schema", kEosSchema},
                    {"pid", ::getpid()},
                    {"run_id", *m_runId},
@@ -633,9 +640,20 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
     if (decoded.metadata.category != "events") {
       throw std::runtime_error("PODIO categoryがeventsではありません");
     }
+    const bool parent = std::string_view(GetResourceName()).starts_with(kParentPrefix);
+    if (parent != decoded.parent.has_value() ||
+        (parent && decoded.metadata.sourceEntry != received.sequence)) {
+      throw std::runtime_error("MOSAIX Timeslice resource or TF sequence mismatch");
+    }
     const auto rawHitObjects = decoded.metadata.rawTrackerHitObjects;
     auto frame = std::make_unique<podio::Frame>(std::move(decoded.frame));
     insertFrameIntoEvent(event, std::move(frame), m_collectionTypes);
+    if (decoded.parent) {
+      auto info = std::make_unique<eic::telescope::streaming::MosaixTimeframeInfo>(
+          std::move(*decoded.parent));
+      event.Insert(info.get());
+      info.release();
+    }
     ++m_dataMessagesEmitted;
     m_lastStreamId = received.streamId;
     m_lastDataSequence = received.sequence;
@@ -674,7 +692,7 @@ template <>
 double JEventSourceGeneratorT<TelescopeZmqEventSource>::CheckOpenable(
     std::string resourceName) {
   const std::string_view resource(resourceName);
-  return resource.starts_with(kResourcePrefix) ||
+  return resource.starts_with(kParentPrefix) || resource.starts_with(kResourcePrefix) ||
                  resource.starts_with(kAcknowledgedResourcePrefix)
              ? 1.0
              : 0.0;

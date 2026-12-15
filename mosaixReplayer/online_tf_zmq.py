@@ -14,6 +14,7 @@ from uuid import uuid4
 
 import zmq
 
+from mosaixReplayer.mosaix_parent import ParentPipeline
 from mosaixReplayer.mxcr_sync import MXCRStreamDecoder, SyncDecoder
 from mosaixReplayer.online_tf import OnlineTFBuilder
 from mosaixReplayer.opaque_replay import MAX_CHUNK, SOURCES, _receive, _send, _socket
@@ -184,23 +185,39 @@ def send_input(sync, chips, events, endpoint, timeout_ms=10000, *, batch=False):
 
 
 def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000, io_timeout_ms=10000,
-                in_flight=4):
+                in_flight=4, etfb_sender=None, run_number=0, capture=None):
     """Receive one multiplexed input session and publish each TF once."""
     if timeout_ms <= 0 or io_timeout_ms <= 0:
         raise ValueError("Timeouts must be positive")
     if type(in_flight) is not int or not 1 <= in_flight <= 8:
         raise ValueError("Expected 1 to 8 outstanding frames")
+    if type(run_number) is not int or not 0 <= run_number < 2**32:
+        raise ValueError("Expected uint32 run number")
+    if capture and etfb_sender is None:
+        raise ValueError("Parent capture requires the ETFB sender")
     output_dir.mkdir(parents=True, exist_ok=False)
+    with ExitStack() as stack:
+        pipeline = None
+        if etfb_sender is not None:
+            pipeline = ParentPipeline(etfb_sender, output_endpoint, run_number, timeout_ms, output_dir, capture)
+            stack.callback(pipeline.close)
+        return _session(input_endpoint, output_endpoint, output_dir, timeout_ms, io_timeout_ms,
+                        in_flight, pipeline)
+
+
+def _session(input_endpoint, output_endpoint, output_dir, timeout_ms, io_timeout_ms,
+             in_flight, pipeline):
     with zmq.Context() as context, _socket(context, io_timeout_ms) as incoming, \
             _socket(context, io_timeout_ms) as outgoing, \
             (output_dir / "observations.jsonl").open("x", encoding="utf-8") as observations, \
-            (output_dir / "audit.jsonl").open("x", encoding="utf-8") as audit, \
             (output_dir / "input-journal.jsonl").open("x", encoding="utf-8") as journal, ExitStack() as stack:
         raw_files = {source: stack.enter_context((output_dir / f"{source}.mxcr").open("xb"))
                      for source in SOURCES[:-1]}
-        outgoing.bind(output_endpoint)
-        if _receive(outgoing) != (READY, b""):
-            raise ValueError("Invalid TF receiver handshake")
+        if pipeline is None:
+            audit = stack.enter_context((output_dir / "audit.jsonl").open("x", encoding="utf-8"))
+            outgoing.bind(output_endpoint)
+            if _receive(outgoing) != (READY, b""):
+                raise ValueError("Invalid TF receiver handshake")
         incoming.bind(input_endpoint)
         if _receive(incoming) != (READY, b""):
             raise ValueError("Invalid input sender handshake")
@@ -225,6 +242,8 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
                 stream.flush()
             dirty.clear()
             observations.flush()
+            if pipeline:
+                pipeline.flush(_now_ms())
 
         def consume(kind, source, payload):
             if kind == "mxcr" and source in parsers and payload:
@@ -239,12 +258,18 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
                 normalized = decoder.observation(row)
                 if normalized is not None:
                     observations.write(_json_line(normalized) + "\n")
-                    builder.observation(normalized, _now_ms())
+                    if pipeline:
+                        pipeline.batch.append((_now_ms(), None, normalized))
+                    else:
+                        builder.observation(normalized, _now_ms())
             elif kind == "watermark" and source in SOURCES:
                 watermark = json.loads(payload)
                 if set(watermark) != {"frame"}:
                     raise ValueError("Invalid watermark")
-                builder.watermark(source, watermark["frame"])
+                if pipeline:
+                    pipeline.batch.append((_now_ms(), source, watermark["frame"]))
+                else:
+                    builder.watermark(source, watermark["frame"])
             else:
                 raise ValueError("Unexpected input event")
 
@@ -282,6 +307,8 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
                 acknowledge()
                 continue
             if not poller.poll(min(timeout_ms, 100)):
+                if pipeline and decoder:
+                    pipeline.flush(_now_ms())
                 if _now_ms() - last_received >= io_timeout_ms:
                     raise TimeoutError("Input sender timed out before EOS")
                 continue
@@ -307,47 +334,59 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
             journal.write(_json_line(entry) + "\n")
             journal.flush()
             if kind == "eos":
-                if source or payload or builder is None:
+                if source or payload or decoder is None:
                     raise ValueError("Invalid input EOS")
-                if builder.boundary_count < 2:
+                if builder and builder.boundary_count < 2:
                     raise ValueError("At least two board periodic markers are required")
                 for parser in parsers.values():
                     if parser.header is not None or parser.buffer:
                         parser.finish()
                 decoder.finish()
-                for frame in builder.iter_ready(_now_ms() + timeout_ms):
-                    publish(frame)
-                while outstanding:
-                    acknowledge()
-                builder.finish()
-                flush_inputs()
-                end = {"schema": SCHEMA, "kind": "eos", "session": session,
-                       "frames": builder.published_count, "stream_sha256": sha.hexdigest()}
-                _send(outgoing, end)
-                if _receive(outgoing) != (end | {"kind": "ack-eos"}, b""):
-                    raise ValueError("Invalid TF receiver EOS acknowledgement")
+                if pipeline:
+                    count = pipeline.finish()
+                else:
+                    for frame in builder.iter_ready(_now_ms() + timeout_ms):
+                        publish(frame)
+                    while outstanding:
+                        acknowledge()
+                    builder.finish()
+                    flush_inputs()
+                    count = builder.published_count
+                    end = {"schema": SCHEMA, "kind": "eos", "session": session,
+                           "frames": count, "stream_sha256": sha.hexdigest()}
+                    _send(outgoing, end)
+                    if _receive(outgoing) != (end | {"kind": "ack-eos"}, b""):
+                        raise ValueError("Invalid TF receiver EOS acknowledgement")
                 ack = _header("ack", session, sequence, "", b"") | {"stream_sha256": sha.hexdigest()}
                 _send(incoming, ack)
-                return builder.published_count, sha.hexdigest()
+                return count, sha.hexdigest()
             sha.update(_encode(header))
             sha.update(payload)
             sequence += 1
-            if kind == "start" and builder is None and not source:
+            if kind == "start" and decoder is None and not source:
                 start = json.loads(payload)
                 sync, chips = start["sync"], start["chips"]
                 if set(chips) != set(SOURCES[:-1]):
                     raise ValueError("Expected six MXCR chip identities")
-                builder = OnlineTFBuilder(sync["acquisition"], timeout_ms=timeout_ms, on_audit=record_audit)
-                stack.callback(builder.close)
-                decoder = SyncDecoder(sync, packet_db=builder.db)
+                if pipeline:
+                    pipeline.start(sync["acquisition"])
+                    directory = stack.enter_context(TemporaryDirectory())
+                    db = sqlite3.connect(Path(directory) / "packets.sqlite")
+                    stack.callback(db.close)
+                    db.executescript("PRAGMA journal_mode=OFF; PRAGMA cache_size=-1024;")
+                else:
+                    builder = OnlineTFBuilder(sync["acquisition"], timeout_ms=timeout_ms, on_audit=record_audit)
+                    stack.callback(builder.close)
+                    db = builder.db
+                decoder = SyncDecoder(sync, packet_db=db)
                 parsers = {source: MXCRStreamDecoder(index, chips[source])
                            for index, source in enumerate(SOURCES[:-1])}
-            elif builder is None:
+            elif decoder is None:
                 raise ValueError("Missing input start")
             elif kind == "batch" and not source:
                 for event in _unpack(payload):
                     consume(*event)
-                    if builder.is_ready(_now_ms()):
+                    if builder and builder.is_ready(_now_ms()):
                         for frame in builder.iter_ready(_now_ms()):
                             publish(frame)
                 flush_inputs()
@@ -418,6 +457,9 @@ def main():
     build.add_argument("--timeout-ms", type=int, default=1000)
     build.add_argument("--io-timeout-ms", type=int, default=60000)
     build.add_argument("--in-flight", type=int, choices=range(1, 9), default=4)
+    build.add_argument("--etfb-sender", type=Path, help="MosaixTimeframeSender executable for EICrecon")
+    build.add_argument("--run-number", type=int, default=0)
+    build.add_argument("--capture-parents", type=Path, help="save exact pre-ETFB parent JSONL")
     receive = commands.add_parser("receive")
     receive.add_argument("--endpoint", default="tcp://127.0.0.1:5569")
     receive.add_argument("--output", type=Path, required=True)
@@ -427,7 +469,8 @@ def main():
         if args.command == "build":
             result = run_builder(args.input_endpoint, args.output_endpoint, args.output_dir,
                                  timeout_ms=args.timeout_ms, io_timeout_ms=args.io_timeout_ms,
-                                 in_flight=args.in_flight)
+                                 in_flight=args.in_flight, etfb_sender=args.etfb_sender,
+                                 run_number=args.run_number, capture=args.capture_parents)
         else:
             def show(frame):
                 hits = sum(len(window["hits"]) + len(window["late_hits"])
@@ -437,7 +480,7 @@ def main():
                                   "publication": frame["publication"]}), flush=True)
             result = receive_frames(args.endpoint, args.output, timeout_ms=args.timeout_ms, on_frame=show)
         print(result)
-    except (OSError, KeyError, TypeError, ValueError, TimeoutError, zmq.ZMQError) as error:
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, TimeoutError, zmq.ZMQError) as error:
         parser.exit(1, f"Online TempTF: {error}\n")
 
 

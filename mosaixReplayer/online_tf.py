@@ -53,12 +53,15 @@ class _Clock:
         self.sequence = -1
         self.gap = False
 
-    def advance(self, row):
+    def advance_sequence(self, row):
         sequence = row["sequence"]
         if sequence <= self.sequence:
             raise ValueError(f"Non-increasing source sequence for {row['source_id']}")
         self.gap |= sequence != self.sequence + 1
         self.sequence = sequence
+
+    def advance(self, row):
+        self.advance_sequence(row)
         if row["kind"] != "pixel_data":
             raw = row["clock_counter"]
             if self.previous is not None:
@@ -319,7 +322,7 @@ class _Layer(_Clock):
 class OnlineTFBuilder:
     """Publish only once, after inclusive watermarks or the closing marker timeout."""
 
-    def __init__(self, acquisition, timeout_ms=1000, tolerance_ppm=1000, *, on_audit=None):
+    def __init__(self, acquisition, timeout_ms=1000, tolerance_ppm=1000, *, on_audit=None, include_physics=True):
         if type(timeout_ms) is not int or timeout_ms <= 0:
             raise ValueError("timeout_ms must be positive")
         if type(tolerance_ppm) is not int or not 0 <= tolerance_ppm < 1_000_000:
@@ -342,6 +345,7 @@ class OnlineTFBuilder:
         self.boundary_count = self.published_count = 0
         self.blocked = False
         self.on_audit = on_audit
+        self.include_physics = include_physics
 
     def _audit(self, event):
         if self.on_audit:
@@ -365,6 +369,11 @@ class OnlineTFBuilder:
         self.blocked = False
         if source != BOARD:
             self.layers[source].observe(row, self)
+            return
+        if not self.include_physics and row["kind"] == "physics_trigger":
+            # Legacy sidecars number all rows. Ignore the trigger's clock
+            # and payload without creating a false observation gap.
+            self.clock.advance_sequence(row)
             return
         self.clock.advance(row)
         tick = self.clock.tick

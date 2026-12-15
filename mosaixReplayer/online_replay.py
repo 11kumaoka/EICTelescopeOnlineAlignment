@@ -102,14 +102,22 @@ def replay(directory, endpoint, *, interval_ms=0, timeout_ms=10000):
         origin = time.monotonic()
 
         def packet_through(source, last):
+            # Send consecutive DATA records in one bounded chunk per layer.
+            # Preserve byte order and flush before the referencing sidecar row.
+            chunk = bytearray()
             while sent_packets[source] <= last:
                 ordinal = sent_packets[source]
                 if ordinal >= len(raw_packets[source]):
                     raise ValueError(f"{source}: packet link outside MXCR stream")
                 data = raw_packets[source][ordinal]
-                for offset in range(0, len(data), MAX_CHUNK):
-                    yield "mxcr", source, data[offset:offset + MAX_CHUNK]
+                if len(chunk) + len(data) > MAX_CHUNK:
+                    yield "mxcr", source, bytes(chunk)
+                    chunk.clear()
+                # One DATA record has at most 65535 two-byte words.
+                chunk.extend(data)
                 sent_packets[source] += 1
+            if chunk:
+                yield "mxcr", source, bytes(chunk)
 
         def rows_through(source, last):
             while position[source] <= last:

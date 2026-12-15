@@ -82,6 +82,27 @@ class IncrementalTFTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             builder.watermark(BOARD, 8)
 
+    def test_parent_ignores_legacy_physics_clock_and_payload(self):
+        builder = self.builder(2, include_physics=False)
+        for row in marker_rows(0):
+            builder.observation(row, 0)
+        trigger = next(marker_rows(0))
+        trigger.pop("periodic_id")
+        trigger.update(kind="physics_trigger", clock_counter=2**32 - 1, sequence=1,
+                       physics_count=1, pattern=42)
+        builder.observation(trigger, 0)
+        for row in marker_rows(1):
+            if row["source_id"] == BOARD:
+                row["sequence"] = 2
+            builder.observation(row, 1)
+        for source in SOURCES:
+            builder.watermark(source, 0)
+        frame, = builder.ready(1)
+        self.assertEqual(frame["board_end_tick"], 100000)
+        self.assertEqual(frame["occupancy"], "empty")
+        self.assertEqual(frame["board"]["physics_triggers"], [])
+        self.assertEqual(frame["completeness"], "complete")
+
     def test_delayed_and_unmatched_hits_and_board_physics(self):
         builder = self.builder(4)
         rows = []

@@ -7,6 +7,7 @@
 #include <flatbuffers/flatbuffers.h>
 #include <flatbuffers/verifier.h>
 
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <bit>
 #include <cstring>
@@ -62,8 +63,13 @@ const wire::Timeframe* verifiedRoot(std::span<const std::uint8_t> bytes) {
     fail("FlatBuffers verifier rejected the message");
   }
   const auto* root = wire::GetTimeframe(bytes.data());
-  if (root == nullptr || root->wire_schema_version() != kWireSchemaVersion) {
+  if (root == nullptr || (root->wire_schema_version() != kWireSchemaVersion &&
+                          root->wire_schema_version() != kMosaixWireVersion)) {
     fail("unsupported wire schema version");
+  }
+  if ((root->wire_schema_version() == kMosaixWireVersion) != (root->mosaix_tf_json() != nullptr) ||
+      (root->mosaix_tf_json() && root->mosaix_tf_json()->empty())) {
+    fail("MOSAIX metadata and wire version disagree");
   }
   if (root->category() == nullptr || root->category()->empty()) {
     fail("missing PODIO category");
@@ -84,6 +90,7 @@ std::uint32_t currentRawHitSchemaVersion() {
 
 TimeframeMetadata validateSemantics(const wire::Timeframe& root) {
   TimeframeMetadata metadata;
+  if (root.mosaix_tf_json()) metadata.mosaixTF = root.mosaix_tf_json()->str();
   metadata.category = root.category()->str();
   metadata.sourceEntry = root.source_entry();
   std::set<std::string> names;
@@ -164,9 +171,9 @@ void requireSameNames(const podio::Frame& expected, const podio::Frame& actual) 
 
 } // namespace
 
-SerializedTimeframe serializeTimeframe(const podio::Frame& frame,
+static SerializedTimeframe encode(const podio::Frame& frame,
                                        std::string_view category,
-                                       std::uint64_t sourceEntry) {
+                                       std::uint64_t sourceEntry, std::string_view mosaix) {
   if (category.empty()) {
     fail("PODIO category must not be empty");
   }
@@ -240,8 +247,9 @@ SerializedTimeframe serializeTimeframe(const podio::Frame& frame,
   }
 
   const auto root = wire::CreateTimeframe(
-      builder, kWireSchemaVersion, builder.CreateString(category), sourceEntry,
-      builder.CreateVector(wireCollections));
+      builder, mosaix.empty() ? kWireSchemaVersion : kMosaixWireVersion,
+      builder.CreateString(category), sourceEntry, builder.CreateVector(wireCollections),
+      mosaix.empty() ? 0 : builder.CreateString(mosaix));
   wire::FinishTimeframeBuffer(builder, root);
 
   SerializedTimeframe result;
@@ -253,6 +261,133 @@ SerializedTimeframe serializeTimeframe(const podio::Frame& frame,
     fail("FlatBuffer collection order differs from the source frame order");
   }
   return result;
+}
+
+SerializedTimeframe serializeTimeframe(const podio::Frame& frame,
+                                       std::string_view category,
+                                       std::uint64_t sourceEntry) {
+  return encode(frame, category, sourceEntry, {});
+}
+
+namespace {
+using Json = nlohmann::json;
+using Wide = unsigned __int128;
+
+std::uint64_t natural(const Json& value, std::uint64_t limit = UINT64_MAX) {
+  if (!value.is_number_unsigned() || value.get<std::uint64_t>() > limit)
+    fail("invalid or unrepresentable MOSAIX integer");
+  return value.get<std::uint64_t>();
+}
+
+// A raw timestamp is the lower bound in ps relative to the TF. The
+// authoritative interval is always retained in the Frame parameter.
+std::int32_t relativePs(const Json& start, std::uint64_t first, std::uint64_t last,
+                        std::uint64_t hz) {
+  if (!start.is_array() || start.size() != 2) fail("invalid window start");
+  const Wide numerator = natural(start.at(0));
+  const Wide denominator = natural(start.at(1));
+  if (!denominator || numerator < first * denominator || numerator >= last * denominator)
+    fail("window start outside owning TF");
+  const Wide ps = (numerator - first * denominator) * 1000000000000ULL / (hz * denominator);
+  return ps > INT32_MAX ? INT32_MIN : static_cast<std::int32_t>(ps);
+}
+
+podio::Frame project(std::string_view input, MosaixTimeframeInfo& info) {
+  const auto doc = Json::parse(input);
+  if (doc.at("schema") != "mosaix-parent-tf-v1") fail("unknown MOSAIX TF schema");
+  const auto hz = natural(doc.at("board_hz"));
+  const auto& tf = doc.at("frame");
+  info.index = natural(tf.at("index"));
+  const auto first = natural(tf.at("board_start_tick"));
+  const auto last = natural(tf.at("board_end_tick"));
+  const auto& layers = tf.at("layers");
+  if (!hz || first >= last || !layers.is_object() || layers.size() != 6 ||
+      tf.at("board").at("physics_triggers") != Json::array() ||
+      !tf.at("board").at("issues").is_array() ||
+      !tf.at("publication").at("missing_watermarks").is_array())
+    fail("invalid MOSAIX parent metadata");
+  info.boardHz = hz;
+  info.start = first;
+  info.end = last;
+  const auto& publication = tf.at("publication");
+  info.publication = publication.at("reason").get<std::string>();
+  publication.at("missing_watermarks").get_to(info.missingWatermarks);
+  if (publication.contains("unresolved_layers"))
+    publication.at("unresolved_layers").get_to(info.unresolvedLayers);
+  tf.at("board").at("issues").get_to(info.boardIssues);
+  info.complete = tf.at("completeness") == "complete";
+  if ((info.publication != "watermark" && info.publication != "timeout") ||
+      (info.complete && (info.publication == "timeout" || !info.boardIssues.empty())) ||
+      (info.publication == "watermark" && (!info.missingWatermarks.empty() || !info.unresolvedLayers.empty())))
+    fail("inconsistent publication quality");
+  const auto ns = Wide(first) * 1000000000 / hz;
+  if (ns > UINT64_MAX) fail("EventHeader time overflow");
+  podio::Frame frame;
+  edm4hep::EventHeaderCollection headers;
+  auto header = headers.create();
+  header.setEventNumber(info.index);
+  header.setRunNumber(natural(doc.at("run"), UINT32_MAX));
+  header.setTimeStamp(static_cast<std::uint64_t>(ns));
+  header.setWeight(1.);
+  frame.put(std::move(headers), "EventHeader");
+  edm4eic::RawTrackerHitCollection hits;
+  bool late = false;
+  for (std::uint64_t layer = 0; layer < 6; ++layer) {
+    const auto source = "layer" + std::to_string(layer);
+    const auto& data = layers.at(source);
+    if (!data.at("issues").is_array() || !data.at("windows").is_array())
+      fail("invalid layer diagnostics or windows");
+    data.at("issues").get_to(info.layerIssues[layer]);
+    if (info.complete && !info.layerIssues[layer].empty()) fail("complete TF has layer issues");
+    for (const auto& window : data.at("windows")) {
+      const auto time = relativePs(window.at("board_start_tick"), first, last, hz);
+      const auto& end = window.at("board_end_tick");
+      if (!end.is_null() && (!end.is_array() || end.size() != 2 || !natural(end.at(1)) ||
+          Wide(natural(end.at(0))) * natural(window.at("board_start_tick").at(1)) <
+          Wide(natural(window.at("board_start_tick").at(0))) * natural(end.at(1))))
+        fail("invalid window end");
+      const auto& start = window.at("board_start_tick");
+      const MosaixTimeframeInfo::Tick lower{natural(start.at(0)), natural(start.at(1))};
+      std::optional<MosaixTimeframeInfo::Tick> upper;
+      if (!end.is_null()) upper = MosaixTimeframeInfo::Tick{natural(end.at(0)), natural(end.at(1))};
+      const bool closed = window.at("status") == "closed";
+      if ((!closed && window.at("status") != "incomplete") || (info.complete && (!closed || !upper)))
+        fail("inconsistent window status");
+      for (const auto field : {"hits", "late_hits"}) {
+        const auto& rows = window.at(field);
+        if (!rows.is_array()) fail("invalid window hits");
+        for (const auto& row : rows) {
+          if (row.at("source_id") != source) fail("wrong hit layer");
+          // geometry/mosaix/cellid.py, logical tile IDs are zero-based.
+          const auto cell = 201ULL | (1ULL << 17) | (layer << 11) |
+              ((natural(row.at("tile"), 11) + 1) << 23) |
+              (natural(row.at("pixel_x"), 155) << 32) | (natural(row.at("pixel_z"), 443) << 40);
+          auto hit = hits.create();
+          hit.setCellID(cell);
+          hit.setCharge(natural(row.at("signal"), INT32_MAX));
+          hit.setTimeStamp(time);
+          const bool delayed = std::string_view(field) == "late_hits";
+          info.hits.push_back({static_cast<unsigned>(layer), natural(row.at("sequence")),
+                               lower, upper, closed, delayed});
+          late |= delayed;
+        }
+      }
+    }
+  }
+  const auto& completeness = tf.at("completeness");
+  if ((completeness != "complete" && completeness != "incomplete") ||
+      tf.at("has_late_data") != late ||
+      tf.at("occupancy") != (hits.size() ? "nonempty" : completeness == "complete" ? "empty" : "unknown"))
+    fail("inconsistent MOSAIX TF summary");
+  frame.put(std::move(hits), "MosaixRawHits");
+  return frame;
+}
+} // namespace
+
+SerializedTimeframe serializeMosaixTimeframe(std::string_view json) {
+  MosaixTimeframeInfo info;
+  auto frame = project(json, info);
+  return encode(frame, "events", info.index, json);
 }
 
 TimeframeMetadata inspectTimeframe(std::span<const std::uint8_t> bytes) {
@@ -306,7 +441,15 @@ DecodedTimeframe deserializeTimeframe(std::span<const std::uint8_t> bytes) {
     }
   }
 
-  return {std::move(frame), std::move(metadata)};
+  std::optional<MosaixTimeframeInfo> parent;
+  if (!metadata.mosaixTF.empty()) {
+    auto expected = project(metadata.mosaixTF, parent.emplace());
+    if (metadata.category != "events" || metadata.sourceEntry != parent->index)
+      fail("MOSAIX parent identity mismatch");
+    requireEquivalentFrames(expected, frame);
+    frame.putParameter("MosaixTimeframe", metadata.mosaixTF);
+  }
+  return {std::move(frame), std::move(metadata), std::move(parent)};
 }
 
 void requireEquivalentFrames(const podio::Frame& expected,

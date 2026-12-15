@@ -1,5 +1,8 @@
 # TempTF builder
 
+For online six-layer input to EICrecon, use the [parent Timeslice runbook](eicrecon-parent.md).
+The JSON receiver below is the standalone diagnostic path.
+
 Run from the repository root with Python 3 and pyzmq. The input is the
 [existing MOSAIX observation export](../../docs/SIMULATION_TIMEFRAMES.md),
 or the seven JSONL payloads captured as `.raw` by `opaque_replay receive`.

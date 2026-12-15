@@ -6,6 +6,11 @@ version-1 collection payloads are `edm4hep::EventHeaderCollection` and one or
 more `edm4eic::RawTrackerHitCollection` objects. Unsupported collections are
 rejected so the prototype cannot silently lose event data.
 
+For online MOSAIX parents, ETFB v2 retains these collection payloads and
+adds a required versioned metadata string. Use `serializeMosaixTimeframe`
+and the [Timeslice runbook](../../mosaixReplayer/docs/eicrecon-parent.md).
+The v1 ROOT serializer continues to reject arbitrary Frame parameters.
+
 ## Exact field mapping
 
 | EDM field | C++ type | FlatBuffers field | FlatBuffers type |

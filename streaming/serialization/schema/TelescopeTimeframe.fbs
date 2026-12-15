@@ -45,6 +45,9 @@ table Timeframe {
   category: string (required);
   source_entry: ulong;
   collections: [Collection] (required);
+  // Required only in version 2. Exact six-layer observations including
+  // rational window bounds and publication diagnostics, in hit order.
+  mosaix_tf_json: string;
 }
 
 root_type Timeframe;
