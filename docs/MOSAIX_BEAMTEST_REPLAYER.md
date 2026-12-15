@@ -1,9 +1,12 @@
-# MOSAIX Beamtest simulation and MXCR replay
+# MOSAIX Beamtest simulation, MXCR replay and EICrecon parent TFs
 
 Run from the `feature/mosaix-beamtest` worktree. Use a fresh directory under
 `result/` every time. The standard simulation chain uses the pinned EIC
-Docker image in `environment/run.sh`. The receiver uses the separate pinned
-FileSink runtime described in the [MXCR guide](../mosaixReplayer/docs/mxcr.md).
+Docker image in `environment/run.sh`. After export, choose either or both
+of the following checks. The [FileSink check](../mosaixReplayer/docs/mxcr.md)
+uses its own runtime. The [parent JEvent check](#eicrecon-parent-jevents)
+runs in the pinned EIC image and reads the six MXCR files and sidecar
+directly from the same export.
 
 | Stage | Input | Output within the run directory |
 | --- | --- | --- |
@@ -15,6 +18,7 @@ FileSink runtime described in the [MXCR guide](../mosaixReplayer/docs/mxcr.md).
 | Readback comparison | Digitized ROOT, timing snapshot, profile, MXCR export | `root-comparison.json` with tile, pixel, window and empty-window checks |
 | Synchronization adapter | Six MXCR files, public sidecar and export manifest | `sync/observations.jsonl`, `sync/acquisition.json` |
 | MXCR replay | MXCR export and source endpoints | `received/layer*.dat`, restored `layer*.mxcr`, send and capture receipts |
+| Online TF builder → EICrecon | MXCR export and sync sidecar | `builder/`, `sent.jsonl`, `parents.jsonl`, ready and EOS receipts |
 
 The example forces five Geant4 events into a common window so the output
 contains multiple hits and multiple Regions per layer. The indices refer
@@ -95,10 +99,107 @@ The simulation profile uses empirically verified Run 540 checksums for
 TRU status zero. Hardware mapping, other TRU status values and non-DATA RAW
 records remain unverified. The public sidecar uses observed counters and
 physical packet references. The adapter does not consume Simulation Truth
-or sender timing. The workflow ends at restored MXCR and normalized
-observations.
+or sender timing. The restored files and normalized observations
+are independent checks of the export.
 
-## Integration verification
+## EICrecon parent JEvents
+
+Build the targets in the [parent TF guide](../mosaixReplayer/docs/eicrecon-parent.md#build-and-verify)
+once in this checkout. To do this from the host, run
+
+```bash
+bash environment/run.sh bash -ec '
+cmake -S localDetEICrecon/experimental/telescope -B build/tf \
+  -DCMAKE_BUILD_TYPE=Release -DTELESCOPE_BUILD_STREAMING_SERIALIZATION=ON \
+  -DTELESCOPE_BUILD_ZMQ_TRANSPORT=ON -DTELESCOPE_BUILD_ZMQ_EVENT_SOURCE=ON
+cmake --build build/tf -j4 --target TelescopeStreaming MosaixTimeframeSender \
+  MosaixParentAudit TelescopeTimeframeSerializationTest TelescopeZmqEventSourceTest \
+  TelescopeZmqTransportTest TelescopeRootEventComparisonTest
+ctest --test-dir build/tf --output-on-failure
+python3 -m validation.check_mosaix_parent --saved-fixture
+python3 -m validation.check_mosaix_parent --frames 1000 --rate 1000
+'
+```
+
+Keep `r` set to the fresh run directory from the simulation example above.
+Run all three processes in one container so the TCP loopback endpoints
+are shared. The input interval controls replay pacing. The TF builder
+publishes on watermark or timeout. The example's legacy physics row is
+ignored for synchronization and occupancy. No event splitter is loaded.
+
+```bash
+bash environment/run.sh bash -ec '
+r=$1
+export JANA_PLUGIN_PATH="$PWD/build/tf:${JANA_PLUGIN_PATH:-}"
+eicrecon -Pplugins_to_ignore=default \
+  -Pplugins=log,TelescopeStreaming,MosaixParentAudit -Pnthreads=1 \
+  -Pmosaix_audit:output="$r/parents.jsonl" \
+  -Ptelescope_zmq_source:run_id=beamtest-42 \
+  -Ptelescope_zmq_source:ready_file="$r/ready.json" \
+  -Ptelescope_zmq_source:eos_file="$r/eos.json" \
+  mosaix-tf-ack:tcp://127.0.0.1:5569 >"$r/eicrecon.log" 2>&1 &
+receiver=$!
+for i in {1..600}; do
+  if test -f "$r/ready.json"; then break; fi
+  kill -0 "$receiver"
+  sleep 0.1
+done
+test -f "$r/ready.json"
+python3 -m mosaixReplayer.online_tf_zmq build \
+  --output-dir "$r/builder" --run-number 42 \
+  --etfb-sender build/tf/streaming_zeromq/MosaixTimeframeSender \
+  --capture-parents "$r/sent.jsonl" >"$r/builder.log" 2>&1 &
+builder=$!
+python3 -m mosaixReplayer.online_replay --input "$r/export" --interval-ms 1
+wait "$builder"
+wait "$receiver"
+' integration "$r"
+python3 - "$r" <<'PY'
+import json, sys
+from pathlib import Path
+from itertools import zip_longest
+r = Path(sys.argv[1])
+count = hits = 0
+with (r / "sent.jsonl").open() as sent, (r / "parents.jsonl").open() as received:
+    for i, (a, b) in enumerate(zip_longest(sent, received)):
+        if not a or not b:
+            raise SystemExit("Parent count mismatch")
+        event, run, ns, weight, raw, metadata = json.loads(b)
+        if metadata + "\n" != a or event != i or run != 42:
+            raise SystemExit(f"Parent {i} changed")
+        count += 1
+        hits += len(raw)
+        print(i, json.loads(metadata)["frame"]["occupancy"], len(raw))
+eos = json.loads((r / "eos.json").read_text())
+expected = sum(row["pixels"] for row in json.loads((r / "root-comparison.json").read_text()))
+if not count or count != eos["data_messages_emitted"] or hits != expected:
+    raise SystemExit("EOS count or total hit count mismatch")
+print(count, "parents,", hits, "hits")
+PY
+```
+
+### TF builder integration check
+
+The merge of `456bfc4` into `feature/mosaix-beamtest` preserved the
+Geometry and simulation sources. With the 32-event input above, all six
+FileSink reconstructions matched byte for byte. EICrecon processed all
+five Timeslice parents and all 30 hits. The metadata captured before
+ETFB serialization matched the received Frame parameter for every TF.
+
+| TF | Hits | Occupancy | Coverage |
+|---:|---:|---|---|
+| 0 | 10 | nonempty | complete |
+| 1 | 20 | nonempty | missing layer2 periodic marker |
+| 2 | 0 | unknown | missing layer2 periodic marker |
+| 3 | 0 | empty | complete |
+| 4 | 0 | unknown | open windows at end of input |
+
+A zero-hit TF with incomplete coverage remains distinguishable from a
+confirmed empty TF. Inspect `eicrecon.log`, `eos.json` and the
+[metadata contract](../mosaixReplayer/docs/eicrecon-parent.md#parent-contract)
+when checking another input. The table applies only to this example.
+
+## Earlier Replayer integration verification
 
 The merge preserved the existing Geometry, generator, Geant4 and Composer
 source byte for byte. Four add/add conflicts in timing, response, export

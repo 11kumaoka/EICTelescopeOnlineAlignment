@@ -78,6 +78,10 @@ if(TELESCOPE_BUILD_ZMQ_EVENT_SOURCE)
   target_link_libraries(TelescopeStreaming PRIVATE
     TelescopeZmqEventSourceCore)
 
+  add_library(MosaixParentAudit SHARED tools/MosaixParentAudit.cc)
+  set_target_properties(MosaixParentAudit PROPERTIES PREFIX "")
+  target_link_libraries(MosaixParentAudit PRIVATE TelescopeZmqEventSourceCore)
+
   add_executable(TelescopeZmqEventSourceTest
     tools/TelescopeZmqEventSourceTest.cc)
   target_link_libraries(TelescopeZmqEventSourceTest PRIVATE

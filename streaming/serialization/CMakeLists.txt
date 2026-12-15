@@ -30,7 +30,8 @@ target_link_libraries(TelescopeTimeframeSerialization
     flatbuffers::flatbuffers_shared
     podio::podio
     EDM4EIC::edm4eic
-    EDM4HEP::edm4hep)
+    EDM4HEP::edm4hep
+  PRIVATE nlohmann_json::nlohmann_json)
 
 add_executable(TelescopeFrameRoundTrip tools/TelescopeFrameRoundTrip.cc)
 target_link_libraries(TelescopeFrameRoundTrip PRIVATE
@@ -55,7 +56,7 @@ if(BUILD_TESTING)
   add_executable(TelescopeTimeframeSerializationTest
     tests/TelescopeTimeframeSerializationTest.cc)
   target_link_libraries(TelescopeTimeframeSerializationTest PRIVATE
-    TelescopeTimeframeSerialization)
+    TelescopeTimeframeSerialization nlohmann_json::nlohmann_json)
   add_test(NAME TelescopeTimeframeSerializationTest
     COMMAND TelescopeTimeframeSerializationTest)
 

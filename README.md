@@ -50,6 +50,13 @@ high-chi2 Pede advisories remain visible and suggested error scaling is never
 applied. Integrity, observability and physical Geometry checks remain mandatory.
 Candidates remain unapproved and are never activated automatically.
 
+## MOSAIX beamtest
+
+Use the [integrated beamtest runbook](docs/MOSAIX_BEAMTEST_REPLAYER.md)
+for six-layer Geometry, KEK beam simulation, MXCR replay and parent TF
+validation in EICrecon. For an existing export, see the
+[Timeslice input guide](mosaixReplayer/docs/eicrecon-parent.md).
+
 ## KEK Simulation Timeframe
 
 固定環境と上記のビルドを使用する。既存の 7 層 Geometry の準備と各段階の詳細は

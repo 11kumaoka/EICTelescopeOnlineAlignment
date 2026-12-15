@@ -4,6 +4,8 @@
 #include <edm4hep/EventHeaderCollection.h>
 #include <podio/Frame.h>
 
+#include <algorithm>
+#include <nlohmann/json.hpp>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -50,10 +52,52 @@ podio::Frame fixture() {
   return frame;
 }
 
+void checkParent() {
+  using namespace eic::telescope::streaming;
+  using Json = nlohmann::json;
+  Json layers = Json::object();
+  for (int i = 0; i < 6; ++i)
+    layers["layer" + std::to_string(i)] = {{"issues", Json::array()}, {"windows", Json::array()}};
+  const Json hit = {{"source_id", "layer5"}, {"sequence", 42}, {"tile", 11}, {"pixel_x", 155},
+                    {"pixel_z", 443}, {"signal", 71}};
+  layers["layer5"]["windows"].push_back({
+      {"status", "closed"}, {"board_start_tick", {301, 3}}, {"board_end_tick", {612, 3}},
+      {"hits", Json::array({hit})}, {"late_hits", Json::array({hit})}});
+  layers["layer2"]["issues"].push_back("missing_periodic_marker");
+  Json tf = {{"index", 1}, {"board_start_tick", 100}, {"board_end_tick", 200},
+             {"board", {{"physics_triggers", Json::array()}, {"issues", Json::array()}}},
+             {"publication", {{"reason", "timeout"}, {"missing_watermarks", {"layer2"}}}},
+             {"completeness", "incomplete"}, {"has_late_data", true},
+             {"occupancy", "nonempty"}, {"layers", layers}};
+  Json doc = {{"schema", "mosaix-parent-tf-v1"}, {"board_hz", 100000000},
+              {"run", 42}, {"frame", tf}};
+  auto serialized = serializeMosaixTimeframe(doc.dump());
+  auto decoded = deserializeTimeframe(serialized.bytes);
+  const auto& hits = decoded.frame.get<edm4eic::RawTrackerHitCollection>("MosaixRawHits");
+  if (!decoded.parent || decoded.parent->hits.size() != 2 ||
+      !decoded.parent->hits[1].late || decoded.parent->hits[1].end->numerator != 612 ||
+      decoded.parent->hits[1].start.denominator != 3 || decoded.parent->complete ||
+      decoded.frame.getParameter<std::string>("MosaixTimeframe").value() != doc.dump() ||
+      hits.size() != 2 || hits[1].getTimeStamp() != 3333 || hits[1].getCharge() != 71)
+    throw std::runtime_error("changed late hit, rational bounds or diagnostics");
+  // Keep a valid FlatBuffer but change the metadata's charge independently.
+  const std::string needle = "\"signal\":71";
+  auto pos = std::search(serialized.bytes.begin(), serialized.bytes.end(), needle.begin(), needle.end());
+  if (pos == serialized.bytes.end()) throw std::runtime_error("missing parent metadata");
+  pos[needle.size()-1] = '2';
+  try {
+    (void)deserializeTimeframe(serialized.bytes);
+  } catch (const std::runtime_error&) {
+    return;
+  }
+  throw std::runtime_error("metadata/collection disagreement accepted");
+}
+
 } // namespace
 
 int main() {
   try {
+    checkParent();
     auto source = fixture();
     const auto expectedOrder = source.getAvailableCollections();
     auto serialized = eic::telescope::streaming::serializeTimeframe(

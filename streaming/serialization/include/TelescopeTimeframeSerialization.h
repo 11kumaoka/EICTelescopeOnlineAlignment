@@ -1,5 +1,6 @@
 #pragma once
 
+#include "MosaixTimeframeInfo.h"
 #include <podio/Frame.h>
 
 #include <cstddef>
@@ -12,6 +13,7 @@
 namespace eic::telescope::streaming {
 
 inline constexpr std::uint32_t kWireSchemaVersion = 1;
+inline constexpr std::uint32_t kMosaixWireVersion = 2;
 inline constexpr std::string_view kFileIdentifier = "ETFB";
 
 struct BuilderAllocationStats {
@@ -27,6 +29,7 @@ struct TimeframeMetadata {
   std::vector<std::string> collectionNames;
   std::size_t eventHeaderObjects{};
   std::size_t rawTrackerHitObjects{};
+  std::string mosaixTF;
 };
 
 struct SerializedTimeframe {
@@ -38,11 +41,16 @@ struct SerializedTimeframe {
 struct DecodedTimeframe {
   podio::Frame frame;
   TimeframeMetadata metadata;
+  std::optional<MosaixTimeframeInfo> parent;
 };
 
 SerializedTimeframe serializeTimeframe(const podio::Frame& frame,
                                        std::string_view category,
                                        std::uint64_t sourceEntry);
+
+// Project a validated online parent into EventHeader and MosaixRawHits.
+// The original metadata is preserved verbatim in the ETFB v2 envelope.
+SerializedTimeframe serializeMosaixTimeframe(std::string_view json);
 
 TimeframeMetadata inspectTimeframe(std::span<const std::uint8_t> bytes);
 
