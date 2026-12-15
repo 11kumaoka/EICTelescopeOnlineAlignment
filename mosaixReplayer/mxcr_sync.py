@@ -22,7 +22,7 @@ class MXCRStreamDecoder:
         self.buffer = bytearray()
         self.header = None
 
-    def feed(self, data):
+    def feed(self, data, *, decoded=False):
         if not isinstance(data, bytes):
             raise TypeError('Expected MXCR bytes')
         self.buffer.extend(data)
@@ -48,8 +48,8 @@ class MXCRStreamDecoder:
             if len(self.buffer) < size:
                 break
             record, = records(io.BytesIO(self.buffer[:size]))
-            decode(record, verify_checksum=True)
-            result.append(record)
+            packet = decode(record, verify_checksum=True)
+            result.append(packet if decoded else record)
             del self.buffer[:size]
         return result
 
@@ -61,7 +61,7 @@ class MXCRStreamDecoder:
 class SyncDecoder:
     """Join verified MXCR packets with ordered synchronization observations."""
 
-    def __init__(self, sync):
+    def __init__(self, sync, *, packet_db=None):
         if sync['schema'] != SYNC_SCHEMA:
             raise ValueError('Unsupported MXCR synchronization sidecar')
         self.settings = {s['source_id']: s for s in validate_acquisition(sync['acquisition'])}
@@ -79,16 +79,28 @@ class SyncDecoder:
         self.resets = dict.fromkeys(self.settings, 0)
         self.ordinals = dict.fromkeys(layers, 0)
         self.packets = {}
+        self.packet_db = packet_db
+        if packet_db is not None:
+            packet_db.execute("""CREATE TABLE pixels(source, ordinal, pixel, gta, window, x, z,
+                                  PRIMARY KEY(source,ordinal,pixel)) WITHOUT ROWID""")
 
     def packet(self, source, record):
         """Accept the next MXCR DATA record from a layer."""
+        self.decoded_packet(source, decode(record, verify_checksum=True))
+
+    def decoded_packet(self, source, decoded):
+        """Consume an already verified packet from MXCRStreamDecoder."""
         if source not in self.ordinals:
             raise ValueError(f'Invalid MXCR source: {source}')
-        decoded = decode(record, verify_checksum=True)
         ordinal = self.ordinals[source]
         self.ordinals[source] += 1
         for index, (_, column, row) in enumerate(decoded['pixels']):
-            self.packets[source, ordinal, index] = decoded['gta'], decoded['window16'], column, row
+            value = decoded['gta'], decoded['window16'], column, row
+            if self.packet_db is None:
+                self.packets[source, ordinal, index] = value
+            else:
+                self.packet_db.execute("INSERT INTO pixels VALUES (?,?,?,?,?,?,?)",
+                                       (source, ordinal, index, *value))
 
     def observation(self, observation):
         """Normalize one sidecar row; referenced packets must have arrived first."""
@@ -113,9 +125,15 @@ class SyncDecoder:
         row['sequence'] -= self.resets[source]
         if row['kind'] == 'pixel_data':
             key = source, row.pop('packet'), row.pop('pixel')
-            if key not in self.packets:
+            if self.packet_db is None:
+                value = self.packets.pop(key, None)
+            else:
+                value = self.packet_db.execute(
+                    "SELECT gta,window,x,z FROM pixels WHERE source=? AND ordinal=? AND pixel=?", key).fetchone()
+                self.packet_db.execute("DELETE FROM pixels WHERE source=? AND ordinal=? AND pixel=?", key)
+            if value is None:
                 raise ValueError(f'{source}: missing or repeated MXCR pixel link')
-            gta, window, column, pixel_row = self.packets.pop(key)
+            gta, window, column, pixel_row = value
             mask = (1 << min(16, self.settings[source]['window_counter_bits'])) - 1
             if (window & mask) != (row['local_sync_count'] & mask):
                 raise ValueError(f'{source}: MXCR window counter mismatch')
@@ -123,7 +141,8 @@ class SyncDecoder:
         return row
 
     def finish(self):
-        if self.packets:
+        if self.packets or (self.packet_db is not None and
+                            self.packet_db.execute("SELECT 1 FROM pixels LIMIT 1").fetchone()):
             raise ValueError('MXCR pixels without synchronization observations')
 
 

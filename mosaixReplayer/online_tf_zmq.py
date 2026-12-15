@@ -5,6 +5,8 @@ from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
+import sqlite3
+from tempfile import TemporaryDirectory
 import time
 from uuid import uuid4
 
@@ -26,6 +28,30 @@ def _header(kind, session, sequence, source, payload):
 
 def _now_ms():
     return time.monotonic_ns() // 1_000_000
+
+
+class _SeenHits:
+    """Check arbitrary out-of-order hit identities with a fixed page cache."""
+
+    def __init__(self, directory):
+        self.db = sqlite3.connect(Path(directory) / "seen.sqlite")
+        self.db.executescript("""
+            PRAGMA journal_mode=OFF;
+            PRAGMA synchronous=OFF;
+            PRAGMA cache_size=-1024;
+            CREATE TABLE seen(source, sequence, PRIMARY KEY(source,sequence)) WITHOUT ROWID;
+        """)
+
+    def __contains__(self, key):
+        source, sequence = key
+        return self.db.execute("SELECT 1 FROM seen WHERE source=? AND sequence=?",
+                               (source, str(sequence))).fetchone() is not None
+
+    def update(self, keys):
+        if keys:
+            self.db.executemany("INSERT INTO seen VALUES (?,?)",
+                                ((source, str(sequence)) for source, sequence in keys))
+            self.db.commit()
 
 
 def _validate_frame(frame, index, seen_hits, previous_end):
@@ -132,16 +158,12 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
         sha = hashlib.sha256()
         decoder = builder = None
         parsers = {}
-        audit_position = 0
         last_received = _now_ms()
         poller = zmq.Poller()
         poller.register(incoming, zmq.POLLIN)
 
-        def drain_audit():
-            nonlocal audit_position
-            for entry in builder.audit[audit_position:]:
-                audit.write(_encode(entry).decode())
-            audit_position = len(builder.audit)
+        def record_audit(entry):
+            audit.write(_encode(entry).decode())
             audit.flush()
 
         def publish(frame):
@@ -161,9 +183,8 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
 
         while True:
             if builder is not None and builder.is_ready(_now_ms()):
-                for frame in builder.ready(_now_ms()):
+                for frame in builder.iter_ready(_now_ms()):
                     publish(frame)
-                drain_audit()
             if not poller.poll(min(timeout_ms, 100)):
                 if _now_ms() - last_received >= io_timeout_ms:
                     raise TimeoutError("Input sender timed out before EOS")
@@ -194,24 +215,23 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
             if kind == "eos":
                 if source or payload or builder is None:
                     raise ValueError("Invalid input EOS")
-                if len(builder.boundary_times) < 2:
+                if builder.boundary_count < 2:
                     raise ValueError("At least two board periodic markers are required")
                 for parser in parsers.values():
                     if parser.header is not None or parser.buffer:
                         parser.finish()
                 decoder.finish()
-                for frame in builder.ready(_now_ms() + timeout_ms):
+                for frame in builder.iter_ready(_now_ms() + timeout_ms):
                     publish(frame)
                 builder.finish()
-                drain_audit()
                 end = {"schema": SCHEMA, "kind": "eos", "session": session,
-                       "frames": len(builder.published), "stream_sha256": sha.hexdigest()}
+                       "frames": builder.published_count, "stream_sha256": sha.hexdigest()}
                 _send(outgoing, end)
                 if _receive(outgoing) != (end | {"kind": "ack-eos"}, b""):
                     raise ValueError("Invalid TF receiver EOS acknowledgement")
                 ack = _header("ack", session, sequence, "", b"") | {"stream_sha256": sha.hexdigest()}
                 _send(incoming, ack)
-                return len(builder.published), sha.hexdigest()
+                return builder.published_count, sha.hexdigest()
             sha.update(_encode(header))
             sha.update(payload)
             sequence += 1
@@ -220,15 +240,16 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
                 sync, chips = start["sync"], start["chips"]
                 if set(chips) != set(SOURCES[:-1]):
                     raise ValueError("Expected six MXCR chip identities")
-                decoder = SyncDecoder(sync)
-                builder = OnlineTFBuilder(sync["acquisition"], timeout_ms=timeout_ms)
+                builder = OnlineTFBuilder(sync["acquisition"], timeout_ms=timeout_ms, on_audit=record_audit)
+                stack.callback(builder.close)
+                decoder = SyncDecoder(sync, packet_db=builder.db)
                 parsers = {source: MXCRStreamDecoder(index, chips[source])
                            for index, source in enumerate(SOURCES[:-1])}
             elif builder is None:
                 raise ValueError("Missing input start")
             elif kind == "mxcr" and source in parsers and payload:
-                for record in parsers[source].feed(payload):
-                    decoder.packet(source, record)
+                for packet in parsers[source].feed(payload, decoded=True):
+                    decoder.decoded_packet(source, packet)
             elif kind == "sync" and source in SOURCES and payload:
                 row = json.loads(payload)
                 if row["source_id"] != source:
@@ -238,7 +259,6 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
                     observations.write(_encode(normalized).decode())
                     observations.flush()
                     builder.observation(normalized, _now_ms())
-                    drain_audit()
             elif kind == "watermark" and source in SOURCES:
                 watermark = json.loads(payload)
                 if set(watermark) != {"frame"}:
@@ -251,12 +271,13 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
 def receive_frames(endpoint, output, timeout_ms=10000, *, on_frame=None):
     """Write canonical JSONL frames and acknowledge each verified frame."""
     with zmq.Context() as context, _socket(context, timeout_ms) as socket, \
-            output.open("xb") as stream:
+            output.open("xb") as stream, TemporaryDirectory() as directory, ExitStack() as stack:
         socket.connect(endpoint)
         _send(socket, READY)
         session = None
         index = 0
-        seen_hits = set()
+        seen_hits = _SeenHits(directory)
+        stack.callback(seen_hits.db.close)
         previous_end = None
         while True:
             header, payload = _receive(socket)

@@ -2,6 +2,8 @@
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import json
+import resource
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -26,18 +28,27 @@ def benchmark(count, rate, port):
             "logical_tile_to_gta": {f"layer{i}": list(range(12)) for i in range(6)}}
     chips = {source: source for source in SOURCES[:-1]}
     profile = dict(info_high=1, field=1, flags=0, sequence_modulus=256)
-    received = []
+    received = 0
+    first = last = max_gap = max_lag = 0
     finished = Event()
-    sender_lag = []
+    sender_lag = 0
     start = [None]
 
     def on_frame(frame):
-        if frame["index"] != len(received) or frame["publication"]["reason"] != "watermark":
+        nonlocal received, first, last, max_gap, max_lag
+        if frame["index"] != received or frame["publication"]["reason"] != "watermark":
             raise ValueError("Unexpected frame index or incomplete publication")
         if frame["occupancy"] != "empty" or frame["completeness"] != "complete":
             raise ValueError("Expected a complete empty TF")
-        received.append(time.monotonic())
-        if len(received) == count:
+        now = time.monotonic()
+        if received:
+            max_gap = max(max_gap, now - last)
+        else:
+            first = now
+        received += 1
+        last = now
+        max_lag = max(max_lag, now - start[0] - received / rate)
+        if received == count:
             finished.set()
 
     def row(source, sequence, kind, clock, **fields):
@@ -45,6 +56,7 @@ def benchmark(count, rate, port):
                                kind=kind, clock_counter=clock, **fields), separators=(",", ":")).encode()
 
     def events():
+        nonlocal sender_lag
         for layer, source in enumerate(SOURCES[:-1]):
             yield "mxcr", source, header({"source": {"chip_index": layer, "chip_name": chips[source]}})
         yield "sync", SOURCES[-1], row(SOURCES[-1], 0, "periodic_trigger", 0, periodic_id=0)
@@ -57,7 +69,7 @@ def benchmark(count, rate, port):
             delay = target - time.monotonic()
             if delay > 0:
                 time.sleep(delay)
-            sender_lag.append(max(0, time.monotonic() - target))
+            sender_lag = max(sender_lag, time.monotonic() - target)
             board = SOURCES[-1]
             yield "sync", board, row(board, index + 1, "periodic_trigger",
                                       (index + 1) * 100_000, periodic_id=index + 1)
@@ -85,17 +97,17 @@ def benchmark(count, rate, port):
         sender.result()
         built, _ = builder.result()
         actual = sink.result()
-        saved = [json.loads(line) for line in (root / "frames.jsonl").read_text().splitlines()]
-    if built != count or actual != count or len(saved) != count:
+        with (root / "frames.jsonl").open() as stream:
+            saved = sum(1 for line in stream if json.loads(line))
+    if built != count or actual != count or saved != count:
         raise ValueError("Lost or duplicated TFs")
-    elapsed = received[-1] - received[0]
-    sustained = count / (received[-1] - start[0])
+    elapsed = last - first
+    sustained = count / (last - start[0])
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return {"frames": count, "target_hz": rate, "received_hz": (count - 1) / elapsed,
-            "sustained_hz": sustained,
-            "receive_elapsed_s": elapsed, "max_sender_lag_ms": max(sender_lag) * 1000,
-            "max_delivery_lag_ms": max(received[index] - start[0] - (index + 1) / rate
-                                       for index in range(count)) * 1000,
-            "max_interframe_gap_ms": max(b - a for a, b in zip(received, received[1:])) * 1000}
+            "sustained_hz": sustained, "peak_mib": rss / (2**20 if sys.platform == "darwin" else 1024),
+            "receive_elapsed_s": elapsed, "max_sender_lag_ms": sender_lag * 1000,
+            "max_delivery_lag_ms": max_lag * 1000, "max_interframe_gap_ms": max_gap * 1000}
 
 
 def main():

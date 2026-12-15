@@ -179,6 +179,7 @@ class TempTFTest(unittest.TestCase):
         with TemporaryDirectory() as temp:
             rows, acquisition = self.build_fixture(Path(temp), True)
             builder = OnlineTFBuilder(acquisition, timeout_ms=100)
+            self.addCleanup(builder.close)
             board_markers = 0
             for row in rows:
                 if row["source_id"] != "layer0":
@@ -203,12 +204,13 @@ class TempTFTest(unittest.TestCase):
             audit = builder.finish()
             self.assertTrue(any(event["kind"] == "late_hit" and event["frame"] == 0
                                 for event in audit))
-            self.assertEqual(len(builder.published), 1)
+            self.assertEqual(builder.published_count, 1)
 
     def test_online_watermarks_publish_before_eos(self):
         with TemporaryDirectory() as temp:
             rows, acquisition = self.build_fixture(Path(temp), True)
             builder = OnlineTFBuilder(acquisition, timeout_ms=1000)
+            self.addCleanup(builder.close)
             for row in rows:
                 builder.observation(row, 0)
             for source in SOURCES[:-1]:
@@ -476,6 +478,7 @@ class TempTFTest(unittest.TestCase):
             delayed = layer[-1]
             self.assertEqual(delayed["kind"], "periodic_trigger")
             builder = OnlineTFBuilder(acquisition, timeout_ms=100)
+            self.addCleanup(builder.close)
             for row in rows:
                 if row is not delayed:
                     builder.observation(row, 0)

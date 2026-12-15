@@ -20,10 +20,21 @@ observations; it does not depend on the private sender schedule.
 
 ## Online prototype
 
-The online implementation is a development prototype, not a 1 kHz or
-unbounded-duration production implementation. It retains and reprocesses
-the observation history. The saved-export sender also reads the complete
-export before starting replay; it is not a hardware acquisition sender.
+The online builder advances per-source clocks, matches periodic anchors and
+assigns each SYNC once its enclosing markers are known. It publishes TFs in
+order and releases their board boundaries. Exact integer tolerance checks and
+rational interpolation use the finite builder's timing rules. The saved-export
+sender still reads the complete export before replay.
+
+Plan for disk space in both the output directory and the system temporary
+directory. Set `TMPDIR` before starting the builder and receiver to select a
+local volume. Session-private SQLite files hold window and hit indexes,
+observations for unresolved layers, pending MXCR pixels and receiver duplicate
+identities. They grow with input and are removed on normal close. The builder
+and receiver use 2 MiB and 1 MiB SQLite page caches respectively. Large frames,
+unpublished board intervals and pending physics triggers still need RAM.
+Monitor free disk space during a run. These disposable files cannot resume a
+session after a crash.
 
 Run these three commands from separate terminals with fresh output paths:
 
@@ -85,18 +96,79 @@ Classification of a candidate can require later markers or input EOS. The
 journals are flushed but not fsynced and grow with the run; storage exhaustion
 or transport errors abort the session.
 
-Run a paced six-layer empty-window throughput measurement with:
+For Python callers, pass `on_audit=callback` to `OnlineTFBuilder` and consume
+`iter_ready(now_ms)` to stream results. Use `published_count` and
+`boundary_count` for progress. Call `finish()` at EOS and `close()` in a
+`finally` block. The convenience method `ready()` collects the pending batch
+in a list. Without a callback, `finish()` collects the audit in a list.
+
+### Performance checks
+
+Run each size in a fresh process. The first two commands per size exercise
+normalized observations without transport. The third uses the original local
+TCP path with MXCR input, journals, per-frame acknowledgement and verified
+JSONL output. It reports sustained throughput from the sender's start through
+the last received TF. It exits nonzero below the requested rate, so run the
+loop without shell `errexit`. The generator paces the last input at the end
+of the target interval, so even a fast pipeline incurs final delivery latency.
 
 ```bash
-python3 -m validation.benchmark_online_temp_tf --frames 1000 --rate 1000
+python3 -m cProfile -s cumulative -m validation.benchmark_tf_builder 100
+for n in 100 1000 10000; do
+  python3 -m validation.benchmark_tf_builder "$n"
+  python3 -m validation.benchmark_tf_builder "$n" --batch-size 100
+  python3 -m validation.benchmark_online_temp_tf --frames "$n" --rate 1000
+done
+python3 -m unittest discover -s mosaixReplayer/tests -v
 ```
 
-The command reports measured receive rate, interframe gaps and sender lag,
-and exits unsuccessfully if the requested average rate is not met. The test
-uses simulated empty windows; it is not a detector-rate qualification.
-A 1,000-frame test in the pinned linux/amd64 container received all frames
-before input EOS at 7.36 TF/s sustained, not 1 kHz. The maximum measured
-delivery lag was 134.8 seconds and the maximum interframe gap was 388 ms.
+On macOS arm64 with Python 3.9.6 and pyzmq 27.3.0, the 100-TF baseline
+(`fe09150`, watermark every TF) spent 1.271 of 1.357 profiled seconds in
+`ready()` rebuilding all observations. Repeated marker matching took 0.794 s
+within that time. The old path built 5,050 frame intervals to emit 100.
+The incremental run took 0.040 s under cProfile for the measured loop.
+
+The tables report single runs with six empty windows per TF. Each cell gives
+**TF/s and peak process RSS in MiB**. RSS includes interpreter startup.
+The TCP benchmark runs sender, builder and receiver in three threads.
+Empty windows do not qualify detector traffic or sustained 1 kHz delivery.
+
+| TF count | Builder before, watermark every 100 TF | Builder after, same cadence |
+|---:|---:|---:|
+| 100 | 1,783 / 23.6 | 3,047 / 22.2 |
+| 1,000 | 724 / 52.1 | 2,681 / 24.1 |
+| 10,000 | 59.4 / 333.4 | 2,433 / 24.0 |
+
+The fixed 100-TF watermark interval allows a complete baseline comparison at
+all sizes. It changes only the measurement driver. Normal operation retains
+the producer's watermark cadence. The following runs advance every TF.
+
+| TF count | Builder before | Builder after | TCP before | TCP after |
+|---:|---:|---:|---:|---:|
+| 100 | 143.7 / 23.9 | 2,966 / 20.1 | 81.7 / 26.0 | 269 / 23.9 |
+| 1,000 | 12.1 / 48.0 | 2,844 / 21.6 | 10.2 / 57.7 | 311 / 23.2 |
+| 10,000 | unmeasured | 2,862 / 21.6 | unmeasured | 299 / 23.8 |
+| 100,000 | unmeasured | 2,765 / 21.6 | unmeasured | unmeasured |
+
+The full per-TF baseline was limited to 1,000 because of quadratic rebuild
+cost. With `--snapshot`, the driver publishes the first N−1 frames together
+and times only the final TF. At 10,000 that took 2.370 s before and 1.34 ms
+after. Snapshot peak RSS includes the deliberately large initial batch.
+The 10,000-TF TCP run delivered all frames before EOS with 23.46 s maximum
+delivery lag and 47.3 ms maximum interframe gap. The full pipeline remains
+below 1 kHz.
+
+To repeat the normalized comparison against the old code, run the same
+driver in a temporary export of the baseline from the repository root.
+
+```bash
+baseline=$(mktemp -d)
+git archive fe09150 | tar -x -C "$baseline"
+cp validation/benchmark_tf_builder.py "$baseline/validation/"
+(cd "$baseline" && for n in 100 1000 10000; do
+  python3 -m validation.benchmark_tf_builder "$n" --batch-size 100
+done)
+```
 
 ## Finite-session observation sender
 
