@@ -1,4 +1,5 @@
 #include "AlignmentContextFactory.h"
+#include "../EventAuditJournal.h"
 // Opt-in native ACTS-to-Mille validation processor. No Geometry correction/activation.
 #include "NativeMilleModel.h"
 #include "MilleRecordOutput.h"
@@ -59,42 +60,70 @@ class TelescopeMilleProcessor : public JEventProcessor {
   std::mutex mutex;
 #ifdef TELESCOPE_MILLE_ZMQ
   std::size_t acceptedTracksPerBatch=1000, batchOrdinal=0;
-  std::uint64_t batchVersion=0;
-  std::string batchStem;
-  nlohmann::json batchEvents=nlohmann::json::array();
+  using SnapshotPtr=::telescope::GeometryAlignmentService::SnapshotPtr;
+  struct VersionBatch {
+    std::weak_ptr<const ::telescope::GeometryAlignmentService::Snapshot> snapshot;
+    std::size_t ordinal{};
+    std::string stem;
+    std::unique_ptr<MilleRecordOutput> writer;
+    nlohmann::json events=nlohmann::json::array();
+  };
+  std::map<std::uint64_t,VersionBatch> openBatches;
+  EventAuditJournal eventJournal;
 
-  void publishBatch() {
-    if(!recordOutput)return;
-    recordOutput->finish();
-    recordOutput.reset();
-    const auto partial=batchStem+".partial.dat";
-    if(eic::telescope::streaming::mille::inspectMilleFile(partial,true)!=batchEvents.size())
+  void publishBatch(std::uint64_t version, VersionBatch& batch) {
+    batch.writer->finish();
+    batch.writer.reset();
+    const auto partial=batch.stem+".partial.dat";
+    if(eic::telescope::streaming::mille::inspectMilleFile(partial,true)!=batch.events.size())
       throw std::runtime_error("Versioned Mille output record count mismatch");
-    const bool complete=batchEvents.size()==acceptedTracksPerBatch;
-    const auto binary=batchStem+(complete?".mille.dat":".incomplete.mille.dat");
-    const auto receipt=batchStem+(complete?".complete.json":".incomplete.json");
+    const bool complete=batch.events.size()==acceptedTracksPerBatch;
+    const auto binary=batch.stem+(complete?".mille.dat":".incomplete.mille.dat");
+    const auto receipt=batch.stem+(complete?".complete.json":".incomplete.json");
     const auto pendingReceipt=receipt+".partial";
     std::filesystem::create_hard_link(partial,binary);
     save(pendingReceipt,{{"schema","telescope-versioned-mille-batch-v1"},
-      {"version",batchVersion},{"batch_sequence",batchOrdinal-1},{"pede_eligible",complete},
-      {"accepted_tracks",batchEvents.size()},{"mille",binary},
-      {"model_sha256",TELESCOPE_MILLE_MODEL_SHA},{"events",batchEvents}});
+      {"version",version},{"batch_sequence",batch.ordinal},{"pede_eligible",complete},
+      {"accepted_tracks",batch.events.size()},{"mille",binary},
+      {"model_sha256",TELESCOPE_MILLE_MODEL_SHA},{"events",batch.events}});
     std::filesystem::create_hard_link(pendingReceipt,receipt);
     std::filesystem::remove(pendingReceipt);
     std::filesystem::remove(partial);
-    batchEvents.clear();
   }
 
-  void openVersionedBatch(std::uint64_t version) {
-    if(recordOutput && batchVersion!=version)publishBatch();
-    if(recordOutput)return;
-    batchVersion=version;
-    batchStem=(std::filesystem::path(output)/(
-        "v"+std::to_string(version)+"-batch-"+std::to_string(batchOrdinal++))).string();
-    reserve(batchStem+".partial.dat");
-    recordOutput=makeFileMilleRecordOutput(batchStem+".partial.dat");
+  VersionBatch& versionedBatch(const SnapshotPtr& snapshot) {
+    for (auto it=openBatches.begin(); it!=openBatches.end();) {
+      if (it->second.snapshot.expired()) {
+        publishBatch(it->first,it->second);
+        it=openBatches.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    auto [it, inserted]=openBatches.try_emplace(snapshot->version);
+    auto& batch=it->second;
+    if(inserted) {
+      batch.snapshot=snapshot;
+      batch.ordinal=batchOrdinal++;
+      batch.stem=(std::filesystem::path(output)/("v"+std::to_string(snapshot->version)+
+                 "-batch-"+std::to_string(batch.ordinal))).string();
+      reserve(batch.stem+".partial.dat");
+      batch.writer=makeFileMilleRecordOutput(batch.stem+".partial.dat");
+    } else if(batch.snapshot.lock()!=snapshot) {
+      throw std::runtime_error("Conflicting Mille alignment snapshots have the same version");
+    }
+    return batch;
   }
 #endif
+  void auditEvent(const nlohmann::json& report) {
+#ifdef TELESCOPE_MILLE_ZMQ
+    if(eventJournal.isOpen()) {
+      eventJournal.append(report);
+      return;
+    }
+#endif
+    events.push_back(report);
+  }
   void ensureRecordOutput() {
     if(recordOutput)return;
     if(outputMode=="file") {
@@ -134,6 +163,7 @@ public:
       if(!multipleEvents || output.empty() || acceptedTracksPerBatch==0 ||
          !std::filesystem::create_directory(output))
         throw std::runtime_error("Versioned Mille output requires a new directory and a positive batch size");
+      eventJournal.open(reportPath+".events.ndjson");
 #else
       throw std::runtime_error("Versioned Mille output requires the Mille streaming build");
 #endif
@@ -232,12 +262,12 @@ public:
     ActsExamples::ConstTrackContainer container(std::make_shared<Acts::ConstVectorTrackContainer>(*tracks[0]),
         std::make_shared<Acts::ConstVectorMultiTrajectory>(*states[0]));
     if(multipleEvents && container.size()==0) {
-      ++rejected;events.push_back({{"event_number",event->GetEventNumber()},{"accepted",false}});return;
+      ++rejected;auditEvent({{"event_number",event->GetEventNumber()},{"accepted",false}});return;
     }
     if(container.size()!=1)throw std::runtime_error("This probe requires exactly one accepted track");
     const auto track=container.getTrack(0);
     if(multipleEvents && (track.nMeasurements()!=5 || track.nOutliers()!=0)) {
-      ++rejected;events.push_back({{"event_number",event->GetEventNumber()},{"accepted",false},
+      ++rejected;auditEvent({{"event_number",event->GetEventNumber()},{"accepted",false},
         {"reason","Incomplete SiMAPS track or outliers"},{"measurements",track.nMeasurements()},{"outliers",track.nOutliers()}});return;
     }
     if(track.nMeasurements()!=5 || track.nOutliers()!=0)throw std::runtime_error("Expected five accepted SiMAPS measurements");
@@ -333,34 +363,53 @@ public:
     }
     if(rows.size()!=10 || layers.size()!=5)throw std::runtime_error("Incomplete native Mille equations");
 #ifdef TELESCOPE_MILLE_ZMQ
+    VersionBatch* batch=nullptr;
     if(outputMode=="versioned-file") {
       if(alignment.size()!=1)throw std::runtime_error("Missing Mille alignment assignment");
-      openVersionedBatch(alignment.front()->version);
+      const auto* snapshot=alignment.front()->geometry.maybeGet<SnapshotPtr>();
+      if(!snapshot || !*snapshot || (*snapshot)->version!=alignment.front()->version)
+        throw std::runtime_error("Invalid Mille alignment snapshot");
+      batch=&versionedBatch(*snapshot);
     } else
 #endif
     ensureRecordOutput();
     if(event->GetRunNumber()<0)throw std::runtime_error("Negative run number cannot be streamed");
-    auto& record=recordOutput->beginRecord({
+    auto* writer=recordOutput.get();
+#ifdef TELESCOPE_MILLE_ZMQ
+    if(batch)writer=batch->writer.get();
+#endif
+    auto& record=writer->beginRecord({
       static_cast<std::uint64_t>(event->GetRunNumber()),
       static_cast<std::uint64_t>(event->GetEventNumber())});
     const std::vector<unsigned int> localIndices{1,2,3,4};
     for(const auto& row:rows)record.addData(row.value,1.,localIndices,row.local,row.labels,row.global);
-    recordOutput->commitRecord(static_cast<std::uint32_t>(rows.size()));
+    writer->commitRecord(static_cast<std::uint32_t>(rows.size()));
 #ifdef TELESCOPE_MILLE_ZMQ
-    if(outputMode=="versioned-file") {
-      batchEvents.push_back({{"run_number",event->GetRunNumber()},
+    if(batch) {
+      batch->events.push_back({{"run_number",event->GetRunNumber()},
         {"event_number",event->GetEventNumber()},{"input_sequence",alignment.front()->sequence}});
-      if(batchEvents.size()==acceptedTracksPerBatch)publishBatch();
+      if(batch->events.size()==acceptedTracksPerBatch) {
+        publishBatch(alignment.front()->version,*batch);
+        openBatches.erase(alignment.front()->version);
+      }
     }
 #endif
     if(!multipleEvents){recordOutput->finish();recordOutput.reset();}
     report["records"]=1;report["scalar_measurements"]=rows.size();report["double_precision"]=true;
     report["passed"]=true;
-    if(multipleEvents)events.push_back(report);else save(reportPath,report);
+    if(multipleEvents)auditEvent(report);else save(reportPath,report);
   }
   void Finish() override {
 #ifdef TELESCOPE_MILLE_ZMQ
-    if(outputMode=="versioned-file")publishBatch();
+    for(auto& [version,batch]:openBatches)publishBatch(version,batch);
+    openBatches.clear();
+    if(eventJournal.isOpen()) {
+      eventJournal.close();
+      save(reportPath,{{"passed",rejected==0},{"processed",processed},{"accepted",processed-rejected},
+        {"rejected",rejected},{"records",processed-rejected},
+        {"events_ndjson",reportPath+".events.ndjson"},{"model_sha256",TELESCOPE_MILLE_MODEL_SHA}});
+      return;
+    }
 #endif
     if(recordOutput){recordOutput->finish();recordOutput.reset();}
     if(!multipleEvents)return;

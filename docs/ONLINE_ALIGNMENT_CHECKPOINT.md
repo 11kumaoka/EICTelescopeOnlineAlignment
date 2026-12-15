@@ -237,3 +237,45 @@ bash environment/run.sh python3 -B "$d/verify-versioned-mille.py" verification-v
 
 Pede の非同期起動、独立事象を使う候補検証、古い結果の照合と
 後続事象への自動適用は未接続。MOSAIX 実入力は未検証。
+
+### 独立した補正版別 writer と Pede worker
+
+versioned-file モードは、有効または処理中の snapshot ごとに独立した
+writer を持つ。同じ補正版の遅延事象は元の batch に加わる。完全 batch は
+指定件数（既定1000 accepted tracks）で確定する。端数は最後の snapshot
+参照が消えた後の処理時、または終了時に確定する。
+
+Mille の `report` と追跡の `TelescopeAudit:output` は終了時の件数サマリー
+を保持する。詳細はそれぞれのパスに `.events.ndjson` を足したファイルへ
+事象ごとに追記する。versioned-file では tracking 側も既定で journal を
+使用する。従来の集約 JSON は既存の出力モードで利用できる。
+
+以下の worker は EICrecon と別のターミナルで実行する。batch ディレクトリ
+ができる前から待機できる。
+
+```sh
+unset TESTBENCH_CONTAINER TESTBENCH_IMAGE TESTBENCH_PLATFORM
+export MILLEPEDE_PREFIX=external/online_alignment_runtime_20261213_local/install
+bash environment/run.sh python3 -B -m calibration.alignment.versioned_pede \
+  --batches RUN/batches --jobs RUN/pede-jobs --build BUILD --config ALIGNMENT.json
+```
+
+完全 receipt のみを処理し、既定1000件とラベル・設計行列を照合する。
+job ディレクトリを排他的に確保することで同じ receipt の再実行を防ぐ。
+Pede は確定ファイルの作業コピーを使う。実行 PID、コマンド、終了状態と
+fit または失敗の記録を job に残す。実 Pede の fit は同じ batch の独立な
+数値計算と比較する。holdout の物理検証と適用はまだ接続していない。
+
+再現スクリプトは `result/online_alignment_eicrecon_20261214/verify-live-pede.py`。
+初回の保存 SVT 試験は4 worker、63事象、試験 batch サイズ8で実行した。
+EICrecon PID 42 が稼働中に別 worker が Pede を起動し、完全7 batch の fit、
+末尾7件の保存、ROOT 全63 entries と Channel の一致を確認した。
+`verification-live-pede.log` と同名の結果ディレクトリに記録した。
+
+最終コードでも63事象の4 worker 再生で、試験サイズ8の完全7 batch が
+fit を返し、ROOT と Mille の事象照合が通った。試験サイズ2では Pede の
+必要エントリ数を満たさず31 job が失敗した。EICrecon PID 42 は処理を
+継続し、63 ROOT entries と全63 Mille records を受け取った。
+設定の既定サイズ1000は Collector の合成2,001件テストで別途確認した。
+ログは `verification-live-pede-final.log`、`verification-live-pede-failure.log`、
+`stage-b-open-versions-ctest.log`（8件通過）。

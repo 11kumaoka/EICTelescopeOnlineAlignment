@@ -1,0 +1,134 @@
+"""Run Pede for sealed versioned Mille files in a separate, serial worker."""
+
+import argparse
+import json
+import math
+import os
+import shutil
+from pathlib import Path
+import subprocess
+import time
+
+import numpy as np
+
+from calibration.alignment.mille import profile, records
+from calibration.alignment.pede import read_pede
+from calibration.reconstruction.operations import environment
+from research_common import digest, prefix, write_json
+
+
+def solve_batch(receipt, job, labels, count, build, timeout):
+    metadata = json.loads(receipt.read_text())
+    version = metadata["version"]
+    ordinal = metadata["batch_sequence"]
+    stem = f"v{version}-batch-{ordinal}"
+    binary = receipt.with_name(stem + ".mille.dat")
+    identities = [(e["run_number"], e["event_number"]) for e in metadata["events"]]
+    sequences = [e["input_sequence"] for e in metadata["events"]]
+    if (metadata["schema"] != "telescope-versioned-mille-batch-v1"
+            or metadata["pede_eligible"] is not True
+            or metadata["accepted_tracks"] != count
+            or type(version) is not int or version < 0
+            or type(ordinal) is not int or ordinal < 0
+            or receipt.name != stem + ".complete.json"
+            or binary.resolve() != Path(metadata["mille"]).resolve()
+            or len(identities) != count or len(set(identities)) != count
+            or len(set(sequences)) != count):
+        raise ValueError("Invalid or incomplete versioned Mille receipt")
+
+    before = digest(binary)
+    normal = np.zeros((len(labels), len(labels)))
+    rhs = np.zeros(len(labels))
+    observed = set()
+    decoded = 0
+    for block in records(binary):
+        decoded += 1
+        observed.update(key for row in block for key in row[3])
+        info, values, _ = profile(block, labels, require_global_rank=False)
+        normal += info
+        rhs += values
+    if decoded != count or observed != set(labels) or np.linalg.matrix_rank(normal) != len(labels):
+        raise ValueError("Versioned Mille record count, label map or rank mismatch")
+    if not all(math.isfinite(x) for x in (*rhs, *normal.flat)):
+        raise ValueError("Non-finite Mille fit")
+    expected = np.linalg.solve(normal, rhs)
+
+    # Pede's steering parser reads unquoted filenames, so use a job-local name.
+    local = job / "mille.dat"
+    shutil.copyfile(binary, local)
+    if digest(local) != before:
+        raise ValueError("Mille file changed before Pede")
+    (job / "pede.txt").write_text(
+        "Cfiles\nmille.dat\n\nentries 5\nmethod inversion 3 0.001\n\nParameter\n"
+        + "".join(f"{label} 0.0 1.0\n" for label in labels) + "\nprintcounts\nend\n")
+    command = [str(prefix() / "bin/pede"), "pede.txt"]
+    write_json(job / "command.json", {"argv": command, "receipt": str(receipt), "mille_sha256": before})
+    env = environment(build)
+    env.setdefault("OMP_NUM_THREADS", "1")
+    with (job / "stdout.log").open("x") as log:
+        with subprocess.Popen(command, cwd=job, env=env, stdout=log,
+                              stderr=subprocess.STDOUT) as process:
+            try:
+                write_json(job / "process.json", {"worker_pid": os.getpid(), "pede_pid": process.pid})
+                code = process.wait(timeout=timeout)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        write_json(job / "exit.json", {"exit_code": code})
+        if code:
+            raise subprocess.CalledProcessError(code, command)
+    status = (job / "millepede.end").read_text().split()
+    if not status or status[0] not in {"0", "1"} or digest(local) != before:
+        raise ValueError("Pede failed or Mille binary changed")
+    fitted = read_pede(job / "millepede.res")
+    if set(fitted) != set(labels) or not np.allclose([fitted[k] for k in labels], expected,
+                                                   rtol=1e-5, atol=2e-8):
+        raise ValueError("Pede differs from the batch's independent normal-equation calculation")
+    return {"status": "fitted", "parent_version": version, "batch_sequence": ordinal,
+            "parameters": fitted, "pede_status": status[0],
+            "holdout_validated": False, "applied": False}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batches", required=True, type=Path)
+    parser.add_argument("--jobs", required=True, type=Path)
+    parser.add_argument("--build", required=True, type=Path)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--tracks", default=1000, type=int)
+    parser.add_argument("--timeout", default=300, type=int)
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args()
+    labels = [item["label"] for item in json.loads(args.config.read_text())["parameters"]]
+    if (not labels or any(type(label) is not int or label <= 0 for label in labels)
+            or len(labels) != len(set(labels)) or min(args.tracks, args.timeout) <= 0):
+        parser.error("Unique positive labels, batch size and timeout are required")
+    jobs = args.jobs.resolve()
+    jobs.mkdir(parents=True, exist_ok=True)
+    while True:
+        batches = args.batches.resolve()
+        if batches.is_dir():
+            with os.scandir(batches) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".complete.json") or not entry.is_file():
+                        continue
+                    job = jobs / entry.name.removesuffix(".complete.json")
+                    try:
+                        job.mkdir()
+                    except FileExistsError:
+                        continue
+                    try:
+                        result = solve_batch(Path(entry.path), job, labels, args.tracks,
+                                             args.build.resolve(), args.timeout)
+                    except (OSError, ValueError, KeyError, TypeError, RuntimeError, AssertionError,
+                            subprocess.SubprocessError, np.linalg.LinAlgError) as error:
+                        result = {"status": "failed", "error": str(error), "applied": False}
+                    write_json(job / "result.json", result)
+        if args.once:
+            return
+        time.sleep(0.25)
+
+
+if __name__ == "__main__":
+    main()

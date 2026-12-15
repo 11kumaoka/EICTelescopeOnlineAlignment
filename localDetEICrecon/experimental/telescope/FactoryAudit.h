@@ -1,6 +1,7 @@
 #include "alignment/AlignmentContextFactory.h"
 // Validation observer only; no fitting or event-data mutation.
 #pragma once
+#include "EventAuditJournal.h"
 #include <JANA/JEventProcessor.h>
 #include <services/geometry/acts/ACTSGeo_service.h>
 #include <Acts/EventData/TrackContainer.hpp>
@@ -23,14 +24,32 @@ class FactoryAudit : public JEventProcessor {
   bool geometryAwareHoles=false;
   nlohmann::json events=nlohmann::json::array();
   std::mutex mutex;
+  bool streamEvents=false;
+  std::size_t processed=0,accepted=0;
+  EventAuditJournal journal;
+  void auditEvent(const nlohmann::json& report) {
+    ++processed;
+    if(report.at("accepted").get<bool>())++accepted;
+    if(journal.isOpen())journal.append(report);
+    else events.push_back(report);
+  }
 public:
   void Init() override {
     GetApplication()->SetDefaultParameter("TelescopeAudit:output", output, "New JSON audit output (required)");
     GetApplication()->SetDefaultParameter("TelescopeAudit:multipleEvents",multipleEvents,"Aggregate per-event native track diagnostics; preserve single-event default");
     GetApplication()->SetDefaultParameter("TelescopeAudit:inputOrigin",inputOrigin,"Input provenance: synthetic or geant4; reconstruction remains material-free");
     GetApplication()->SetDefaultParameter("TelescopeAudit:geometryAwareHoles",geometryAwareHoles,"Validate native holes against actual sensitive bounds and official ACTS navigation");
+    // Continuous Mille runs default to a disk-backed audit journal.
+    auto* parameters=GetApplication()->GetJParameterManager();
+    if(parameters->Exists("TelescopeMille:outputMode") &&
+       parameters->GetParameterValue<std::string>("TelescopeMille:outputMode")=="versioned-file")
+      streamEvents=true;
+    GetApplication()->SetDefaultParameter("TelescopeAudit:streamEvents",streamEvents,
+        "Write multiple-event audit to an NDJSON journal and retain only totals");
+    if(streamEvents && !multipleEvents)throw std::runtime_error("Streaming audit requires multipleEvents");
     if(output.empty() || std::filesystem::exists(output)) throw std::runtime_error("Audit output must be a new path");
     if(inputOrigin!="synthetic" && inputOrigin!="geant4") throw std::runtime_error("Unsupported TelescopeAudit input origin");
+    if(streamEvents)journal.open(output+".events.ndjson");
   }
   void Process(const std::shared_ptr<const JEvent>& event) override {
     std::lock_guard<std::mutex> guard(mutex);
@@ -64,7 +83,7 @@ public:
     report["event_number"]=event->GetEventNumber();
     report["run_number"]=event->GetRunNumber();
     if(multipleEvents && native.size()==0 && tracks->empty()) {
-      report["accepted"]=false;events.push_back(report);return;
+      report["accepted"]=false;auditEvent(report);return;
     }
     report["accepted"]=true;
     if(hits->size()!=5 || measurements->size()!=5 || seeds->size()!=1 || native.size()!=1 || tracks->size()!=1)
@@ -88,7 +107,7 @@ public:
     const bool invalidStates=track.nMeasurements()!=5 || track.nOutliers()!=0 || (!geometryAwareHoles && track.nHoles()!=2);
     if(multipleEvents && invalidStates) {
       report["accepted"]=false;report["reason"]="Incomplete SiMAPS track or unexpected holes/outliers";
-      events.push_back(report);return;
+      auditEvent(report);return;
     }
     if(invalidStates) throw std::runtime_error("Unexpected CKF states");
     if(geometryAwareHoles) report["navigation_audit"]=auditSensitiveNavigation(track,*provider,*measurements,assigned);
@@ -172,14 +191,20 @@ public:
     report["anisotropic_xz_covariance_control_passed"]=true;
     report["unchanged_xy_covariance_control_passed"]=true;
     report["passed"]=true;
-    if(multipleEvents) {events.push_back(report);return;}
+    if(multipleEvents) {auditEvent(report);return;}
     writeReport(report);
   }
   void Finish() override {
     if(!multipleEvents)return;
-    std::size_t accepted=0;for(const auto& e:events)if(e.at("accepted").get<bool>())++accepted;
-    writeReport({{"passed",accepted==events.size()},{"processed",events.size()},
-      {"accepted",accepted},{"rejected",events.size()-accepted},{"events",events}});
+    nlohmann::json summary={{"passed",accepted==processed},{"processed",processed},
+      {"accepted",accepted},{"rejected",processed-accepted}};
+    if(journal.isOpen()) {
+      journal.close();
+      summary["events_ndjson"]=output+".events.ndjson";
+    } else {
+      summary["events"]=std::move(events);
+    }
+    writeReport(summary);
   }
 private:
   void writeReport(const nlohmann::json& report) {
