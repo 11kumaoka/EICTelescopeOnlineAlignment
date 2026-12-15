@@ -65,6 +65,11 @@ private:
       this, "alignment_global_y_mm", 0., "Known SVT Global Y translation in mm"};
   Parameter<std::string> m_alignmentPlan{
       this, "alignment_plan", "", "JSON array of ordered rigid sensor corrections"};
+  Parameter<std::string> m_alignmentMailbox{
+      this, "alignment_mailbox", "", "New run-specific directory for validated alignment candidates"};
+  std::filesystem::path m_mailboxPath;
+  telescope::SensorTransforms m_liveTransforms;
+  void pollValidatedAlignment(std::uint64_t sequence);
   struct AlignmentUpdate {
     std::uint64_t firstSequence;
     telescope::SensorTransforms transforms;

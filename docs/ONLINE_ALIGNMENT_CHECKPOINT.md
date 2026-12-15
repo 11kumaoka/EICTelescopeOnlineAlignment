@@ -279,3 +279,67 @@ fit を返し、ROOT と Mille の事象照合が通った。試験サイズ2で
 設定の既定サイズ1000は Collector の合成2,001件テストで別途確認した。
 ログは `verification-live-pede-final.log`、`verification-live-pede-failure.log`、
 `stage-b-open-versions-ctest.log`（8件通過）。
+
+### 独立事象による検証と実行中の適用
+
+`TelescopeStreaming` の `telescope_zmq_source:alignment_mailbox` に新規の
+run 専用ディレクトリを指定し、`telescope_zmq_source:run_id` と
+`TelescopeTracking:eventAlignment=true` を設定する。既知補正の起動プラン
+との併用は不可。EICrecon は補正版0で開始し、`active.json` を公開する。
+Pede worker は前節の起動引数に以下を追加する。
+
+```sh
+--mailbox RUN/mailbox --geometry INITIAL.xml --holdout UNSEEN_CHANNELS.root
+```
+
+`--geometry` と `--config` は EICrecon の開始時の XML とラベル設定に
+合わせる。今回の独立再構成 adapter は SVT の単層 Global Y、mm を扱う。
+設定の既定 batch サイズは1000 accepted tracks。
+`--relaxation` は試す変位を Pede 推定値の何倍とするかを指定する。
+既定は1。run 専用ディレクトリは、EICrecon と検証 worker が共有する。
+
+候補ごとに学習 batch と holdout の run/event が重複しないことを確認する。
+物理 geometry audit 後、同じ holdout を XML 前後で実再構成し、入力
+identity と Channel の一致を照合する。共通の accepted tracks の
+smoothed residual RMS と平均 χ² がともに低下し、基準で accepted だった
+事象がすべて accepted の場合に限って候補を公開する。効率は全入力事象に
+占める accepted の割合。比較値は `holdout-comparison.json` に記録する。
+
+入力受付側は現在版に対応する候補ファイルだけを読み、run ID・親版・
+sensor transform を照合する。受理した候補はその時点の新規 sequence
+から割り当てる。使用済み親版の候補は再適用されない。worker も現在版より
+古い完全 batch、および候補を公開済みの親版の batch を Pede 起動前に
+省く。検証不合格では候補を公開せず、現在版で処理を継続する。
+mailbox と snapshot は検出器固有のラベル規則を持たない。
+
+固定環境での実 SVT 検証は `verification-holdout-relaxed/`。
+同じ保存入力の先頭24事象をオンライン用、末尾15事象を holdout 用に
+分けた。4 worker、試験 batch サイズ8、緩和係数0.5。コンテナ内の同一
+EICrecon PID 45 で、sequence 8 と16から版1、版2を自動適用した。
+短い再生で EOS が検証に先行しないよう、試験 sender は batch ごとの
+判定を待った。オンライン ROOT の24事象と Channel payload を照合した。
+
+| 比較 | 平均χ² 前→後 | residual RMS 前→後 | tracking 効率 |
+| --- | --- | --- | --- |
+| 版0→1 | 55.0414 → 20.6823 | 23.461 → 14.381 µm | 15/15 → 15/15 |
+| 版1→2 | 20.6823 → 12.5726 | 14.381 → 11.213 µm | 15/15 → 15/15 |
+
+各更新で同じ独立15事象を再構成した。版2生成後にも候補の計算・検証は
+行ったが、その候補を割り当てる入力は EOS 前に残っていなかった。
+緩和係数1の別 run は版1まで進み、その後の5候補を棄却して48事象を
+同じ版のまま処理した。旧版 receipt の Pede 未起動と、学習事象の
+重複する holdout で候補を公開しないことも確認した。
+全 CTest 8件通過。関連ログは同じ結果ディレクトリの
+`verification-holdout-relaxed.log`、`verification-holdout-paced.log`、
+`verification-holdout-refusals-copy/results.log`、`stage-b-mailbox-ctest.log`。
+
+```sh
+unset TESTBENCH_CONTAINER TESTBENCH_IMAGE TESTBENCH_PLATFORM
+export MILLEPEDE_PREFIX=external/online_alignment_runtime_20261213_local/install
+d=result/online_alignment_eicrecon_20261214
+bash environment/run.sh python3 -B "$d/verify-holdout-auto.py" verification-holdout-new 8 0.5 24
+```
+
+実SVTでの連続適用試験は8件設定。1000件は既定値で、合成入力の
+Collector ロールオーバー試験で確認した。実測 SVT、MOSAIX adapter と
+物理検証、1000件での自動適用の性能測定は未実施。

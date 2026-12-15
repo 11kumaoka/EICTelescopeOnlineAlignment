@@ -90,6 +90,54 @@ def solve_batch(receipt, job, labels, count, build, timeout):
             "holdout_validated": False, "applied": False}
 
 
+def active_state(mailbox):
+    return json.loads((mailbox / "active.json").read_text())
+
+
+def obsolete(metadata, mailbox):
+    return (metadata["version"] != active_state(mailbox)["version"]
+            or (mailbox / f'parent-{metadata["version"]}.json').exists())
+
+
+def validate_and_publish(args, receipt, job, result, config, identities):
+    from calibration.alignment.svt_holdout import validate_svt_batch
+
+    metadata = json.loads(receipt.read_text())
+    parent = result["parent_version"]
+    mailbox = args.mailbox
+    state = active_state(mailbox)
+    if obsolete(metadata, mailbox):
+        return {**result, "status": "stale"}
+    geometry = args.geometry if parent == 0 else mailbox / f"geometry-{parent}.xml"
+    training = [(event["run_number"], event["event_number"]) for event in metadata["events"]]
+    trial = {label: value * args.relaxation for label, value in result["parameters"].items()}
+    passed, xml, corrections = validate_svt_batch(
+        job, args.build.resolve(), geometry, args.holdout, identities, training, config, trial)
+    result["trial_parameters"] = trial
+    result["holdout_validated"] = passed
+    if not passed:
+        return {**result, "status": "rejected"}
+    if obsolete(metadata, mailbox):
+        return {**result, "status": "stale"}
+    # The mailbox is run-specific. Publish parent XML before the atomic candidate link.
+    staged_xml = mailbox / f"geometry-{parent + 1}.xml"
+    with staged_xml.open("xb") as stream:
+        stream.write(xml.read_bytes())
+    candidate = job / "validated-candidate.json"
+    write_json(candidate, {"schema": "telescope-validated-alignment-v1",
+                           "run_id": state["run_id"], "parent_version": parent,
+                           "validated": True, "corrections": corrections})
+    destination = mailbox / f"parent-{parent}.json"
+    temporary = mailbox / f".candidate-{os.getpid()}.partial"
+    with temporary.open("xb") as stream:
+        stream.write(candidate.read_bytes())
+    try:
+        destination.hardlink_to(temporary)
+    finally:
+        temporary.unlink()
+    return {**result, "status": "published"}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batches", required=True, type=Path)
@@ -99,8 +147,25 @@ def main():
     parser.add_argument("--tracks", default=1000, type=int)
     parser.add_argument("--timeout", default=300, type=int)
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--mailbox", type=Path)
+    parser.add_argument("--holdout", type=Path)
+    parser.add_argument("--geometry", type=Path)
+    parser.add_argument("--relaxation", type=float, default=1.,
+                        help="Fraction of the fitted displacement to test on holdout events")
     args = parser.parse_args()
-    labels = [item["label"] for item in json.loads(args.config.read_text())["parameters"]]
+    if any((args.mailbox, args.holdout, args.geometry)) and not all((args.mailbox, args.holdout, args.geometry)):
+        parser.error("Validation requires --mailbox, --holdout and --geometry")
+    if not 0. < args.relaxation <= 1.:
+        parser.error("--relaxation must be greater than zero and at most one")
+    identities = None
+    if args.mailbox:
+        from calibration.alignment.svt_holdout import holdout_identities
+        args.mailbox = args.mailbox.resolve()
+        args.holdout = args.holdout.resolve()
+        args.geometry = args.geometry.resolve()
+        identities = holdout_identities(args.holdout)
+    config = json.loads(args.config.read_text())
+    labels = [item["label"] for item in config["parameters"]]
     if (not labels or any(type(label) is not int or label <= 0 for label in labels)
             or len(labels) != len(set(labels)) or min(args.tracks, args.timeout) <= 0):
         parser.error("Unique positive labels, batch size and timeout are required")
@@ -119,8 +184,14 @@ def main():
                     except FileExistsError:
                         continue
                     try:
-                        result = solve_batch(Path(entry.path), job, labels, args.tracks,
-                                             args.build.resolve(), args.timeout)
+                        receipt = Path(entry.path)
+                        if args.mailbox and obsolete(json.loads(receipt.read_text()), args.mailbox):
+                            result = {"status": "stale", "applied": False}
+                        else:
+                            result = solve_batch(receipt, job, labels, args.tracks,
+                                                 args.build.resolve(), args.timeout)
+                            if args.mailbox:
+                                result = validate_and_publish(args, receipt, job, result, config, identities)
                     except (OSError, ValueError, KeyError, TypeError, RuntimeError, AssertionError,
                             subprocess.SubprocessError, np.linalg.LinAlgError) as error:
                         result = {"status": "failed", "error": str(error), "applied": False}

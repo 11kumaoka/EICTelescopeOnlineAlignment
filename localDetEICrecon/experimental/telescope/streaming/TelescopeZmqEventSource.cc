@@ -9,6 +9,7 @@
 #include <algorithms/interfaces/ActsSvc.h>
 #include <cmath>
 #include <array>
+#include <set>
 #include <fstream>
 #include <JANA/JException.h>
 #include <edm4eic/RawTrackerHitCollection.h>
@@ -471,8 +472,58 @@ TelescopeZmqEventSource::TelescopeZmqEventSource(
 
 TelescopeZmqEventSource::~TelescopeZmqEventSource() = default;
 
+void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
+  if (m_mailboxPath.empty()) return;
+  const auto candidatePath = m_mailboxPath / ("parent-" + std::to_string(m_alignmentVersion) + ".json");
+  std::ifstream input(candidatePath);
+  if (!input) return;
+  auto transforms = m_liveTransforms;
+  try {
+    const auto candidate = nlohmann::json::parse(input);
+    if (candidate.at("schema") != "telescope-validated-alignment-v1" ||
+        candidate.at("run_id") != *m_runId || candidate.at("validated") != true ||
+        !candidate.at("parent_version").is_number_unsigned() ||
+        candidate.at("parent_version") != m_alignmentVersion)
+      throw std::invalid_argument("Invalid candidate identity");
+    const auto& corrections = candidate.at("corrections");
+    if (!corrections.is_array() || corrections.empty())
+      throw std::invalid_argument("Missing sensor corrections");
+    const auto geometry = algorithms::ActsSvc::instance().acts_geometry_provider();
+    std::set<std::uint64_t> seen;
+    for (const auto& correction : corrections) {
+      const auto volume = correction.at("volume_id").get<std::uint64_t>();
+      const auto shift = correction.at("translation_mm").get<std::array<double,3>>();
+      const auto rotation = correction.at("rotation_vector_rad").get<std::array<double,3>>();
+      const Eigen::Map<const Acts::Vector3> t(shift.data()), r(rotation.data());
+      const auto* element = dynamic_cast<const telescope::AlignedDD4hepDetectorElement*>(
+          geometry->surfaceMap().at(volume)->surfacePlacement());
+      if (!element || !seen.insert(volume).second || !t.allFinite() ||
+          !r.allFinite() || !std::isfinite(r.norm()))
+        throw std::invalid_argument("Invalid candidate sensor correction");
+      auto& transform = transforms.try_emplace(volume, element->nominalTransform()).first->second;
+      transform.translation() += t;
+      if (r.norm() != 0.) {
+        transform.linear() = (Eigen::AngleAxisd(r.norm(), r.normalized()) * transform.linear()).eval();
+      }
+      if (!transform.matrix().allFinite())
+        throw std::invalid_argument("Non-finite candidate transform");
+    }
+  } catch (const std::exception& error) {
+    const auto rejected = candidatePath.string() + ".rejected";
+    std::filesystem::create_hard_link(candidatePath, rejected);
+    std::filesystem::remove(candidatePath);
+    LOG_WARN(GetLogger()) << "Rejected alignment candidate: " << error.what() << LOG_END;
+    return;
+  }
+  const auto next = m_alignmentVersion + 1;
+  if (!m_alignment->schedule(m_alignmentVersion, next, sequence, transforms))
+    throw JException("Validated alignment transition could not be scheduled");
+  m_liveTransforms = std::move(transforms);
+  m_alignmentVersion = next;
+}
+
 void TelescopeZmqEventSource::Open() {
-  if (*m_alignmentVolume || !(*m_alignmentPlan).empty()) {
+  if (*m_alignmentVolume || !(*m_alignmentPlan).empty() || !(*m_alignmentMailbox).empty()) {
     bool eventAlignment = false;
     GetApplication()->SetDefaultParameter("TelescopeTracking:eventAlignment", eventAlignment);
     if (!eventAlignment) {
@@ -481,6 +532,14 @@ void TelescopeZmqEventSource::Open() {
     if (m_alignment || !std::isfinite(*m_alignmentY) ||
         (*m_alignmentVolume && (!(*m_alignmentPlan).empty() || (*m_alignmentVolume & 255U) != 31U))) {
       throw JException("Invalid SVT alignment configuration");
+    }
+    if (!(*m_alignmentMailbox).empty()) {
+      if (*m_alignmentVolume || !(*m_alignmentPlan).empty() || (*m_runId).empty())
+        throw JException("Alignment mailbox requires a run ID and no startup correction plan");
+      m_mailboxPath = std::filesystem::absolute(*m_alignmentMailbox);
+      if (!std::filesystem::create_directory(m_mailboxPath))
+        throw JException("Alignment mailbox must be a new directory");
+      replaceJson(m_mailboxPath/"active.json", {{"run_id",*m_runId},{"version",0}});
     }
     const auto geometry = algorithms::ActsSvc::instance().acts_geometry_provider();
     telescope::SensorTransforms transforms;
@@ -510,7 +569,7 @@ void TelescopeZmqEventSource::Open() {
     if (*m_alignmentVolume) {
       addUpdate(*m_alignmentBoundary, *m_alignmentVolume, {0., *m_alignmentY, 0.},
                 Acts::Vector3::Zero());
-    } else {
+    } else if (!(*m_alignmentPlan).empty()) {
       std::ifstream input(*m_alignmentPlan);
       const auto plan = nlohmann::json::parse(input);
       if (!plan.is_array() || plan.empty()) {
@@ -720,10 +779,16 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
       m_alignmentVersion = version;
     }
     if (m_alignment) {
+      const auto priorVersion=m_alignmentVersion;
+      pollValidatedAlignment(received.sequence);
       auto assignment = std::make_unique<telescope::GeometryAlignmentService::Assignment>(
           m_alignment->accept(received.sequence));
       event.Insert(assignment.get());
       assignment.release();
+      if (!m_mailboxPath.empty() && priorVersion!=m_alignmentVersion) {
+        replaceJson(m_mailboxPath/"active.json", {{"run_id",*m_runId},
+          {"version",m_alignmentVersion},{"first_sequence",received.sequence}});
+      }
     }
     ++m_dataMessagesEmitted;
     m_lastStreamId = received.streamId;
