@@ -18,6 +18,7 @@ from research_common import digest, prefix, write_json
 
 
 def solve_batch(receipt, job, labels, count, build, timeout):
+    started_ns = time.time_ns()
     metadata = json.loads(receipt.read_text())
     version = metadata["version"]
     ordinal = metadata["batch_sequence"]
@@ -70,7 +71,9 @@ def solve_batch(receipt, job, labels, count, build, timeout):
                               stderr=subprocess.STDOUT) as process:
             try:
                 write_json(job / "process.json", {"worker_pid": os.getpid(), "pede_pid": process.pid})
+                pede_started = time.monotonic()
                 code = process.wait(timeout=timeout)
+                pede_seconds = time.monotonic() - pede_started
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -87,7 +90,9 @@ def solve_batch(receipt, job, labels, count, build, timeout):
         raise ValueError("Pede differs from the batch's independent normal-equation calculation")
     return {"status": "fitted", "parent_version": version, "batch_sequence": ordinal,
             "parameters": fitted, "pede_status": status[0],
-            "holdout_validated": False, "applied": False}
+            "holdout_validated": False, "applied": False,
+            "fit_started_unix_ns": started_ns, "fit_finished_unix_ns": time.time_ns(),
+            "pede_seconds": pede_seconds}
 
 
 def active_state(mailbox):
@@ -111,8 +116,10 @@ def validate_and_publish(args, receipt, job, result, config, identities):
     geometry = args.geometry if parent == 0 else mailbox / f"geometry-{parent}.xml"
     training = [(event["run_number"], event["event_number"]) for event in metadata["events"]]
     trial = {label: value * args.relaxation for label, value in result["parameters"].items()}
+    validation_started = time.monotonic()
     passed, xml, corrections = validate_svt_batch(
         job, args.build.resolve(), geometry, args.holdout, identities, training, config, trial)
+    result["validation_seconds"] = time.monotonic() - validation_started
     result["trial_parameters"] = trial
     result["holdout_validated"] = passed
     if not passed:
@@ -126,7 +133,7 @@ def validate_and_publish(args, receipt, job, result, config, identities):
     candidate = job / "validated-candidate.json"
     write_json(candidate, {"schema": "telescope-validated-alignment-v1",
                            "run_id": state["run_id"], "parent_version": parent,
-                           "validated": True, "corrections": corrections})
+                           "validated": True, "identity": state["identity"], "corrections": corrections})
     destination = mailbox / f"parent-{parent}.json"
     temporary = mailbox / f".candidate-{os.getpid()}.partial"
     with temporary.open("xb") as stream:
@@ -135,7 +142,7 @@ def validate_and_publish(args, receipt, job, result, config, identities):
         destination.hardlink_to(temporary)
     finally:
         temporary.unlink()
-    return {**result, "status": "published"}
+    return {**result, "status": "published", "published_unix_ns": time.time_ns()}
 
 
 def main():
@@ -164,7 +171,10 @@ def main():
         args.holdout = args.holdout.resolve()
         args.geometry = args.geometry.resolve()
         identities = holdout_identities(args.holdout)
-    config = json.loads(args.config.read_text())
+    config_bytes = args.config.read_bytes()
+    import hashlib
+    config_sha = hashlib.sha256(config_bytes).hexdigest()
+    config = json.loads(config_bytes)
     labels = [item["label"] for item in config["parameters"]]
     if (not labels or any(type(label) is not int or label <= 0 for label in labels)
             or len(labels) != len(set(labels)) or min(args.tracks, args.timeout) <= 0):
@@ -185,9 +195,16 @@ def main():
                         continue
                     try:
                         receipt = Path(entry.path)
-                        if args.mailbox and obsolete(json.loads(receipt.read_text()), args.mailbox):
+                        metadata = json.loads(receipt.read_text()) if args.mailbox else None
+                        if args.mailbox and obsolete(metadata, args.mailbox):
                             result = {"status": "stale", "applied": False}
                         else:
+                            if args.mailbox:
+                                identity = active_state(args.mailbox)["identity"]
+                                if (identity != metadata.get("identity")
+                                        or identity["base_geometry_sha256"] != digest(args.geometry)
+                                        or identity["alignment_config_sha256"] != config_sha):
+                                    raise ValueError("Run geometry or alignment configuration identity mismatch")
                             result = solve_batch(receipt, job, labels, args.tracks,
                                                  args.build.resolve(), args.timeout)
                             if args.mailbox:

@@ -343,3 +343,71 @@ bash environment/run.sh python3 -B "$d/verify-holdout-auto.py" verification-hold
 実SVTでの連続適用試験は8件設定。1000件は既定値で、合成入力の
 Collector ロールオーバー試験で確認した。実測 SVT、MOSAIX adapter と
 物理検証、1000件での自動適用の性能測定は未実施。
+
+## 段階Bの連続入力試験
+
+live mailbox の有効版、versioned Mille receipt、検証済み候補に、EICrecon
+起動時に実際に指定した単一 compact XML と alignment JSON の SHA-256
+を記録する。worker は自身の入力ファイルをハッシュし、現在状態と
+Mille receipt に照合してから Pede を開始する。受付側でも候補の
+ハッシュ、run ID、親版を照合する。固定コンテナ内の標準 DD4hep include
+を使った試験。compact XML が参照する任意の外部ファイルの推移的な
+ハッシュはこの契約に含まれない。
+
+| 自由度 | 既存の対応 | 自動検証・適用 |
+| --- | --- | --- |
+| SVT 単層 Global Y | Native Mille の label、固定 XML、動的 snapshot | 独立 ROOT を再構成して判定できる |
+| 既知の回転 | Global X 回転を含む予定更新を4 workerで検証 | Pede の回転解を扱う holdout adapter は未実装 |
+| 複数層 | 既存のオフライン補正モードと、複数センサーの snapshot 格納・候補形式 | 複数層 Pede 解の自動検証と適用は未実証 |
+| MOSAIX | mailbox、worker、snapshot、補正版別 writer の共通設計 | MOSAIX の profile、実データと物理検証は未実証 |
+
+新規 npsim 12,000事象を実 digitization と RawHit だけの多重度条件で
+投影し、連続送信用11,415事象と独立 holdout 100事象を分けた。
+`result/online_alignment_continuous_20261215/generate.py` に生成手順、
+`verify-continuous.py` に連続試験と事象照合がある。
+通常の `TelescopeZmqSender --root` を使い、batch 境界で sender を
+待機させる試験用ロジックを外した。初回は ACK timeout 30秒が
+繰り返し発生したため試験を停止し、通常 sender の ACK timeout 設定を
+250 ms に変更して、新規出力先で再試験した。
+
+```sh
+unset TESTBENCH_CONTAINER TESTBENCH_IMAGE TESTBENCH_PLATFORM
+export MILLEPEDE_PREFIX=external/online_alignment_runtime_20261213_local/install
+d=result/online_alignment_continuous_20261215
+bash environment/run.sh python3 -B "$d/verify-continuous.py" verification-new
+```
+
+### 連続試験の実測結果
+
+`verification-250ms/` の単一 EICrecon PID 34、4 worker、既定1000
+accepted tracks、緩和係数0.5。11,415入力とROOT 11,415 entriesの
+identity・Channel payload が一致した。11,408 accepted tracks の
+Mille records を、受付 sequence と補正版で突合した。入力と正式出力の
+欠落・重複、および同じ Mille ファイル内の版混在は0件。
+完全 batch は9件。3候補を検証・適用し、4件の不要 batch は計算を省き、
+2件は Pede と独立数値計算の不一致で適用しなかった。
+
+| 適用版 | 受付開始 sequence | Pede | 独立検証 | 公開から適用 | fit開始から適用 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3840 | 0.708 s | 12.495 s | 0.129 s | 13.484 s |
+| 2 | 6950 | 0.765 s | 10.371 s | 0.248 s | 11.563 s |
+| 3 | 10420 | 0.608 s | 9.270 s | 0.017 s | 10.060 s |
+
+100 holdout 事象の tracking 効率は全版で100/100。残差 RMS は
+23.797 → 15.205 → 11.994 → 11.056 µm、平均χ²は
+56.629 → 23.120 → 14.386 → 12.224。
+送信開始から EICrecon 終了まで65.52 s、174.2事象/s。Linux の
+`/proc` からサンプルしたピークは EICrecon 450.8 MiB、Pede worker
+1101.1 MiB。後者は worker 本体とその子プロセスを合算した値ではない。
+
+0.25秒間隔のサンプルでは、各 Pede プロセス実行区間に再構成監査と
+Mille 出力が増加した。短い Pede 区間では ROOT ファイルのサイズ増加は
+観測しなかった。100事象の独立検証中は、各区間で新規受付1,300～1,900
+件と ROOT・監査・Mille のファイル増加を確認した。時刻とサイズは
+`monitor.ndjson`、集計は `timing.json` と `summary.json`。
+sender は ACK を213回再試行した。最終の identity 照合では重複はなかった。
+
+identity の異なる候補を source が拒否し、Geometry・alignment 設定を
+それぞれ変更した試験では worker が Pede 起動前に拒否した。
+`verification-identity-mismatch/results.log` を参照。
+全 CTest 8件通過。ROOT は `verification-250ms/reco.root`。

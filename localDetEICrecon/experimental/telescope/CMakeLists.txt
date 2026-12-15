@@ -66,6 +66,7 @@ if(TELESCOPE_BUILD_ZMQ_EVENT_SOURCE)
       "TELESCOPE_BUILD_ZMQ_EVENT_SOURCE requires serialization and ZeroMQ transport")
   endif()
   find_package(Threads REQUIRED)
+  find_package(OpenSSL REQUIRED)
   add_library(TelescopeZmqEventSourceCore STATIC
     streaming/TelescopeZmqEventSource.cc)
   set_target_properties(TelescopeZmqEventSourceCore PROPERTIES
@@ -75,6 +76,7 @@ if(TELESCOPE_BUILD_ZMQ_EVENT_SOURCE)
     ${CMAKE_CURRENT_SOURCE_DIR}/streaming)
   target_include_directories(TelescopeZmqEventSourceCore PUBLIC ${EICRECON_INCLUDE_DIR})
   target_link_libraries(TelescopeZmqEventSourceCore PUBLIC
+    OpenSSL::Crypto
     Acts::Core Acts::PluginDD4hep DD4hep::DDCore
     EICrecon::algorithms_tracking_library algorithms::core
     JANA::jana2_shared_lib
@@ -138,7 +140,8 @@ if(TELESCOPE_BUILD_MILLE_PROBE)
       ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/mille
       ${CMAKE_CURRENT_BINARY_DIR}/streaming_mille)
     target_compile_definitions(TelescopeMille PRIVATE TELESCOPE_MILLE_ZMQ=1)
-    target_link_libraries(TelescopeMille PRIVATE TelescopeMilleStreaming)
+    find_package(OpenSSL REQUIRED)
+    target_link_libraries(TelescopeMille PRIVATE TelescopeMilleStreaming OpenSSL::Crypto)
   endif()
   add_executable(TelescopeChannels tools/TelescopeChannels.cc)
   target_link_libraries(TelescopeChannels PRIVATE NativeMilleModel nlohmann_json::nlohmann_json spdlog::spdlog)

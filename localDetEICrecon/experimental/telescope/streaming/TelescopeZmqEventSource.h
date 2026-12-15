@@ -3,6 +3,7 @@
 #include "../alignment/AlignedDD4hepDetectorElement.h"
 
 #include <JANA/JEventSource.h>
+#include <nlohmann/json.hpp>
 #include <JANA/JEventSourceGeneratorT.h>
 
 #include <cstdint>
@@ -68,6 +69,7 @@ private:
   Parameter<std::string> m_alignmentMailbox{
       this, "alignment_mailbox", "", "New run-specific directory for validated alignment candidates"};
   std::filesystem::path m_mailboxPath;
+  nlohmann::json m_alignmentIdentity;
   telescope::SensorTransforms m_liveTransforms;
   void pollValidatedAlignment(std::uint64_t sequence);
   struct AlignmentUpdate {

@@ -1,3 +1,4 @@
+#include "../alignment/RunAlignmentIdentity.h"
 #include "TelescopeZmqEventSource.h"
 
 #include "TelescopeTimeframeSerialization.h"
@@ -482,6 +483,7 @@ void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
     const auto candidate = nlohmann::json::parse(input);
     if (candidate.at("schema") != "telescope-validated-alignment-v1" ||
         candidate.at("run_id") != *m_runId || candidate.at("validated") != true ||
+        candidate.at("identity") != m_alignmentIdentity ||
         !candidate.at("parent_version").is_number_unsigned() ||
         candidate.at("parent_version") != m_alignmentVersion)
       throw std::invalid_argument("Invalid candidate identity");
@@ -536,10 +538,11 @@ void TelescopeZmqEventSource::Open() {
     if (!(*m_alignmentMailbox).empty()) {
       if (*m_alignmentVolume || !(*m_alignmentPlan).empty() || (*m_runId).empty())
         throw JException("Alignment mailbox requires a run ID and no startup correction plan");
+      m_alignmentIdentity = telescope::runAlignmentIdentity(*GetApplication());
       m_mailboxPath = std::filesystem::absolute(*m_alignmentMailbox);
       if (!std::filesystem::create_directory(m_mailboxPath))
         throw JException("Alignment mailbox must be a new directory");
-      replaceJson(m_mailboxPath/"active.json", {{"run_id",*m_runId},{"version",0}});
+      replaceJson(m_mailboxPath/"active.json", {{"run_id",*m_runId},{"version",0},{"identity",m_alignmentIdentity}});
     }
     const auto geometry = algorithms::ActsSvc::instance().acts_geometry_provider();
     telescope::SensorTransforms transforms;
@@ -787,7 +790,9 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
       assignment.release();
       if (!m_mailboxPath.empty() && priorVersion!=m_alignmentVersion) {
         replaceJson(m_mailboxPath/"active.json", {{"run_id",*m_runId},
-          {"version",m_alignmentVersion},{"first_sequence",received.sequence}});
+          {"version",m_alignmentVersion},{"first_sequence",received.sequence},
+          {"identity",m_alignmentIdentity},{"applied_unix_ns",std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()}});
       }
     }
     ++m_dataMessagesEmitted;

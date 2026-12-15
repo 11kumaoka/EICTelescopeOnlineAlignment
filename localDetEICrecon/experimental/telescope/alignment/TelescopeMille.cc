@@ -6,6 +6,7 @@
 #ifdef TELESCOPE_MILLE_ZMQ
 #include "MilleZmqRecordOutput.h"
 #include "MilleCollector.h"
+#include "RunAlignmentIdentity.h"
 #endif
 #include <JANA/JApplication.h>
 #include <JANA/JEventProcessor.h>
@@ -70,6 +71,7 @@ class TelescopeMilleProcessor : public JEventProcessor {
   };
   std::map<std::uint64_t,VersionBatch> openBatches;
   EventAuditJournal eventJournal;
+  nlohmann::json batchIdentity;
 
   void publishBatch(std::uint64_t version, VersionBatch& batch) {
     batch.writer->finish();
@@ -85,7 +87,7 @@ class TelescopeMilleProcessor : public JEventProcessor {
     save(pendingReceipt,{{"schema","telescope-versioned-mille-batch-v1"},
       {"version",version},{"batch_sequence",batch.ordinal},{"pede_eligible",complete},
       {"accepted_tracks",batch.events.size()},{"mille",binary},
-      {"model_sha256",TELESCOPE_MILLE_MODEL_SHA},{"events",batch.events}});
+      {"model_sha256",TELESCOPE_MILLE_MODEL_SHA},{"identity",batchIdentity},{"events",batch.events}});
     std::filesystem::create_hard_link(pendingReceipt,receipt);
     std::filesystem::remove(pendingReceipt);
     std::filesystem::remove(partial);
@@ -163,6 +165,7 @@ public:
       if(!multipleEvents || output.empty() || acceptedTracksPerBatch==0 ||
          !std::filesystem::create_directory(output))
         throw std::runtime_error("Versioned Mille output requires a new directory and a positive batch size");
+      batchIdentity=::telescope::runAlignmentIdentity(*app);
       eventJournal.open(reportPath+".events.ndjson");
 #else
       throw std::runtime_error("Versioned Mille output requires the Mille streaming build");
