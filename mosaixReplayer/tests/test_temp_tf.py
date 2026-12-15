@@ -337,7 +337,18 @@ class TempTFTest(unittest.TestCase):
                                  for layer in frame["layers"].values() for w in layer["windows"]), 4)
             self.assertEqual(frames[0]["publication"]["reason"], "watermark")
 
+            for source in SOURCES[:-1]:
+                self.assertEqual((root / "builder" / f"{source}.mxcr").read_bytes(),
+                                 (export / f"{source}.mxcr").read_bytes())
+            expected = build_temp_tf(rows, acquisition)["frames"][0]
+            self.assertEqual({k: v for k, v in frames[0].items() if k != "publication"}, expected)
+
     def test_timeout_persists_late_hits_without_republication(self):
+        for batch in (False, True):
+            with self.subTest(batch=batch):
+                self.check_timeout_and_late_hits(batch)
+
+    def check_timeout_and_late_hits(self, batch):
         with TemporaryDirectory() as temp:
             root = Path(temp)
             rows, acquisition = self.build_fixture(root / "fixture", True)
@@ -394,7 +405,7 @@ class TempTFTest(unittest.TestCase):
                 yield "watermark", "layer0", b'{"frame":0}'
 
             try:
-                send_input(sync, chips, events(), input_endpoint, timeout_ms=5000)
+                send_input(sync, chips, events(), input_endpoint, timeout_ms=5000, batch=batch)
             finally:
                 builder.join(8)
                 receiver.join(8)

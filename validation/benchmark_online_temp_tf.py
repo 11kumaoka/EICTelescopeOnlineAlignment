@@ -1,7 +1,10 @@
-"""Measure paced empty-window online TempTF throughput and verify every output."""
+"""Measure paced six-layer online TempTF throughput and verify every output."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import ExitStack
+import cProfile
 import json
+import multiprocessing
 import resource
 import sys
 from pathlib import Path
@@ -16,7 +19,24 @@ from simulation.timeframe_export import MOSAIX_OBSERVATION_SCHEMA
 from simulation.timeframe_timing import TimingPlan
 
 
-def benchmark(count, rate, port):
+def _peak_mib():
+    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return rss / (2**20 if sys.platform == "darwin" else 1024)
+
+
+def _build(input_endpoint, output_endpoint, directory, profile_path):
+    profiler = cProfile.Profile(timer=time.thread_time) if profile_path else None
+    if profiler:
+        profiler.enable()
+    built, _ = run_builder(input_endpoint, output_endpoint, directory,
+                           timeout_ms=180_000, io_timeout_ms=180_000)
+    if profiler:
+        profiler.disable()
+        profiler.dump_stats(profile_path)
+    return built, _peak_mib()
+
+
+def benchmark(count, rate, port, *, separate_builder=False, legacy=False, profile_path=None, hits=False):
     if count < 2 or rate <= 0:
         raise ValueError("Expected at least two TFs and a positive rate")
     config = json.loads(Path("simulation/config/mosaix_timeframe_timing_assumed.json").read_text())
@@ -38,8 +58,14 @@ def benchmark(count, rate, port):
         nonlocal received, first, last, max_gap, max_lag
         if frame["index"] != received or frame["publication"]["reason"] != "watermark":
             raise ValueError("Unexpected frame index or incomplete publication")
-        if frame["occupancy"] != "empty" or frame["completeness"] != "complete":
-            raise ValueError("Expected a complete empty TF")
+        if frame["occupancy"] != ("nonempty" if hits else "empty") or frame["completeness"] != "complete":
+            raise ValueError("Unexpected TF contents")
+        if hits:
+            for layer in frame["layers"].values():
+                window, = layer["windows"]
+                hit, = window["hits"]
+                if (hit["pixel_x"], hit["pixel_z"], hit["sequence"]) != (2, 3, 3 * received + 4):
+                    raise ValueError("Wrong pixel or TF assignment")
         now = time.monotonic()
         if received:
             max_gap = max(max_gap, now - last)
@@ -53,7 +79,7 @@ def benchmark(count, rate, port):
 
     def row(source, sequence, kind, clock, **fields):
         return json.dumps(dict(schema=MOSAIX_OBSERVATION_SCHEMA, source_id=source, sequence=sequence,
-                               kind=kind, clock_counter=clock, **fields), separators=(",", ":")).encode()
+                               kind=kind, clock_counter=clock % 2**32, **fields), separators=(",", ":")).encode()
 
     def events():
         nonlocal sender_lag
@@ -72,15 +98,21 @@ def benchmark(count, rate, port):
             sender_lag = max(sender_lag, time.monotonic() - target)
             board = SOURCES[-1]
             yield "sync", board, row(board, index + 1, "periodic_trigger",
-                                      (index + 1) * 100_000, periodic_id=index + 1)
+                                      (index + 1) * 100_000, periodic_id=(index + 1) % 65536)
             for source in SOURCES[:-1]:
-                packet = b"".join(data_record(tile, index, 12 * index + tile, [], profile)
+                packet = b"".join(data_record(tile, index, 12 * index + tile,
+                                              [(2, 3)] if hits and tile == 0 else [], profile)
                                   for tile in range(12))
                 yield "mxcr", source, packet
-                yield "sync", source, row(source, 2 * index + 2, "periodic_trigger",
-                                          (index + 1) * 40_000, local_trigger_count=index + 2)
-                yield "sync", source, row(source, 2 * index + 3, "sync_boundary",
-                                          (index + 1) * 40_000, local_sync_count=index + 1)
+                seq = (3 if hits else 2) * index + 2
+                yield "sync", source, row(source, seq, "periodic_trigger",
+                                          (index + 1) * 40_000, local_trigger_count=(index + 2) % 65536)
+                yield "sync", source, row(source, seq + 1, "sync_boundary",
+                                          (index + 1) * 40_000, local_sync_count=(index + 1) % 65536)
+                if hits:
+                    yield "sync", source, row(source, seq + 2, "pixel_data", (index + 1) * 40_000,
+                                              local_trigger_count=(index + 2) % 65536,
+                                              local_sync_count=index % 65536, packet=12 * index, pixel=0, signal=4)
             for source in SOURCES:
                 yield "watermark", source, json.dumps({"frame": index}).encode()
         if not finished.wait(180):
@@ -88,14 +120,17 @@ def benchmark(count, rate, port):
 
     input_endpoint = f"tcp://127.0.0.1:{port}"
     output_endpoint = f"tcp://127.0.0.1:{port + 1}"
-    with TemporaryDirectory() as temp, ThreadPoolExecutor(max_workers=3) as pool:
+    with TemporaryDirectory() as temp, ThreadPoolExecutor(max_workers=3) as pool, ExitStack() as stack:
+        workers = pool
+        if separate_builder:
+            workers = stack.enter_context(ProcessPoolExecutor(1, mp_context=multiprocessing.get_context("spawn")))
         root = Path(temp)
         sink = pool.submit(receive_frames, output_endpoint, root / "frames.jsonl", 180_000, on_frame=on_frame)
-        builder = pool.submit(run_builder, input_endpoint, output_endpoint, root / "builder",
-                              timeout_ms=180_000, io_timeout_ms=180_000)
-        sender = pool.submit(send_input, sync, chips, events(), input_endpoint, 180_000)
+        builder = workers.submit(_build, input_endpoint, output_endpoint, root / "builder", profile_path)
+        options = {} if legacy else {"batch": True}
+        sender = pool.submit(send_input, sync, chips, events(), input_endpoint, 180_000, **options)
         sender.result()
-        built, _ = builder.result()
+        built, builder_peak = builder.result()
         actual = sink.result()
         with (root / "frames.jsonl").open() as stream:
             saved = sum(1 for line in stream if json.loads(line))
@@ -103,9 +138,10 @@ def benchmark(count, rate, port):
         raise ValueError("Lost or duplicated TFs")
     elapsed = last - first
     sustained = count / (last - start[0])
-    rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return {"frames": count, "target_hz": rate, "received_hz": (count - 1) / elapsed,
-            "sustained_hz": sustained, "peak_mib": rss / (2**20 if sys.platform == "darwin" else 1024),
+            "sustained_hz": sustained, "peak_mib": _peak_mib(),
+            "separate_builder": separate_builder, "batch": not legacy, "hits": hits,
+            "builder_peak_mib": builder_peak if separate_builder else None,
             "receive_elapsed_s": elapsed, "max_sender_lag_ms": sender_lag * 1000,
             "max_delivery_lag_ms": max_lag * 1000, "max_interframe_gap_ms": max_gap * 1000}
 
@@ -115,10 +151,16 @@ def main():
     parser.add_argument("--frames", type=int, default=1000)
     parser.add_argument("--rate", type=float, default=1000)
     parser.add_argument("--port", type=int, default=31580)
+    parser.add_argument("--hits", action="store_true", help="include one verified pixel per layer per TF")
+    parser.add_argument("--legacy", action="store_true", help="send one message per input event")
+    parser.add_argument("--separate-builder", action="store_true", help="run builder in its own process")
+    parser.add_argument("--profile", type=Path, help="save builder thread CPU profile")
+    parser.add_argument("--min-hz", type=float, help="minimum sustained rate (default: input rate)")
     args = parser.parse_args()
-    result = benchmark(args.frames, args.rate, args.port)
+    result = benchmark(args.frames, args.rate, args.port, separate_builder=args.separate_builder,
+                       legacy=args.legacy, profile_path=args.profile, hits=args.hits)
     print(json.dumps(result, sort_keys=True))
-    if result["sustained_hz"] < args.rate:
+    if result["sustained_hz"] < (args.rate if args.min_hz is None else args.min_hz):
         raise SystemExit("Target receive rate not achieved")
 
 

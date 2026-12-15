@@ -1,5 +1,6 @@
 """Replay a saved MXCR export and synchronization sidecar into the online builder."""
 import argparse
+from bisect import bisect_left
 from fractions import Fraction
 from itertools import groupby
 import json
@@ -14,6 +15,19 @@ from mosaixReplayer.online_tf_zmq import send_input
 from mosaixReplayer.opaque_replay import MAX_CHUNK, SOURCES
 from mosaixReplayer.temp_tf import BOARD, _board_frames, _match_markers, _progress, build_temp_tf
 from simulation.timeframe_export import validate_acquisition
+
+
+def _next_anchor(anchors, position, boundary, last_tick):
+    # Both coordinates increase. Only discard anchors behind the TF boundary:
+    # a crossing window can require a later tick than the following empty TF.
+    while position < len(anchors) and anchors[position][1] < boundary:
+        position += 1
+    if position == len(anchors):
+        return position, None
+    if anchors[position][0] >= last_tick:
+        return position, anchors[position]
+    candidate = bisect_left(anchors, (last_tick,), position)
+    return position, anchors[candidate] if candidate < len(anchors) else None
 
 
 def replay(directory, endpoint, *, interval_ms=0, timeout_ms=10000):
@@ -84,6 +98,7 @@ def replay(directory, endpoint, *, interval_ms=0, timeout_ms=10000):
         position = dict.fromkeys(SOURCES, 0)
         sent_packets = dict.fromkeys(SOURCES[:-1], 0)
         unsafe_sources = set()
+        cursors = dict.fromkeys(SOURCES[:-1], 0)
         origin = time.monotonic()
 
         def packet_through(source, last):
@@ -116,10 +131,9 @@ def replay(directory, endpoint, *, interval_ms=0, timeout_ms=10000):
                 end_ticks = [window["end_local_tick"] for window in layer["windows"]
                              if window["end_local_tick"] is not None]
                 last_tick = max(end_ticks, default=0)
-                eligible = [anchor for anchor in anchors[source]
-                            if anchor[1] >= index + 1 and anchor[0] >= last_tick]
-                if eligible:
-                    anchor = eligible[0]
+                cursors[source], anchor = _next_anchor(
+                    anchors[source], cursors[source], index + 1, last_tick)
+                if anchor is not None:
                     board_boundary = max(board_boundary, anchor[1])
                     required = anchor[2]["sequence"]
                 else:
@@ -156,7 +170,7 @@ def replay(directory, endpoint, *, interval_ms=0, timeout_ms=10000):
         for source in SOURCES:
             yield from rows_through(source, len(raw_rows[source]) - 1)
 
-    send_input(sync, chips, events(), endpoint, timeout_ms)
+    send_input(sync, chips, events(), endpoint, timeout_ms, batch=True)
 
 
 def main():

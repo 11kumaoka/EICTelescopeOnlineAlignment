@@ -39,25 +39,30 @@ def json_observations(directory):
                 yield from (json.loads(line) for line in stream)
 
 
+def _validate_row(row, settings):
+    source = row["source_id"]
+    fields = (BOARD_FIELDS if source == BOARD else FIELDS).get(row["kind"])
+    if fields is None or set(row) != fields | {"source_id", "sequence", "kind", "clock_counter", "schema"}:
+        raise ValueError(f"Unexpected observation fields for {source}")
+    if row["schema"] != MOSAIX_OBSERVATION_SCHEMA or any(
+        type(row[field]) is not int or not 0 <= row[field] < 2**64
+        for field in fields | {"sequence", "clock_counter"}
+    ):
+        raise ValueError(f"Invalid observation for {source}")
+    for field in (fields | {"clock_counter"}) & COUNTER_WIDTHS.keys():
+        if row[field] >= 2 ** settings[source][COUNTER_WIDTHS[field]]:
+            raise ValueError(f"{field} out of range for {source}")
+    if row["kind"] == "pixel_data" and not (
+        row["tile"] < TILES and row["pixel_x"] < COLUMNS and row["pixel_z"] < ROWS
+    ):
+        raise ValueError(f"Invalid MOSAIX pixel address in {source}")
+    return source
+
+
 def _observed_rows(observations, settings):
     rows = {source: [] for source in SOURCES}
     for row in observations:
-        source = row["source_id"]
-        fields = (BOARD_FIELDS if source == BOARD else FIELDS).get(row["kind"])
-        if fields is None or set(row) != fields | {"source_id", "sequence", "kind", "clock_counter", "schema"}:
-            raise ValueError(f"Unexpected observation fields for {source}")
-        if row["schema"] != MOSAIX_OBSERVATION_SCHEMA or any(
-            type(row[field]) is not int or not 0 <= row[field] < 2**64
-            for field in fields | {"sequence", "clock_counter"}
-        ):
-            raise ValueError(f"Invalid observation for {source}")
-        for field in (fields | {"clock_counter"}) & COUNTER_WIDTHS.keys():
-            if row[field] >= 2 ** settings[source][COUNTER_WIDTHS[field]]:
-                raise ValueError(f"{field} out of range for {source}")
-        if row["kind"] == "pixel_data" and not (
-            row["tile"] < TILES and row["pixel_x"] < COLUMNS and row["pixel_z"] < ROWS
-        ):
-            raise ValueError(f"Invalid MOSAIX pixel address in {source}")
+        source = _validate_row(row, settings)
         if rows[source] and row["sequence"] <= rows[source][-1]["sequence"]:
             raise ValueError(f"Non-increasing source sequence for {source}")
         rows[source].append(row)

@@ -29,8 +29,9 @@ sender still reads the complete export before replay.
 Plan for disk space in both the output directory and the system temporary
 directory. Set `TMPDIR` before starting the builder and receiver to select a
 local volume. Session-private SQLite files hold window and hit indexes,
-observations for unresolved layers, pending MXCR pixels and receiver duplicate
-identities. They grow with input and are removed on normal close. The builder
+observations for unresolved layers, pending MXCR pixels beyond the first
+256 in memory and receiver duplicate identities. They grow with input and
+are removed on normal close. The builder
 and receiver use 2 MiB and 1 MiB SQLite page caches respectively. Large frames,
 unpublished board intervals and pending physics triggers still need RAM.
 Monitor free disk space during a run. These disposable files cannot resume a
@@ -67,9 +68,27 @@ and `--timeout-ms` respectively.
 The receiver prints a summary for each frame and writes canonical JSONL,
 checking frame order, board boundaries, source roster, occupancy, hit identity,
 per-frame SHA-256 and duplicated hit identifiers. Each frame is acknowledged
-after it is written and flushed. Neither a flush nor the acknowledgement is
+after it is written and flushed. The builder checks acknowledgements in
+order and drains them before EOS. It allows up to four outstanding frames
+by default. Use `build --in-flight 1` for synchronous acknowledgement
+or choose a limit from 1 through 8. Neither a flush nor the acknowledgement is
 an fsync or a crash-recovery guarantee. Cross-session exactly-once delivery is
 not provided.
+
+Use the updated builder with the saved-export sender. It packs ordered
+events through each board watermark with a limit of 256 events and 1 MiB.
+Each batch has one SHA-256 header and a sequence of big-endian
+`!BBI` headers (kind index in mxcr/sync/watermark order, source index in
+`SOURCES`, byte length) followed individually by the original event bytes.
+A full-size event that cannot fit with its header travels alone. The
+journal stores the whole batch in base64, including MXCR data. Raw layer
+files are also preserved. Publication and timeout checks run between
+events, even inside a batch.
+
+`send_input` defaults to individual messages for existing producers. Use
+`batch=True` only when the generator yields a board watermark last in
+each group before waiting for more input. Otherwise a partial batch can
+stay buffered until more events arrive or the generator ends.
 
 Each source watermark is an inclusive frame index: it promises that the source
 has sent all observations and MXCR packets affecting that frame and all earlier
@@ -104,70 +123,103 @@ in a list. Without a callback, `finish()` collects the audit in a list.
 
 ### Performance checks
 
-Run each size in a fresh process. The first two commands per size exercise
-normalized observations without transport. The third uses the original local
-TCP path with MXCR input, journals, per-frame acknowledgement and verified
-JSONL output. It reports sustained throughput from the sender's start through
-the last received TF. It exits nonzero below the requested rate, so run the
-loop without shell `errexit`. The generator paces the last input at the end
-of the target interval, so even a fast pipeline incurs final delivery latency.
+Run each case in a fresh process from the repository root. Use a local
+temporary volume with space for raw input, journals, indexes and output.
+The normalized test advances all seven watermarks every TF. The TCP driver
+sends 12 DATA packets per layer and one SYNC window per layer per TF. It
+checks order, completeness, occupancy, delivery before input EOS and saved
+frame count. Add `--hits` to send and check one pixel per layer.
 
 ```bash
-python3 -m cProfile -s cumulative -m validation.benchmark_tf_builder 100
-for n in 100 1000 10000; do
-  python3 -m validation.benchmark_tf_builder "$n"
-  python3 -m validation.benchmark_tf_builder "$n" --batch-size 100
-  python3 -m validation.benchmark_online_temp_tf --frames "$n" --rate 1000
-done
 python3 -m unittest discover -s mosaixReplayer/tests -v
+python3 -m cProfile -s cumulative -m validation.benchmark_tf_builder 1000
+python3 -m validation.benchmark_online_temp_tf --frames 500 --profile /tmp/builder.prof --min-hz 0
+python3 -c 'import pstats; pstats.Stats("/tmp/builder.prof").strip_dirs().sort_stats("cumulative").print_stats(25)'
+for n in 100 1000 10000; do
+  for run in 1 2 3; do python3 -m validation.benchmark_tf_builder "$n"; done
+  python3 -m validation.benchmark_online_temp_tf --frames "$n" --separate-builder --rate 1100 --min-hz 1000
+done
 ```
 
-On macOS arm64 with Python 3.9.6 and pyzmq 27.3.0, the 100-TF baseline
-(`fe09150`, watermark every TF) spent 1.271 of 1.357 profiled seconds in
-`ready()` rebuilding all observations. Repeated marker matching took 0.794 s
-within that time. The old path built 5,050 frame intervals to emit 100.
-The incremental run took 0.040 s under cProfile for the measured loop.
+The TCP test uses a separate builder process to overlap processing with the
+sender and receiver. Omitting `--separate-builder` runs all three in Python
+threads. `--rate` sets the input pace. `--min-hz` sets the pass threshold and
+defaults to the input rate. The last input is scheduled at N/rate, so the
+sustained rate includes a final delivery delay. A 1,100 Hz input gives a
+1,000 Hz test margin. Inspect maximum delivery lag and interframe gap as
+well as throughput. Profiling uses builder thread CPU time and adds overhead.
 
-The tables report single runs with six empty windows per TF. Each cell gives
-**TF/s and peak process RSS in MiB**. RSS includes interpreter startup.
-The TCP benchmark runs sender, builder and receiver in three threads.
-Empty windows do not qualify detector traffic or sustained 1 kHz delivery.
-
-| TF count | Builder before, watermark every 100 TF | Builder after, same cadence |
-|---:|---:|---:|
-| 100 | 1,783 / 23.6 | 3,047 / 22.2 |
-| 1,000 | 724 / 52.1 | 2,681 / 24.1 |
-| 10,000 | 59.4 / 333.4 | 2,433 / 24.0 |
-
-The fixed 100-TF watermark interval allows a complete baseline comparison at
-all sizes. It changes only the measurement driver. Normal operation retains
-the producer's watermark cadence. The following runs advance every TF.
-
-| TF count | Builder before | Builder after | TCP before | TCP after |
-|---:|---:|---:|---:|---:|
-| 100 | 143.7 / 23.9 | 2,966 / 20.1 | 81.7 / 26.0 | 269 / 23.9 |
-| 1,000 | 12.1 / 48.0 | 2,844 / 21.6 | 10.2 / 57.7 | 311 / 23.2 |
-| 10,000 | unmeasured | 2,862 / 21.6 | unmeasured | 299 / 23.8 |
-| 100,000 | unmeasured | 2,765 / 21.6 | unmeasured | unmeasured |
-
-The full per-TF baseline was limited to 1,000 because of quadratic rebuild
-cost. With `--snapshot`, the driver publishes the first N−1 frames together
-and times only the final TF. At 10,000 that took 2.370 s before and 1.34 ms
-after. Snapshot peak RSS includes the deliberately large initial batch.
-The 10,000-TF TCP run delivered all frames before EOS with 23.46 s maximum
-delivery lag and 47.3 ms maximum interframe gap. The full pipeline remains
-below 1 kHz.
-
-To repeat the normalized comparison against the old code, run the same
-driver in a temporary export of the baseline from the repository root.
+To repeat the comparison with the incremental builder at `4b23acc`, copy the
+same driver to a fresh checkout and select the original input protocol.
+Below-target runs exit nonzero. Run without shell errexit.
 
 ```bash
 baseline=$(mktemp -d)
-git archive fe09150 | tar -x -C "$baseline"
-cp validation/benchmark_tf_builder.py "$baseline/validation/"
+git archive 4b23acc mosaixReplayer simulation validation geometry research_common.py | tar -x -C "$baseline"
+cp validation/benchmark_online_temp_tf.py "$baseline/validation/"
 (cd "$baseline" && for n in 100 1000 10000; do
-  python3 -m validation.benchmark_tf_builder "$n" --batch-size 100
+  for run in 1 2 3; do python3 -m validation.benchmark_tf_builder "$n"; done
+  python3 -m validation.benchmark_online_temp_tf --frames "$n" --separate-builder --legacy --rate 1100 --min-hz 1000
 done)
+```
+
+#### Measurements on macOS arm64, Python 3.9.6 and pyzmq 27.3.0
+
+The original `fe09150` rebuilt 5,050 intervals for 100 publications.
+The starting revision for this comparison (`4b23acc`) already processed
+observations incrementally. Its normalized 1,000-TF profile used 115,061
+SQLite execute calls (0.176 of 0.417 s). Keeping one pending marker per
+layer in memory and inserting already aligned SYNCs directly reduced that
+to 67,025 with the direct next-boundary and first-SYNC checks. The
+saved-export sender separately scanned all anchors per layer per TF. It now advances a cursor and uses binary search for crossing
+windows. In a single-layer check with 2,000 consecutive TFs and one
+anchor per boundary, the full scan took 171 ms of process CPU time and
+the cursor took 0.78 ms with identical selections. The synthetic TCP
+driver generates events directly and excludes saved-export preparation
+and cursor lookup.
+
+The 500-TF baseline builder CPU profile spent 0.411 of 1.647 s in MXCR
+parsing, 0.224 s in canonical JSON encoding and 0.216 s in transport receive.
+There were 13,524 receives. Batching amortizes input framing and journaling.
+Verified empty packets advance their ordinal without constructing record
+objects. Hit packets retain checksum verification.
+
+Empty windows with one watermark per source per TF. TCP results are
+single runs. Normalized results use medians of three runs per size. Each cell
+reports **TF/s / peak builder RSS in MiB** including interpreter startup.
+TCP throughput covers the sender start through final verified delivery.
+The sender and receiver share a separate process (`peak_mib`, 22–25 MiB).
+Use `builder_peak_mib` for the TCP builder.
+
+| TF count | Normalized before | Normalized after | TCP before | TCP after |
+|---:|---:|---:|---:|---:|
+| 100 | 2,925 / 20.0 | 4,039 / 20.2 | 267 / 23.0 | 994 / 23.1 |
+| 1,000 | 3,072 / 21.6 | 2,974 / 21.7 | 360 / 24.5 | 915 / 24.3 |
+| 10,000 | 3,052 / 21.5 | 3,217 / 21.7 | 345 / 22.4 | 1,098 / 24.1 |
+
+At 10,000 TF the maximum delivery lag fell from 19.85 s to 424 ms.
+The maximum interframe gap was 30.2 ms after the change. These tests
+measure average throughput. They do not establish a 1 ms delivery deadline
+or qualify actual detector traffic.
+
+A 100,000-TF empty run at 1,010 Hz input sustained 1,009.98 TF/s with
+24.4 MiB peak builder RSS. It delivered all frames before EOS across
+32-bit timestamp and 16-bit counter wraps. Maximum sender and delivery
+lags reached 1.11 and 1.41 s respectively, with a 136 ms maximum gap.
+The run caught up by the last frame. A 1 kHz average still leaves
+substantial short-term jitter.
+
+With one hit per layer, the separate builder sustained 863, 827 and
+819 TF/s at 100, 1,000 and 10,000 TF respectively (23.6, 25.5 and
+25.7 MiB peak builder RSS). At 10,000 TF the delivery lag reached 3.12 s.
+This workload exceeds the measured capacity at 1 kHz. The single-process
+three-thread empty test at 1,000 Hz input improved from 341 to 784 TF/s
+at 10,000 TF (24.2 to 25.5 MiB peak process RSS). Use separate processes
+for continuous testing. CPU contention and disk stalls affect these results.
+
+```bash
+python3 -m validation.benchmark_online_temp_tf --separate-builder --hits --frames 10000 --rate 1100 --min-hz 1000
+python3 -m validation.benchmark_online_temp_tf --separate-builder --frames 100000 --rate 1010 --min-hz 1000
 ```
 
 ## Finite-session observation sender

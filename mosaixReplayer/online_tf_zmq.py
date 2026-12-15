@@ -1,11 +1,13 @@
 """Transport ordered MXCR, synchronization observations and TempTFs over ZeroMQ."""
 import argparse
 import base64
+from collections import deque
 from contextlib import ExitStack
 import hashlib
 import json
 from pathlib import Path
 import sqlite3
+from struct import Struct
 from tempfile import TemporaryDirectory
 import time
 from uuid import uuid4
@@ -19,6 +21,7 @@ from mosaixReplayer.temp_tf_zmq import _encode
 
 SCHEMA = "mosaix-online-tf-v1"
 READY = {"schema": SCHEMA, "kind": "ready"}
+_json_line = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False).encode
 
 
 def _header(kind, session, sequence, source, payload):
@@ -100,7 +103,53 @@ def _validate_frame(frame, index, seen_hits, previous_end):
     seen_hits.update(keys)
 
 
-def send_input(sync, chips, events, endpoint, timeout_ms=10000):
+_KINDS = ("mxcr", "sync", "watermark")
+_EVENT = Struct("!BBI")
+_MAX_EVENTS = 256
+
+
+def _batches(events):
+    """Pack ordered replay events through the board watermark, with hard limits."""
+    buffer = bytearray()
+    count = 0
+    for kind, source, data in events:
+        if kind not in _KINDS or source not in SOURCES or not isinstance(data, bytes) or len(data) > MAX_CHUNK:
+            raise ValueError("Invalid input event")
+        if buffer and len(buffer) + _EVENT.size + len(data) > MAX_CHUNK:
+            yield "batch", "", bytes(buffer)
+            buffer.clear()
+            count = 0
+        if _EVENT.size + len(data) > MAX_CHUNK:
+            yield kind, source, data
+            continue
+        buffer.extend(_EVENT.pack(_KINDS.index(kind), SOURCES.index(source), len(data)))
+        buffer.extend(data)
+        count += 1
+        if count == _MAX_EVENTS or (kind == "watermark" and source == SOURCES[-1]):
+            yield "batch", "", bytes(buffer)
+            buffer.clear()
+            count = 0
+    if buffer:
+        yield "batch", "", bytes(buffer)
+
+
+def _unpack(payload):
+    offset = count = 0
+    if not payload:
+        raise ValueError("Empty input batch")
+    while offset < len(payload):
+        if len(payload) - offset < _EVENT.size or count >= _MAX_EVENTS:
+            raise ValueError("Invalid input batch")
+        kind, source, size = _EVENT.unpack_from(payload, offset)
+        offset += _EVENT.size
+        if kind >= len(_KINDS) or source >= len(SOURCES) or offset + size > len(payload):
+            raise ValueError("Invalid batch event")
+        yield _KINDS[kind], SOURCES[source], payload[offset:offset + size]
+        offset += size
+        count += 1
+
+
+def send_input(sync, chips, events, endpoint, timeout_ms=10000, *, batch=False):
     """Send (kind, source, payload) events followed by an explicit input EOS."""
     session = uuid4().hex
     with zmq.Context() as context, _socket(context, timeout_ms) as socket:
@@ -117,8 +166,8 @@ def send_input(sync, chips, events, endpoint, timeout_ms=10000):
             sha.update(_encode(header))
             sha.update(payload)
             sequence += 1
-        for kind, source, payload in events:
-            if kind not in {"mxcr", "sync", "watermark"} or source not in SOURCES:
+        for kind, source, payload in (_batches(events) if batch else events):
+            if not batch and (kind not in _KINDS or source not in SOURCES):
                 raise ValueError("Invalid input event")
             if not isinstance(payload, bytes) or len(payload) > MAX_CHUNK:
                 raise ValueError("Invalid input payload")
@@ -134,10 +183,13 @@ def send_input(sync, chips, events, endpoint, timeout_ms=10000):
             raise ValueError("Invalid input acknowledgement")
 
 
-def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000, io_timeout_ms=10000):
+def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000, io_timeout_ms=10000,
+                in_flight=4):
     """Receive one multiplexed input session and publish each TF once."""
     if timeout_ms <= 0 or io_timeout_ms <= 0:
         raise ValueError("Timeouts must be positive")
+    if type(in_flight) is not int or not 1 <= in_flight <= 8:
+        raise ValueError("Expected 1 to 8 outstanding frames")
     output_dir.mkdir(parents=True, exist_ok=False)
     with zmq.Context() as context, _socket(context, io_timeout_ms) as incoming, \
             _socket(context, io_timeout_ms) as outgoing, \
@@ -163,10 +215,48 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
         poller.register(incoming, zmq.POLLIN)
 
         def record_audit(entry):
-            audit.write(_encode(entry).decode())
-            audit.flush()
+            audit.write(_json_line(entry) + "\n")
+            dirty.add(audit)
+
+        dirty = set()
+
+        def flush_inputs():
+            for stream in dirty:
+                stream.flush()
+            dirty.clear()
+            observations.flush()
+
+        def consume(kind, source, payload):
+            if kind == "mxcr" and source in parsers and payload:
+                stream = raw_files[source]
+                stream.write(payload)
+                dirty.add(stream)
+                parsers[source].feed(payload, sink=decoder)
+            elif kind == "sync" and source in SOURCES and payload:
+                row = json.loads(payload)
+                if row["source_id"] != source:
+                    raise ValueError("Synchronization source mismatch")
+                normalized = decoder.observation(row)
+                if normalized is not None:
+                    observations.write(_json_line(normalized) + "\n")
+                    builder.observation(normalized, _now_ms())
+            elif kind == "watermark" and source in SOURCES:
+                watermark = json.loads(payload)
+                if set(watermark) != {"frame"}:
+                    raise ValueError("Invalid watermark")
+                builder.watermark(source, watermark["frame"])
+            else:
+                raise ValueError("Unexpected input event")
+
+        outstanding = deque()
+
+        def acknowledge():
+            expected = outstanding.popleft()
+            if _receive(outgoing) != (expected, b""):
+                raise ValueError(f"Invalid acknowledgement for TF {expected['index']}")
 
         def publish(frame):
+            flush_inputs()
             payload = _encode(frame)
             digest = hashlib.sha256(payload).hexdigest()
             index = frame["index"]
@@ -178,13 +268,19 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
                 _send(outgoing, _header("chunk", session, offset // MAX_CHUNK, "", part), part)
             expected = {"schema": SCHEMA, "kind": "ack", "session": session,
                         "index": index, "sha256": digest}
-            if _receive(outgoing) != (expected, b""):
-                raise ValueError(f"Invalid acknowledgement for TF {index}")
+            outstanding.append(expected)
+            if len(outstanding) >= in_flight:
+                acknowledge()
 
         while True:
             if builder is not None and builder.is_ready(_now_ms()):
                 for frame in builder.iter_ready(_now_ms()):
                     publish(frame)
+            # Overlap the receiver's verification with the next input. Drain
+            # ACKs on idle input as well, so a stalled peer cannot go unnoticed.
+            if outstanding and not poller.poll(0):
+                acknowledge()
+                continue
             if not poller.poll(min(timeout_ms, 100)):
                 if _now_ms() - last_received >= io_timeout_ms:
                     raise TimeoutError("Input sender timed out before EOS")
@@ -206,11 +302,9 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
             if kind == "mxcr" and source in raw_files:
                 stream = raw_files[source]
                 entry["offset"] = stream.tell()
-                stream.write(payload)
-                stream.flush()
             else:
                 entry["payload_base64"] = base64.b64encode(payload).decode("ascii")
-            journal.write(_encode(entry).decode())
+            journal.write(_json_line(entry) + "\n")
             journal.flush()
             if kind == "eos":
                 if source or payload or builder is None:
@@ -223,7 +317,10 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
                 decoder.finish()
                 for frame in builder.iter_ready(_now_ms() + timeout_ms):
                     publish(frame)
+                while outstanding:
+                    acknowledge()
                 builder.finish()
+                flush_inputs()
                 end = {"schema": SCHEMA, "kind": "eos", "session": session,
                        "frames": builder.published_count, "stream_sha256": sha.hexdigest()}
                 _send(outgoing, end)
@@ -247,25 +344,16 @@ def run_builder(input_endpoint, output_endpoint, output_dir, *, timeout_ms=1000,
                            for index, source in enumerate(SOURCES[:-1])}
             elif builder is None:
                 raise ValueError("Missing input start")
-            elif kind == "mxcr" and source in parsers and payload:
-                for packet in parsers[source].feed(payload, decoded=True):
-                    decoder.decoded_packet(source, packet)
-            elif kind == "sync" and source in SOURCES and payload:
-                row = json.loads(payload)
-                if row["source_id"] != source:
-                    raise ValueError("Synchronization source mismatch")
-                normalized = decoder.observation(row)
-                if normalized is not None:
-                    observations.write(_encode(normalized).decode())
-                    observations.flush()
-                    builder.observation(normalized, _now_ms())
-            elif kind == "watermark" and source in SOURCES:
-                watermark = json.loads(payload)
-                if set(watermark) != {"frame"}:
-                    raise ValueError("Invalid watermark")
-                builder.watermark(source, watermark["frame"])
+            elif kind == "batch" and not source:
+                for event in _unpack(payload):
+                    consume(*event)
+                    if builder.is_ready(_now_ms()):
+                        for frame in builder.iter_ready(_now_ms()):
+                            publish(frame)
+                flush_inputs()
             else:
-                raise ValueError("Unexpected input event")
+                consume(kind, source, payload)
+                flush_inputs()
 
 
 def receive_frames(endpoint, output, timeout_ms=10000, *, on_frame=None):
@@ -329,6 +417,7 @@ def main():
     build.add_argument("--output-dir", type=Path, required=True)
     build.add_argument("--timeout-ms", type=int, default=1000)
     build.add_argument("--io-timeout-ms", type=int, default=60000)
+    build.add_argument("--in-flight", type=int, choices=range(1, 9), default=4)
     receive = commands.add_parser("receive")
     receive.add_argument("--endpoint", default="tcp://127.0.0.1:5569")
     receive.add_argument("--output", type=Path, required=True)
@@ -337,7 +426,8 @@ def main():
     try:
         if args.command == "build":
             result = run_builder(args.input_endpoint, args.output_endpoint, args.output_dir,
-                                 timeout_ms=args.timeout_ms, io_timeout_ms=args.io_timeout_ms)
+                                 timeout_ms=args.timeout_ms, io_timeout_ms=args.io_timeout_ms,
+                                 in_flight=args.in_flight)
         else:
             def show(frame):
                 hits = sum(len(window["hits"]) + len(window["late_hits"])

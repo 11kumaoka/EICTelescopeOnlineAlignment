@@ -235,5 +235,5 @@ peer-count-derived source count must be checked against this project's explicit
 expected-source and incomplete-frame policy.
 
 The [TempTF builder](docs/temp-tf.md) converts the seven MOSAIX observation streams into common timeframes and verifies a ZeroMQ round trip.
-The same guide describes an online MXCR/synchronization replay prototype;
-its current throughput does not meet 1 kHz.
+The guide includes online MXCR replay instructions and 1 kHz throughput
+measurements for synthetic empty windows. Performance depends on hit load.

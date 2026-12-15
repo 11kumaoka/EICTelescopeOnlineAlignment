@@ -6,7 +6,7 @@ import sqlite3
 from tempfile import TemporaryDirectory
 
 from mosaixReplayer.opaque_replay import SOURCES
-from mosaixReplayer.temp_tf import BOARD, _observed_rows
+from mosaixReplayer.temp_tf import BOARD, _validate_row
 from simulation.timeframe_export import validate_acquisition
 
 
@@ -87,16 +87,19 @@ class _Layer(_Clock):
         self.db = db
         self.anchor = None
         self.match_limit = -1
-        self.pending = False
+        self.pending = None
+        self.queued = 0
         self.error = None
         self.first_progress = None
         self.last_sync = None
+        self.first_sync_tick = None
         self.sync_count = self.aligned = 0
         self.unmatched = False
 
     def observe(self, row, builder):
         source, db = self.source, self.db
-        db.execute("INSERT INTO raw VALUES (?,?)", (source, dumps(row)))
+        data = dumps(row)
+        db.execute("INSERT INTO raw VALUES (?,?)", (source, data))
         try:
             self.advance(row)
         except ValueError as exc:
@@ -106,18 +109,25 @@ class _Layer(_Clock):
         if self.error:
             return
         if row["kind"] == "pixel_data":
-            self._hit(row, builder)
+            self._hit(row, builder, data)
             return
         if self.first_progress is None:
             self.first_progress = row["sequence"]
         if row["kind"] == "periodic_trigger":
-            db.execute("INSERT INTO pending VALUES (?,?,?)", (source, _tick(self.tick), dumps(row)))
-            self.pending = True
-            self.match(builder)
+            # Keep just the queue head in memory. A lagging board can leave
+            # arbitrarily many subsequent markers waiting on disk.
+            if self.pending is None:
+                self.pending = self.tick, data
+                self.match(builder)
+            else:
+                db.execute("INSERT INTO pending VALUES (?,?,?)", (source, _tick(self.tick), data))
+                self.queued += 1
             return
 
         n = self.sync_count
-        if self.last_sync:
+        if self.last_sync is None:
+            self.first_sync_tick = self.tick
+        else:
             start, previous = self.last_sync
             closed = (self.tick - start == self.period and
                       (row["local_sync_count"] - previous) % self.window_modulus == 1)
@@ -135,12 +145,18 @@ class _Layer(_Clock):
                     db.execute("INSERT INTO closes VALUES (?,?,?)", (source, key, n - 1))
         self.last_sync = self.tick, row["local_sync_count"]
         self.sync_count += 1
-        db.execute("INSERT INTO sync VALUES (?,?,?,?,NULL,NULL,NULL)",
-                   (source, n, _tick(self.tick), dumps(row)))
-        if self.anchor and self.tick == self.anchor[0]:
-            self._align(builder, self.anchor)
+        if self.anchor and self.tick == self.anchor[0] and self.aligned == n:
+            _, owner, board = self.anchor
+            db.execute("INSERT INTO sync VALUES (?,?,?,?,?,?,NULL)",
+                       (source, n, _tick(self.tick), data, owner, dumps([board, 1])))
+            self.aligned += 1
+        else:
+            db.execute("INSERT INTO sync VALUES (?,?,?,?,NULL,NULL,NULL)",
+                       (source, n, _tick(self.tick), data))
+            if self.anchor and self.tick == self.anchor[0]:
+                self._align(builder, self.anchor)
 
-    def _hit(self, row, builder):
+    def _hit(self, row, builder, data):
         key = _tick(row["clock_counter"]) + _tick(row["local_sync_count"])
         match = self.db.execute("""
             SELECT s.n,s.owner,e.tick FROM closes c
@@ -155,17 +171,11 @@ class _Layer(_Clock):
         else:
             n, late = None, False
             self.unmatched = True
-        self.db.execute("INSERT INTO hits VALUES (?,?,?,?)", (self.source, n, late, dumps(row)))
+        self.db.execute("INSERT INTO hits VALUES (?,?,?,?)", (self.source, n, late, data))
 
     def match(self, builder):
         while self.pending and not self.error and builder.boundary_count:
-            pending = self.db.execute("SELECT rowid,tick,data FROM pending WHERE source=? ORDER BY rowid LIMIT 1",
-                                      (self.source,)).fetchone()
-            if not pending:
-                self.pending = False
-                return
-            ident, tick, data = pending
-            local = _number(tick)
+            local, data = self.pending
             if self.anchor is None:
                 if local or self.first_progress != 0:
                     self.error = "missing_startup_anchor"
@@ -184,15 +194,27 @@ class _Layer(_Clock):
                 high = board + (elapsed * 1_000_000 + margin) // scale
                 if low > builder.last_boundary:
                     return
-                matches = self.db.execute("SELECT i,tick FROM board WHERE tick BETWEEN ? AND ? LIMIT 2",
-                                          (_tick(max(board + 1, low)), _tick(min(high, builder.last_boundary)))).fetchall()
-                if len(matches) != 1:
-                    self.error = "ambiguous_periodic_alignment"
-                    return
-                i, value = matches[0]
-                anchor = local, i, _number(value)
+                if self.anchor[1] == builder.boundary_count - 2 and builder.last_boundary <= high:
+                    # The only later board marker satisfies both exact bounds.
+                    anchor = local, builder.boundary_count - 1, builder.last_boundary
+                else:
+                    matches = self.db.execute(
+                        "SELECT i,tick FROM board WHERE tick BETWEEN ? AND ? LIMIT 2",
+                        (_tick(max(board + 1, low)), _tick(min(high, builder.last_boundary)))).fetchall()
+                    if len(matches) != 1:
+                        self.error = "ambiguous_periodic_alignment"
+                        return
+                    i, value = matches[0]
+                    anchor = local, i, _number(value)
                 self.match_limit = high
-            self.db.execute("DELETE FROM pending WHERE rowid=?", (ident,))
+            self.pending = None
+            if self.queued:
+                ident, tick, next_data = self.db.execute(
+                    "SELECT rowid,tick,data FROM pending WHERE source=? ORDER BY rowid LIMIT 1",
+                    (self.source,)).fetchone()
+                self.db.execute("DELETE FROM pending WHERE rowid=?", (ident,))
+                self.pending = _number(tick), next_data
+                self.queued -= 1
             self.db.execute("INSERT INTO markers VALUES (?,?,?)", (self.source, anchor[1], data))
             self._align(builder, anchor)
             self.anchor = anchor
@@ -259,10 +281,10 @@ class _Layer(_Clock):
             issues.append("observation_sequence_gap")
         if not self.sync_count:
             issues.append("no_sync_boundaries")
-        else:
-            first, owner = self.db.execute("SELECT tick,owner FROM sync WHERE source=? AND n=0",
-                                           (self.source,)).fetchone()
-            if _number(first) > self.period and (owner is None or owner >= count or index <= owner):
+        elif self.first_sync_tick > self.period:
+            owner, = self.db.execute("SELECT owner FROM sync WHERE source=? AND n=0",
+                                     (self.source,)).fetchone()
+            if owner is None or owner >= count or index <= owner:
                 issues.append("missing_initial_sync")
         # A broken interval affects every frame up to and including its end.
         previous = self.db.execute("SELECT n,closed FROM sync WHERE source=? AND owner<? ORDER BY owner DESC,n DESC LIMIT 1",
@@ -334,7 +356,7 @@ class OnlineTFBuilder:
         source = row["source_id"]
         if source not in self.watermarks:
             raise ValueError(f"Unknown source: {source}")
-        _observed_rows((row,), self.settings)
+        _validate_row(row, self.settings)
         if self.published_count and (row["kind"] == "pixel_data"
                                      or self.watermarks[source] < self.published_count - 1):
             self._audit(dict(kind="post_publication_candidate", source=source,
