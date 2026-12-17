@@ -162,6 +162,69 @@ readout-completion signal remains unverified. The capture has no explicit
 Empty Window packet, so coverage for such packets comes from the Run 540
 measurement and synthetic fixtures.
 
+## Six-layer capture, 2026-12-17 19:32:54
+
+The six files were scanned in full from their original location on macOS;
+no measured bytes are committed. Metadata declares 40 MHz and 2,000 cycles
+per window. The configured GTA sets match the observed DATA tile sets:
+
+| Plane | Configured GTA | DATA | Empty DATA | TRIGGER | HEARTBEAT | READOUT_STATUS |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 | 0–11 | 9,371,112 | 8,962,389 | 52,924 | 39 | 39,048 |
+| 1 | 0–3, 5–11 | 8,587,810 | 8,539,184 | 52,924 | 39 | 39,028 |
+| 2 | 0–11 | 9,366,480 | 8,889,649 | 52,924 | 39 | 39,024 |
+| 3 | 0–11 | 9,372,552 | 9,292,744 | 52,924 | 39 | 39,062 |
+| 4 | 0–4, 6–11 | 8,589,273 | 8,464,396 | 52,924 | 39 | 39,039 |
+| 5 | 0–4, 6–7, 9–11 | 7,808,640 | 6,908,967 | 52,924 | 39 | 39,031 |
+
+Across all layers 51,057,329 of 53,095,867 DATA packets (96.16065%) are
+empty. All 52,924 Trigger IDs occur once, in order 1–52,924, in each layer;
+the SHA-256 of their ordered little-endian uint32 encodings is
+`b129f9839945cc7be481546a6efbf06afeba53aabc26691618cb64a87a074e11`
+for each. Trigger intervals range from 23,998 to 24,003 ticks (approximately
+600 µs). All 38 heartbeat SYNC differences per plane are 20,000 windows
+(1 s). Every zero-TRU-status hit packet passed the empirical checksum.
+
+Plane 3 has four and plane 5 has thirteen per-tile DATA/READOUT_STATUS
+window transitions flagged as backward or ambiguous. Plane 5 also has 19
+packets with nonzero TRU status (13 empty and six hit packets); the checksum
+of those six hits remains **unchecked**, not verified. These observations
+are not proof of hardware failure or of readout completion. Determining the
+TRU bits, counter widths, reordering and reset behavior is future work.
+The pinned EIC Docker replay regression passed 88 tests. Full plane 0 and
+plane 5 scans in that image, using read-only input mounts, matched the macOS
+summaries; plane 5's anomaly JSONL also matched byte-for-byte.
+
+### Audit and reproduction
+
+`Header.configured_tiles` converts metadata UTA addresses to GTA, preserving
+order. Absent metadata returns `None`; invalid or duplicate addresses fail.
+Configured does not mean proven operational. The separate audit compares the
+configured and observed addresses, validates the four record types, verifies
+zero-status hit checksums and writes every anomaly with its file offset:
+
+```bash
+mkdir -p result/mxcr_real_audit
+python3 -B -m mosaixReplayer.mxcr_audit \
+  "$HOME/Downloads/MOSAIX_20261217_193254/plane5_20261217_193254.mxcr" \
+  --profile plane0-20261217 \
+  --anomalies result/mxcr_real_audit/plane5.jsonl \
+  > result/mxcr_real_audit/plane5-summary.json
+bash environment/run.sh python3 -B -m unittest discover -s mosaixReplayer/tests -v
+```
+
+The anomaly file must not already exist. A structural parse error exits
+nonzero, and any partial JSONL is not a completed audit. Exit zero means the
+scan reached a record boundary at EOF, not that data quality is good: inspect
+`quality` and `anomalies` in the summary and retain the JSONL. The audit
+requires explicit tile metadata and profile; it does not change the default
+Run 540 decoder or simulation output. Its per-kind, per-tile 16-bit window
+check flags modular differences of at least 32,768; it cannot distinguish
+reordering, reset, wrap or long gaps, and smaller aliased gaps are not
+detectable by this check. READOUT_STATUS fields other than the existing
+window relation remain uninterpreted; EOF does not prove hardware readout
+completion.
+
 ## FileSink pilot
 
 The adapter targets the uncompressed, single-message input of nestdaq-user-impl

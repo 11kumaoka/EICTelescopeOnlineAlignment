@@ -9,6 +9,8 @@ from mosaixReplayer.mxcr import (
     Record, TriggerRecord, decode, decode_payload, gta_to_uta, iter_records,
     packet_checksum, read_header, records, uta_to_gta,
 )
+from mosaixReplayer.mxcr_audit import audit
+from mosaixReplayer.mxcr_export import header as make_header
 
 # Reconstructed from the handoff's fixed example. No measured bytes are tracked.
 GOLDEN = bytes.fromhex(
@@ -96,6 +98,64 @@ PLANE0_DATA = GOLDEN[:8] + b'\x50' + GOLDEN[9:]
 
 
 class MixedRecordTests(unittest.TestCase):
+    def test_configured_tiles_metadata(self):
+        for tiles, expected in ((['UTA[1,1,0]', 'UTA[0,2,1]'], (4, 8)), ([], ())):
+            self.assertEqual(read_header(io.BytesIO(make_header({'tiles': tiles}))).configured_tiles, expected)
+        self.assertIsNone(read_header(io.BytesIO(make_header({}))).configured_tiles)
+        for tiles in (None, 'UTA[0,0,0]', ['UTA[2,0,0]'], ['UTA[0,0,0]'] * 2):
+            with self.subTest(tiles=tiles), self.assertRaises(FormatError):
+                read_header(io.BytesIO(make_header({'tiles': tiles}))).configured_tiles
+
+    def test_audit_records_anomalies_without_conflating_wrap_and_regression(self):
+        metadata = {'tiles': ['UTA[1,2,0]'],
+                    'acquisition': {'clock_hz': 40_000_000, 'sync_interval_cycles': 2000}}
+        def data(window, tile=5, status=0):
+            return (DATA_HEADER.pack(1, 1, window, tile * 16, tile, 0, 0, 0)
+                    + struct.pack('<H', 0xe000 | status << 8 | (window & 255)))
+        raw = (make_header(metadata) + data(65535) + data(0) + data(65535, status=2)
+               + data(1, tile=0) + TRIGGER + HEARTBEAT + STATUS)
+        log = io.StringIO()
+        result = audit(io.BytesIO(raw), log, profile='plane0-20261217')
+        issues = [json.loads(line) for line in log.getvalue().splitlines()]
+        self.assertEqual(result['record_counts'], dict(data=4, trigger=1, heartbeat=1, readout_status=1))
+        self.assertEqual(result['quality'], 'anomalies_detected')
+        self.assertEqual(result['anomalies'], {'nonzero_tru_status': 1, 'unconfigured_tile': 1,
+                                              'window_counter_regression_or_ambiguous_gap': 1})
+        self.assertEqual([issue['type'] for issue in issues],
+                         ['window_counter_regression_or_ambiguous_gap', 'nonzero_tru_status',
+                          'unconfigured_tile'])
+        self.assertTrue(all('offset' in issue for issue in issues))
+        self.assertEqual(result['checksum_verified_hits'], 0)
+
+    def test_audit_checksum_and_nonzero_hit_status(self):
+        header = make_header({'tiles': ['UTA[1,2,0]']})
+        bad_checksum = bytearray(PLANE0_DATA)
+        bad_checksum[-2] ^= 1
+        nonzero_status = bytearray(PLANE0_DATA)
+        nonzero_status[-1] |= 1
+        log = io.StringIO()
+        result = audit(io.BytesIO(header + PLANE0_DATA + bad_checksum + nonzero_status),
+                       log, profile='plane0-20261217')
+        self.assertEqual(result['checksum_verified_hits'], 1)
+        self.assertEqual(result['checksum_unchecked_nonzero_tru_hits'], 1)
+        self.assertEqual(result['anomalies'], {'checksum_mismatch': 1, 'nonzero_tru_status': 1})
+
+    def test_audit_records_trigger_and_heartbeat_counter_anomalies(self):
+        header = make_header({'tiles': [], 'acquisition': {'sync_interval_cycles': 2000}})
+        trigger = lambda ident, sync, tick: struct.pack('<HHIQI', 2, (sync - 1) & 65535,
+                                                        ident, sync, tick)
+        heartbeat = lambda counter, sync: struct.pack('<HHIQ', 3, 0, counter, sync)
+        raw = (header + trigger(1, 100, 1) + trigger(3, 99, 2000)
+               + heartbeat(5, 100) + heartbeat(4, 99))
+        log = io.StringIO()
+        result = audit(io.BytesIO(raw), log, profile='plane0-20261217')
+        self.assertEqual(result['triggers']['missing_ids'], 1)
+        self.assertEqual(result['anomalies'], {'trigger_id_gap': 1, 'trigger_sync_regression': 1,
+                                              'trigger_tick_out_of_range': 1,
+                                              'trigger_time_regression': 1,
+                                              'heartbeat_counter_regression': 1,
+                                              'heartbeat_sync_regression': 1})
+
     def test_header_timing_from_metadata(self):
         for cycles, window in ((1000, 25e-6), (2000, 50e-6)):
             metadata = {'acquisition': {'clock_hz': 40_000_000, 'sync_interval_cycles': cycles}}
