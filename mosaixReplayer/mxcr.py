@@ -1,14 +1,20 @@
-"""Read the observed MXCRAW01 v2 DATA subset without changing its bytes."""
+"""Decode the observed MXCRAW01 v2 record formats without changing their bytes."""
 import argparse
+from collections import Counter
 from dataclasses import dataclass
 import json
 from pathlib import Path
+from statistics import mean, median
 import struct
 from uuid import UUID
 import zlib
 
 FILE_HEADER = struct.Struct('<8sHHIIIQ16s')
 DATA_HEADER = struct.Struct('<HHIIIIII')
+TRIGGER_HEADER = struct.Struct('<HHIQI')
+HEARTBEAT_HEADER = struct.Struct('<HHIQ')
+TILE_TAG_OFFSETS = {'run540': 1, 'plane0-20261217': 0}
+WINDOW_MASK = 0xffff
 REGION_BOUNDS = (0, 38, 76, 116, 156)
 
 
@@ -30,9 +36,36 @@ class Header:
     timestamp_raw: int
     uuid_raw: bytes
 
+    def _acquisition_int(self, name):
+        acquisition = self.metadata.get('acquisition', {})
+        if not isinstance(acquisition, dict):
+            raise FormatError(FILE_HEADER.size, 'invalid acquisition metadata')
+        value = acquisition.get(name)
+        if name in acquisition and (type(value) is not int or value <= 0):
+            raise FormatError(FILE_HEADER.size, f'invalid acquisition {name}')
+        return value
+
+    @property
+    def clock_hz(self):
+        return self._acquisition_int('clock_hz')
+
+    @property
+    def sync_interval_cycles(self):
+        return self._acquisition_int('sync_interval_cycles')
+
+    @property
+    def tick_seconds(self):
+        clock = self.clock_hz
+        return 1 / clock if clock is not None else None
+
+    @property
+    def window_seconds(self):
+        clock, cycles = self.clock_hz, self.sync_interval_cycles
+        return cycles / clock if clock is not None and cycles is not None else None
+
 
 @dataclass(frozen=True)
-class Record:
+class _WrappedRecord:
     offset: int
     raw: bytes
     words: tuple
@@ -42,6 +75,46 @@ class Record:
     field_raw: int
     seq_raw: int
     flags_raw: int
+
+    @property
+    def window16(self):
+        return self.info_raw & WINDOW_MASK
+
+
+@dataclass(frozen=True)
+class Record(_WrappedRecord):
+    """DATA wrapper and its undecoded chip words."""
+    kind = 1
+
+
+@dataclass(frozen=True)
+class TriggerRecord:
+    offset: int
+    raw: bytes
+    window16: int
+    trigger_id: int
+    sync_index: int
+    sub_window_tick: int
+    kind = 2
+
+    @property
+    def local_absolute_window(self):
+        return self.sync_index - 1
+
+
+@dataclass(frozen=True)
+class HeartbeatRecord:
+    offset: int
+    raw: bytes
+    field16_raw: int
+    counter32_raw: int
+    sync64_raw: int
+    kind = 3
+
+
+@dataclass(frozen=True)
+class ReadoutStatusRecord(_WrappedRecord):
+    kind = 4
 
 
 def read_header(stream):
@@ -72,6 +145,23 @@ def read_header(stream):
 
 
 def records(stream):
+    """Yield DATA records only, with the legacy strict DATA-only contract."""
+    yield from _records(stream, data_only=True)
+
+
+def iter_records(stream):
+    """Yield typed records in file order, starting after read_header()."""
+    yield from _records(stream, data_only=False)
+
+
+def _read_record_bytes(stream, prefix, layout, offset, name, kind):
+    raw = prefix + stream.read(layout.size - len(prefix))
+    if len(raw) != layout.size:
+        raise FormatError(offset, f'truncated_{name}_header', kind=kind)
+    return raw
+
+
+def _records(stream, *, data_only):
     while True:
         offset = stream.tell()
         kind_bytes = stream.read(2)
@@ -80,17 +170,37 @@ def records(stream):
         if len(kind_bytes) != 2:
             raise FormatError(offset, 'truncated_record_kind')
         kind = int.from_bytes(kind_bytes, 'little')
-        if kind != 1:
+        if kind not in (1, 2, 3, 4) or (data_only and kind != 1):
             raise FormatError(offset, 'unknown_record_kind', kind=kind)
-        wrapper = kind_bytes + stream.read(DATA_HEADER.size - 2)
-        if len(wrapper) != DATA_HEADER.size:
-            raise FormatError(offset, 'truncated_data_header')
+        if kind == 2:
+            raw = _read_record_bytes(stream, kind_bytes, TRIGGER_HEADER, offset, 'trigger', kind)
+            record = TriggerRecord(offset, raw, *TRIGGER_HEADER.unpack(raw)[1:])
+            if record.sync_index == 0 or record.window16 != record.local_absolute_window & WINDOW_MASK:
+                raise FormatError(offset, 'trigger_window_mismatch', kind=kind)
+            yield record
+            continue
+        if kind == 3:
+            raw = _read_record_bytes(stream, kind_bytes, HEARTBEAT_HEADER, offset, 'heartbeat', kind)
+            yield HeartbeatRecord(offset, raw, *HEARTBEAT_HEADER.unpack(raw)[1:])
+            continue
+
+        name = 'data' if kind == 1 else 'readout_status'
+        wrapper = _read_record_bytes(stream, kind_bytes, DATA_HEADER, offset, name, kind)
         _, count, *fields = DATA_HEADER.unpack(wrapper)
         payload = stream.read(2 * count)
         if len(payload) != 2 * count:
-            raise FormatError(offset, 'truncated_data_payload')
-        yield Record(offset, wrapper + payload, struct.unpack(f'<{count}H', payload), *fields)
-
+            raise FormatError(offset, f'truncated_{name}_payload', kind=kind)
+        words = struct.unpack(f'<{count}H', payload)
+        if kind == 1:
+            yield Record(offset, wrapper + payload, words, *fields)
+        else:
+            record = ReadoutStatusRecord(offset, wrapper + payload, words, *fields)
+            if count < 2:
+                raise FormatError(offset, 'readout_status_requires_two_window_words', kind=kind)
+            payload_window = ((words[0] & 255) << 8) | (words[1] & 255)
+            if record.window16 != payload_window:
+                raise FormatError(offset, 'readout_status_window_mismatch', kind=kind)
+            yield record
 
 def gta_to_uta(gta):
     if type(gta) is not int or not 0 <= gta < 12:
@@ -154,11 +264,16 @@ def decode_payload(words):
                 checksum_status='not_checked')
 
 
-def decode(record, *, verify_checksum=False):
+def decode(record, *, verify_checksum=False, profile='run540'):
+    """Decode DATA using the selected tile-tag convention."""
+    if not isinstance(record, Record):
+        raise TypeError('decode requires a DATA Record')
+    if profile not in TILE_TAG_OFFSETS:
+        raise ValueError(f'unknown DATA profile: {profile}')
     try:
         data = decode_payload(record.words)
-        window = record.info_raw & 0xffff
-        if (record.tag_raw != 16 * record.tile_raw + 1
+        window = record.window16
+        if (record.tag_raw != 16 * record.tile_raw + TILE_TAG_OFFSETS[profile]
                 or not 0 <= record.tile_raw < 12
                 or data.get('gta', record.tile_raw) != record.tile_raw
                 or data['window8'] != (window & 255)):
@@ -174,33 +289,76 @@ def decode(record, *, verify_checksum=False):
     return dict(data, gta=record.tile_raw, uta=gta_to_uta(record.tile_raw), window16=window)
 
 
+def _trigger_summary(triggers, header):
+    ids = {record.trigger_id for record in triggers}
+    windows = Counter(record.local_absolute_window for record in triggers)
+    cycles, clock = header.sync_interval_cycles, header.clock_hz
+    summary = dict(first_id=min(ids), last_id=max(ids),
+                   missing_ids=max(ids) - min(ids) + 1 - len(ids),
+                   duplicate_ids=len(triggers) - len(ids),
+                   windows_with_multiple_triggers=sum(count > 1 for count in windows.values()),
+                   window16_wraps=(max(windows) >> 16) - (min(windows) >> 16),
+                   sub_window_tick_min=min(record.sub_window_tick for record in triggers),
+                   sub_window_tick_max=max(record.sub_window_tick for record in triggers))
+    if cycles is not None and clock is not None and len(triggers) > 1:
+        ticks = [record.local_absolute_window * cycles + record.sub_window_tick for record in triggers]
+        intervals = [current - previous for previous, current in zip(ticks, ticks[1:])]
+        summary.update(interval_mean_us=mean(intervals) * 1e6 / clock,
+                       interval_median_us=median(intervals) * 1e6 / clock)
+    return summary
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('input', type=Path)
     parser.add_argument('--pixel-limit', type=int, default=100)
     parser.add_argument('--verify-checksum', action='store_true')
+    parser.add_argument('--profile', choices=TILE_TAG_OFFSETS, default='run540',
+                        help='DATA tile-tag convention (default: run540)')
     args = parser.parse_args()
     if args.pixel_limit < 0:
         parser.error('--pixel-limit must be nonnegative')
     try:
         with args.input.open('rb') as stream:
             header = read_header(stream)
-            count = empty = pixel_count = 0
-            pixels = []
-            for record in records(stream):
-                packet = decode(record, verify_checksum=args.verify_checksum)
-                count += 1
+            counts = dict(data=0, trigger=0, heartbeat=0, readout_status=0)
+            empty = pixel_count = late_data = 0
+            pixels, triggers, heartbeats = [], [], []
+            for record in iter_records(stream):
+                if isinstance(record, TriggerRecord):
+                    counts['trigger'] += 1
+                    triggers.append(record)
+                    continue
+                if isinstance(record, HeartbeatRecord):
+                    counts['heartbeat'] += 1
+                    heartbeats.append(record.sync64_raw)
+                    continue
+                if isinstance(record, ReadoutStatusRecord):
+                    counts['readout_status'] += 1
+                    continue
+                packet = decode(record, verify_checksum=args.verify_checksum, profile=args.profile)
+                counts['data'] += 1
+                if triggers and record.window16 == (triggers[-1].window16 - 1) & WINDOW_MASK:
+                    late_data += 1
                 empty += packet['kind'] == 'empty'
                 hits = packet['pixels']
                 pixel_count += len(hits)
                 remaining = args.pixel_limit - len(pixels)
                 pixels.extend((packet['window16'], packet['gta'], *hit) for hit in hits[:remaining])
+            hit_packets = counts['data'] - empty
             print(json.dumps(dict(metadata=header.metadata, header_bytes=len(header.raw),
                                   json_bytes=len(header.json_bytes), extension_bytes=len(header.extension),
                                   json_crc32=zlib.crc32(header.json_bytes), uuid=str(UUID(bytes=header.uuid_raw)),
-                                  timestamp_raw=header.timestamp_raw, records=count, empty=empty,
-                                  hit_packets=count-empty, pixel_count=pixel_count, pixels=pixels,
-                                  checksum_status=('verified' if count > empty else 'not_applicable')
+                                  timestamp_raw=header.timestamp_raw, records=sum(counts.values()),
+                                  record_counts=counts, profile=args.profile,
+                                  tick_seconds=header.tick_seconds, window_seconds=header.window_seconds,
+                                  empty=empty, hit_packets=hit_packets, pixel_count=pixel_count, pixels=pixels,
+                                  verified_hit_packets=hit_packets if args.verify_checksum else 0,
+                                  triggers=_trigger_summary(triggers, header) if triggers else None,
+                                  heartbeat_sync_index_deltas=Counter(
+                                      current - previous for previous, current in zip(heartbeats, heartbeats[1:])),
+                                  data_one_window_before_latest_trigger=late_data,
+                                  checksum_status=('verified' if hit_packets else 'not_applicable')
                                   if args.verify_checksum else 'not_checked',
                                   stop_offset=stream.tell(), stop_reason='eof_at_record_boundary',
                                   hardware_readout_complete='unknown'), indent=2))

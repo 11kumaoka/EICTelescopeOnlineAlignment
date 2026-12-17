@@ -1,4 +1,6 @@
-# MXCRAW01 v2 DATA profile
+# MXCRAW01 v2 Decoder
+
+## Run 540 DATA profile
 
 The measured input was `run540_head1500M.mxcr` (1,500,000,000 bytes), chip
 `BAM16_L1W11_S5`, index 0, acquired in continuous payload mode at 40 MHz with
@@ -35,8 +37,7 @@ record. Record-boundary EOF confirms the end of the supplied bytes.
 Packet Checksum bytes are retained as `not_checked` by default.
 `--verify-checksum` checks hit packets in the empirical Run 540 profile and
 rejects nonzero TRU status, which was outside the measured checksum sample.
-The high info bits,
-field, sequence scope, non-DATA wrappers, hardware mapping and hardware
+The high info bits, field and sequence scope, hardware mapping and hardware
 readout completion remain unverified. The test fixture in
 `tests/test_mxcr.py` reconstructs the fixed byte example from the handoff.
 Measured files and extraction receipts are local under ignored `result/`.
@@ -61,6 +62,102 @@ prefix. This rule also reproduces the supplied fixed examples `0x75` and
 python3 -B -m mosaixReplayer.mxcr result/mxcr_run540_benchmark_02/sample.mxcr \
   --verify-checksum --pixel-limit 0
 ```
+
+## Mixed-record capture from 2026-12-17
+
+### Direct observations
+
+The full `plane0_20261217_104918.mxcr` capture has SHA-256
+`526a2375e417b2c2258e5c058dac519101f22082cc4bbac24821a8f3b3c0eda6`.
+The MXCRAW01 v2 header is 634 bytes, including 586 JSON bytes. Metadata
+reports 12 tiles, a 40 MHz clock, 2,000 cycles per SYNC, a READOUT_STATUS
+interval of 240 windows, `CONTINUOUS` trigger mode and `payload` acquisition
+mode. The timing derived from metadata is 25 ns per tick and 50 µs per window.
+Run 540 used 1,000 cycles at 40 MHz, giving 25 µs per window.
+
+| Result | Count |
+| --- | ---: |
+| All records | 552,558 |
+| DATA | 458,396 |
+| TRIGGER | 51,172 |
+| HEARTBEAT | 42 |
+| READOUT_STATUS | 42,948 |
+| Explicit Empty Window packets | 0 |
+| Pixels | 467,166 |
+| Verified hit Packet Checksums | 458,396 |
+| EOF offset | 18,925,828 |
+
+All DATA tags equal `16 * GTA` in this capture. The Run 540 checksum rule
+matched every hit trailer. All Trigger IDs from 1 through 51,172 appeared once.
+All Trigger windows matched `(SYNC index - 1) & 0xffff`, with 11 crossings of
+the 16-bit boundary. There were 1,054 windows with more than one Trigger.
+For 753 DATA records the wrapper Window16 was one less, modulo 65,536, than
+the most recent preceding Trigger in file order. The Decoder retains that
+order. Trigger intervals derived from the SYNC and sub-window fields averaged
+696.987 µs with a median of 487 µs. Sub-window ticks spanned 0–1,999. All 41
+consecutive HEARTBEAT SYNC differences were 20,000, corresponding to 1 s with
+this capture's timing.
+
+### Record layouts and field interpretation
+
+All layouts are little-endian. Offsets and lengths refer to bytes on disk.
+The field names describe how the values are used in the observed profile.
+
+| Kind | Layout | Interpretation |
+| --- | --- | --- |
+| 1 DATA | `<HHIIIIII` + 2 bytes per word | The wrapper supplies the low-16-bit window, tile and tag. The chip words provide Regions, pixel coordinates and checksum as in Run 540. |
+| 2 TRIGGER | `<HHIQI` (20 bytes) | Kind, Window16, Trigger ID, SYNC index, sub-window tick. Local absolute window is SYNC index minus 1. |
+| 3 HEARTBEAT | `<HHIQ` (16 bytes) | Kind and three raw fields. The 32-bit and 64-bit fields are consistent with a Trigger counter and SYNC index, respectively. |
+| 4 READOUT_STATUS | `<HHIIIIII` + 2 bytes per word | The observed payloads all have two words. Their low bytes encode Window16, with word 0 supplying the higher byte. |
+
+For example, the first Trigger has ID 1, Window16 56,008, SYNC index
+121,545, local absolute window 121,544 and sub-window tick 708.
+A READOUT_STATUS payload `00 9c f0 f0` contains words `0x9c00` and `0xf0f0`,
+giving Window16 `0x00f0`. The Decoder checks both the Trigger and status
+window relations against their wrappers. It keeps the status words intact.
+
+### Decoder API and reproduction
+
+- `read_header(stream)` retains the v2 header and JSON bytes. The returned
+  `Header` exposes `clock_hz`, `sync_interval_cycles`, `tick_seconds` and
+  `window_seconds`. Timing properties return `None` when required metadata
+  is missing.
+- `iter_records(stream)` starts after the header and yields `Record` (DATA),
+  `TriggerRecord`, `HeartbeatRecord` and `ReadoutStatusRecord` in file
+  order. Every record exposes `offset`, `raw` and `kind`. DATA and status
+  also expose the original wrapper fields and 16-bit words.
+- `decode(record, profile='plane0-20261217', verify_checksum=True)` decodes
+  a DATA record using the capture's tag convention. The default
+  `profile='run540'` requires `16 * GTA + 1` and remains compatible with
+  existing simulation output. `records(stream)` remains the strict DATA-only
+  iterator used by existing consumers.
+- Unknown kinds, incomplete records and inconsistent window fields fail
+  with the starting file offset. A requested checksum verification fails at
+  the DATA record offset when the checksum is invalid.
+
+Keep the capture outside Git. To reproduce from a copy in an ignored result
+directory using the fixed runtime:
+
+```bash
+r=$(mktemp -d result/mxcr_decode.XXXXXX)
+cp "$HOME/Downloads/plane0_20261217_104918.mxcr" "$r/plane0.mxcr"
+shasum -a 256 "$r/plane0.mxcr"
+unset TESTBENCH_CONTAINER TESTBENCH_IMAGE TESTBENCH_PLATFORM
+bash environment/run.sh python3 -B -m mosaixReplayer.mxcr "$r/plane0.mxcr" \
+  --profile plane0-20261217 --verify-checksum --pixel-limit 0 > "$r/plane0.json"
+bash environment/run.sh python3 -B -m unittest mosaixReplayer.tests.test_mxcr -v
+```
+
+### Open hardware questions
+
+The Trigger classification, the effective bit widths of the hardware
+counters and their behavior across hardware resets are unresolved. The
+integer sizes in the layouts are storage widths. The meaning of the
+16-bit HEARTBEAT field and the remaining READOUT_STATUS bits is also
+unresolved. READOUT_STATUS is decoded as an observation. Its use as a
+readout-completion signal remains unverified. The capture has no explicit
+Empty Window packet, so coverage for such packets comes from the Run 540
+measurement and synthetic fixtures.
 
 ## FileSink pilot
 
