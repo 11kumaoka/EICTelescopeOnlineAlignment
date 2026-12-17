@@ -31,6 +31,7 @@ ConvertedMosaixTimeframe convertMosaixTimeframe(
   constexpr std::uint64_t psPerSecond = 1'000'000'000'000ULL;
   ConvertedMosaixTimeframe result;
   result.info.index = input.timeframeId;
+  result.info.activeLayerMask = input.activeLayerMask;
   result.info.timeBasis = MosaixTimeframeInfo::TimeBasis::TfRelativeWindow;
   result.info.hits.reserve(input.hits.size());
 

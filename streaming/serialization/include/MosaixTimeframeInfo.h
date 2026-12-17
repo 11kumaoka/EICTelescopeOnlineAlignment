@@ -35,6 +35,7 @@ struct MosaixTimeframeInfo {
   std::string publication;
   std::vector<std::string> missingWatermarks, unresolvedLayers, boardIssues;
   std::array<std::vector<std::string>, 6> layerIssues;
+  std::uint8_t activeLayerMask{0x3f}; // ETFB and legacy MXTF use all six layers.
   std::vector<Hit> hits; // same index as MosaixRawHits, including repeated cells
 };
 

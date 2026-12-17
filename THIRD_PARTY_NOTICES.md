@@ -69,3 +69,10 @@ NumPy and other image contents retain their own terms. This source candidate
 does not publish installed libraries, generated data or a modified image.
 A later binary/image/data distribution requires a separate notice and rights
 review. Pinning an image is not permission to relicense it.
+
+## JSROOT
+
+The optional dashboard preparation script extracts the standalone JSROOT
+7.10.1 bundle and its MIT license from the pinned ROOT installation into
+`external/jsroot-7.10.1/`. Keep the accompanying LICENSE with the bundle.
+The bundle SHA-256 is `9b249e68171cea7018377f195670ddf559aeb45144e1df190e7059d5e167dda8`.

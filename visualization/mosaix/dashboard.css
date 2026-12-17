@@ -1,0 +1,93 @@
+* {box-sizing:border-box}
+:root {font:14px -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#162c45;background:#f2f5f9;--teal:#007a77;--border:#dae3ed;--muted:#536980;--pad:clamp(14px,2.1vw,44px)}
+body,h1,dl,dd {margin:0}
+button,select {cursor:pointer;font:inherit;color:inherit;background:none;border:none}
+button,header,.controls,.brand,label,nav,footer,.card-head {display:flex;align-items:center;gap:9px}
+button {justify-content:center;font-weight:550}
+button:focus-visible,select:focus-visible {outline:3px solid #3cbcd3}
+button:disabled {cursor:progress;opacity:.55}
+.symbols {position:absolute;width:0;height:0}
+button svg {width:17px;height:17px;stroke:currentColor;fill:none;stroke-width:1.9;stroke-linecap:round;stroke-linejoin:round}
+header {justify-content:space-between;background:#11283e;color:white;padding:15px var(--pad);flex-wrap:wrap}
+.brand {font-size:21px;font-weight:750;letter-spacing:1.5px;gap:13px}
+.brand svg {width:32px;height:32px}
+h1 {font-size:17px;letter-spacing:0;font-weight:500;color:#d5e3f2;border-left:1px solid #496073;padding-left:14px}
+.controls {font-size:13px;flex-wrap:wrap}
+.controls button,select {height:35px;padding:0 13px;border-radius:6px;border:1px solid #506377}
+.controls button:hover,select:hover {background:#29435b}
+select {background:#1c354c;padding:0 7px;color:white}
+label {color:#dce8f3;margin-right:5px}
+i {border-radius:100%;width:8px;height:8px;background:#45dec2;box-shadow:0 0 0 4px #2ba49225}
+.paused i {background:#ffbe59}
+#refresh {color:#082f38;background:#52e0cc;border-color:#52e0cc}
+#refresh:hover {background:#86eddb}
+main {padding:20px var(--pad) 12px}
+dl {display:flex;align-items:stretch;background:white;border:1px solid var(--border);border-radius:10px;padding:16px 0;font-variant-numeric:tabular-nums}
+dl div {flex:auto;padding:1px clamp(12px,1.55vw,30px);min-width:0;overflow-wrap:anywhere}
+dl div+div {border-left:1px solid #e2e9f1}
+dt {font-size:11px;letter-spacing:1px;font-weight:650;color:var(--muted);text-transform:uppercase;margin-bottom:7px}
+dd {font-size:clamp(16px,1.35vw,23px);font-weight:630;line-height:1.25}
+dd span {display:inline-block;padding:3px 8px;font-size:13px;font-weight:600;color:#066a67;background:#e4f6f3;border-radius:4px;margin:0 4px 3px 0}
+nav {border-bottom:1px solid #cddae7;gap:24px;margin:12px 0 16px;flex-wrap:wrap}
+nav button {padding:14px 3px 13px;color:var(--muted);border-bottom:3px solid transparent;margin-bottom:-1px}
+nav button:hover,nav [aria-pressed=true] {color:var(--teal);border-color:var(--teal)}
+#timestamp {margin-left:auto;font-variant-numeric:tabular-nums;font-size:13px;color:var(--muted)}
+#plots {position:relative}
+.sheet {display:grid;gap:14px;grid-template-columns:repeat(5,minmax(0,1fr))}
+.hits {grid-template-columns:repeat(3,minmax(0,1fr))}
+.quality {grid-template-columns:repeat(2,minmax(0,1fr))}
+.staging,.sheet {position:absolute;inset:0 0 auto;visibility:hidden;pointer-events:none}
+[data-view=correlations] .correlations,[data-view=hits] .hits,[data-view=quality] .quality {position:relative;visibility:visible;pointer-events:auto}
+.staging {height:0;overflow:hidden}
+#plots:not([data-view=hits]) .hits,#plots:not([data-view=quality]) .quality,#plots:not([data-view=correlations]) .correlations {height:0;overflow:hidden}
+article,dialog {min-width:0;background:white;border:1px solid var(--border);border-radius:9px;box-shadow:0 2px 3px #25415e06}
+.card-head {padding:9px 11px 9px 14px;gap:7px;min-height:45px;border-bottom:1px solid #edf1f6}
+strong {font-size:14px;font-weight:630}
+.axis {font-size:12px;font-weight:700;padding:4px 6px;background:#e0f5f3;color:#006e6b;border-radius:4px}
+.axis.y {background:#edeafd;color:#5646aa}
+.count {margin-left:auto;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+.card-head button {padding:4px;color:var(--muted);border-radius:4px}
+.card-head button:hover {color:var(--teal);background:#e4f6f3}
+.plot {height:clamp(206px,min(19vw,calc(50vh - 211px)),400px);margin:6px}
+.hits .plot {height:clamp(218px,calc(50vh - 211px),470px)}
+.quality .plot {height:clamp(360px,58vh,660px)}
+#notice {padding:14px;background:#e2edf7;border-radius:6px;color:#244d70;margin-bottom:14px}
+#notice.error {color:#8f3908;background:#ffefd8}
+footer {justify-content:space-between;color:var(--muted);font-size:12px;margin-top:14px}
+dialog {width:min(90vw,960px);padding:0;color:inherit}
+dialog::backdrop {background:#0c2039a6}
+#close {margin-left:auto}
+#detail {height:72vh;margin:12px}
+@media(max-width:1230px){
+  .card-head {gap:4px;padding:7px}
+  .count {font-size:11px}
+  strong {font-size:13px}
+  .sheet {gap:8px}
+  dl {flex-wrap:wrap;gap:12px 0}
+  dl div {min-width:135px}
+}
+@media(max-width:1080px){
+  .correlations {grid-template-columns:repeat(5,240px)}
+  #plots {overflow:auto}
+  #timestamp {margin:0 0 8px}
+  nav {gap:10px}
+}
+@media(max-width:780px){
+  .sheet {grid-template-columns:1fr 1fr}
+  .quality {grid-template-columns:1fr}
+  .plot {height:36vw}
+  .controls {gap:6px}
+  .controls button {padding:0 8px}
+  nav button {font-size:12px;gap:4px}
+}
+@media(max-width:540px){
+  .sheet {grid-template-columns:1fr}
+  .plot,.hits .plot {height:75vw}
+  nav button svg {display:none}
+  .controls label {margin-right:0}
+}
+.inactive {display:flex;flex-direction:column;background:#e9eef4;color:#536980}
+.inactive .card-head {border-color:#d8e0e9}
+.inactive .count,.disabled-layers {background:#d8e1eb;color:#3b5066;border-radius:4px;padding:3px 7px;font-size:12px;font-weight:600}
+.excluded {flex:1;display:grid;place-items:center;min-height:108px;font-size:13px}
+.scale {margin:7px 14px 0;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}

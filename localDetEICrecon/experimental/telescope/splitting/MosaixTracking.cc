@@ -19,7 +19,9 @@ class MosaixTrackAudit final : public JEventProcessor {
   std::mutex m_mutex;
 
   static nlohmann::json tracks(const JEvent& event, const std::string& statesTag,
-                               const std::string& tracksTag) {
+                               const std::string& tracksTag, const Acts::GeometryContext& geometry) {
+    const auto* measurements = event.GetCollection<edm4eic::Measurement2D>("MosaixMeasurements");
+    const auto* hits = event.GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
     const auto* states = event.GetSingle<Acts::ConstVectorMultiTrajectory>(statesTag);
     const auto* tracks = event.GetSingle<Acts::ConstVectorTrackContainer>(tracksTag);
     ActsExamples::ConstTrackContainer container(
@@ -28,12 +30,20 @@ class MosaixTrackAudit final : public JEventProcessor {
     auto records = nlohmann::json::array();
     const Acts::ProxyAccessorBase<unsigned int, true> seedNumber("seed");
     for (const auto track : container) {
+      auto indices = nlohmann::json::array();
       auto residuals = nlohmann::json::array();
       for (const auto state : track.trackStatesReversed()) {
         if (!state.typeFlags().isMeasurement()) continue;
         if (!state.hasSmoothed() || !state.hasUncalibratedSourceLink() || state.calibratedSize() != 2)
           throw std::runtime_error("Incomplete MOSAIX ACTS measurement state");
         const auto link = state.getUncalibratedSourceLink().get<ActsExamples::IndexSourceLink>();
+        const auto measurement = measurements->at(link.index());
+        if (measurement.getHits().size() != 1)
+          throw std::runtime_error("Ambiguous MOSAIX measurement");
+        const auto id = measurement.getHits()[0].getObjectID();
+        if (id.index < 0 || hits->at(id.index).getObjectID() != id)
+          throw std::runtime_error("Invalid MOSAIX track hit");
+        indices.push_back(id.index);
         // Biased local residual: the smoothed fit includes this measurement.
         const Acts::Vector2 residual = state.calibrated<2>() -
             state.projectorSubspaceHelper<2>().projector() * state.smoothed();
@@ -41,8 +51,14 @@ class MosaixTrackAudit final : public JEventProcessor {
                              {"surface", state.referenceSurface().geometryId().value()},
                              {"residualMM", {residual[0], residual[1]}}});
       }
+      const auto reference = track.createParametersAtReference();
+      const auto position = reference.position(geometry);
+      const auto v = reference.momentum();
       const auto p = track.parameters();
       records.push_back({{"measurements", track.nMeasurements()}, {"seed", seedNumber(track)},
+                         {"hitIndices", indices}, {"ndf", track.nDoF()},
+                         {"positionMM", {position.x(), position.y(), position.z()}},
+                         {"momentumGeV", {v.x(), v.y(), v.z()}},
                          {"outliers", track.nOutliers()}, {"chi2", track.chi2()},
                          {"boundParameters", {p[Acts::eBoundLoc0], p[Acts::eBoundLoc1],
                                               p[Acts::eBoundPhi], p[Acts::eBoundTheta],
@@ -63,8 +79,10 @@ public:
     const auto* frame = event->GetSingle<podio::Frame>();
     const auto metadata = nlohmann::json::parse(
         frame->getParameter<std::string>("MosaixPhysicsEvent").value());
+    auto geometry = Acts::GeometryContext::dangerouslyDefaultConstruct();
     if (metadata.contains("alignmentVersion")) {
       const auto* context = event->GetSingle<telescope::EventAlignmentContext>("TelescopeAlignment");
+      geometry = context->geometry;
       const auto* snapshot =
           context->geometry.maybeGet<telescope::GeometryAlignmentService::SnapshotPtr>();
       const auto& parent = event->GetParent(JEventLevel::Timeslice);
@@ -84,8 +102,8 @@ public:
     const nlohmann::json record = {
         {"tfID", metadata.at("tfID")}, {"eventID", metadata.at("eventID")},
         {"measurements", measurements->size()},
-        {"tracks", tracks(*event, "MosaixActsStates", "MosaixActsTracks")},
-        {"resolvedTracks", tracks(*event, "MosaixResolvedActsStates", "MosaixResolvedActsTracks")}};
+        {"tracks", tracks(*event, "MosaixActsStates", "MosaixActsTracks", geometry)},
+        {"resolvedTracks", tracks(*event, "MosaixResolvedActsStates", "MosaixResolvedActsTracks", geometry)}};
     std::lock_guard lock(m_mutex);
     m_output << record.dump() << std::endl;
   }

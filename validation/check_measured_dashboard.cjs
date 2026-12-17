@@ -1,0 +1,90 @@
+// Capture the actual local JSROOT dashboard, including automatic updates before EOS.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { chromium } = require('playwright');
+
+async function capture(page, directory, url, live) {
+  const errors = [];
+  page.on('pageerror', e => errors.push(e.message));
+  await page.goto(url);
+  await page.selectOption('#interval', '1');
+  const tab = name => page.click('[data-tab=' + name + ']');
+  const output = path.join(directory, live ? 'browser' : 'final-browser');
+  fs.mkdirSync(output);
+  let previous = 0;
+  async function checkpoint(minimum, name) {
+    await page.waitForFunction(n => {
+      const tf = document.querySelectorAll('#summary dd')[3]?.textContent;
+      return tf && Number(tf.replaceAll(',', '')) >= n && !document.querySelector('#refresh').disabled;
+    }, minimum, {timeout: 180000});
+    const status = await page.locator('#summary dd').allTextContents();
+    const id = Number(status[2].slice(1));
+    const count = Number(status[3].replaceAll(',', ''));
+    assert(id > previous && count >= minimum);
+    previous = id;
+    assert.equal(status[5], 'Layer 0');
+    assert.equal(status[7], 'L3, L5');
+    assert.equal(await page.locator('#active .inactive').count(), 6);
+    assert(await page.isHidden('#notice'));
+    if (minimum < 1000) {
+      assert(count < 1000 && !fs.existsSync(path.join(directory, 'receiver/eos.json')));
+      await screenshot(name);
+    } else {
+      assert.equal(status[4], '16,630');
+    }
+    console.log(JSON.stringify({id, count, hits: status[4], name}));
+    return count;
+  }
+  async function screenshot(name) {
+    await page.mouse.move(0, 0);
+    await page.screenshot({path: path.join(output, name + '.png'), fullPage: true});
+  }
+  await tab('hits');
+  if (live) {
+    const first = await checkpoint(100, 'live-1');
+    const second = await checkpoint(Math.max(first + 1, 400), 'live-2');
+    await checkpoint(Math.max(second + 1, 700), 'live-3');
+  }
+  await checkpoint(1000, 'final');
+  const expected = [6340, 745, 7480, null, 2065, null];
+  const pairs = [null, 665, 4164, null, 1352, null];
+  for (const view of ['hits', 'correlations', 'quality']) {
+    await tab(view);
+    const cards = page.locator('#active .' + view + ' article');
+    for (const card of await cards.all()) {
+      const hist = await card.getAttribute('data-hist');
+      if (view !== 'quality') {
+        const count = (view === 'hits' ? expected : pairs)[Number(hist.slice(-1))];
+        const value = await card.locator('.count').innerText();
+        if (count === null) {
+          assert.equal(value, 'Inactive');
+          continue;
+        }
+        assert.equal(Number(value.split(' ')[0].replaceAll(',', '')), count);
+      }
+      assert(await card.locator('.plot svg path').count() > 0);
+      if (view !== 'quality') {
+        await card.locator('button').click();
+        await page.locator('#detail svg path').first().waitFor({state: 'attached'});
+        await page.mouse.move(0, 0);
+        await page.locator('dialog').screenshot({path: path.join(output, hist + '.png')});
+        await page.click('#close');
+      }
+    }
+    await screenshot(view);
+  }
+  assert.deepEqual(errors, []);
+}
+
+(async () => {
+  const [directory, url = 'http://127.0.0.1:8080/', mode = 'live'] = process.argv.slice(2);
+  assert.equal(new URL(url).hostname, '127.0.0.1');
+  const browser = await chromium.launch({channel: 'chrome'});
+  try {
+    const page = await browser.newPage({viewport: {width: 1920, height: 1200}});
+    await capture(page, directory, url, mode === 'live');
+  } finally {
+    await browser.close();
+  }
+})().catch(e => { console.error(e); process.exitCode = 1; });

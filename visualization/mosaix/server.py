@@ -1,0 +1,106 @@
+"""Serve only the MOSAIX dashboard and completed snapshots on IPv4 loopback."""
+
+import argparse
+from functools import partial
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+
+HERE = Path(__file__).resolve().parent
+BUNDLE = HERE.parents[1] / "external/jsroot-7.10.1/jsroot.js"
+SHA256 = "9b249e68171cea7018377f195670ddf559aeb45144e1df190e7059d5e167dda8"
+ASSETS = {
+    "/": (HERE / "index.html", "text/html; charset=utf-8"),
+    "/dashboard.css": (HERE / "dashboard.css", "text/css"),
+    "/dashboard.js": (HERE / "dashboard.js", "text/javascript"),
+    "/jsroot-7.10.1.js": (BUNDLE, "text/javascript"),
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def __init__(self, *args, directory, **kwargs):
+        self.directory = directory
+        super().__init__(*args, **kwargs)
+
+    def end_headers(self):
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Content-Security-Policy", "default-src 'self'; object-src 'none'; "
+                         "frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:")
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def do_GET(self):
+        self.serve(True)
+
+    def do_HEAD(self):
+        self.serve(False)
+
+    def serve(self, body):
+        port = self.server.server_port
+        suffix = "" if port == 80 else f":{port}"
+        if self.headers.get("Host") not in ("localhost" + suffix, "127.0.0.1" + suffix):
+            return self.send_error(403)
+        route = self.path.partition("?")[0]
+        if route in ASSETS:
+            path, mime = ASSETS[route]
+        elif route == "/latest.json" or re.fullmatch(r"/snapshot_[0-9]{6,20}\.root", route):
+            path = self.directory / route[1:]
+            mime = "application/json" if route == "/latest.json" else "application/octet-stream"
+        else:
+            return self.send_error(404)
+        try:
+            # Open once, so retention or an atomic index replacement cannot change the response.
+            flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+            if route in ASSETS:
+                fd = os.open(path, flags)
+            else:
+                directory = os.open(self.directory, flags | os.O_DIRECTORY)
+                try:
+                    fd = os.open(path.name, flags, dir_fd=directory)
+                finally:
+                    os.close(directory)
+        except FileNotFoundError:
+            return self.send_error(404)
+        except OSError:
+            return self.send_error(403)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            os.close(fd)
+            return self.send_error(404)
+        with os.fdopen(fd, "rb") as source:
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Length", str(info.st_size))
+            self.end_headers()
+            if body:
+                try:
+                    shutil.copyfileobj(source, self.wfile)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--snapshots", type=Path, required=True)
+    parser.add_argument("--port", type=int, default=8080)
+    args = parser.parse_args()
+    if not BUNDLE.is_file() or hashlib.sha256(BUNDLE.read_bytes()).hexdigest() != SHA256:
+        parser.error("Run bash visualization/mosaix/prepare.sh to install the pinned JSROOT bundle")
+    if not 0 <= args.port <= 65535:
+        parser.error("Invalid port")
+    handler = partial(Handler, directory=args.snapshots.resolve())
+    with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as http:
+        print(f"http://127.0.0.1:{http.server_port}/", flush=True)
+        try:
+            http.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()
