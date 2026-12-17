@@ -4,6 +4,7 @@ import argparse
 from collections import Counter
 import json
 from math import isclose
+import os
 from pathlib import Path
 
 from geometry.mosaix import Geometry
@@ -72,6 +73,11 @@ def verify(output, parents, geometry):
             expected_layers[1] += 1
         if Counter(hit['layer'] for hit in event['hits']) != expected_layers:
             raise ValueError('Wrong candidate layer coverage')
+        paths = [event['forwardHitIds']]
+        if event['backwardHitIds'] != paths[0]:
+            paths.append(event['backwardHitIds'])
+        if event['seedPaths'] != paths:
+            raise ValueError('Seed paths differ from the directional candidates')
         for hit, rec in zip(event['hits'], event['recHits'], strict=True):
             cell = rec['cellID']
             layer, tile, x, z = decode(cell)
@@ -92,16 +98,39 @@ def verify(output, parents, geometry):
     return children
 
 
+def verify_tracking(output, children):
+    records = sorted((json.loads(line) for line in (output / 'tracks.jsonl').read_text().splitlines()),
+                     key=lambda event: (event['tfID'], event['eventID']))
+    if len(records) != len(children):
+        raise ValueError('Missing child ACTS results')
+    for record, child in zip(records, children, strict=True):
+        tf = child['tfID']
+        tracks = record['tracks']
+        if ((record['tfID'], record['eventID']) != (tf, child['eventID'])
+                or record['measurements'] != len(child['hits'])):
+            raise ValueError('ACTS inputs differ from child RecHits')
+        if tf == 3:
+            if tracks:
+                raise ValueError('Three-layer candidate passed the four-measurement CKF cut')
+            continue
+        if not tracks or any(not 4 <= track['measurements'] <= 6 for track in tracks):
+            raise ValueError(f'Unexpected accepted ACTS measurements: {record}')
+    return sum(len(record['tracks']) for record in records)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path, default=Path('build/mosaix-splitting'))
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--acts', action='store_true', help='Also load and check MosaixTracking')
     args = parser.parse_args()
     output = args.output.resolve()
     output.mkdir()
     geometry = Geometry()
     compact = output / 'mosaix.xml'
-    geometry.write_xml(compact)
+    geometry.write_xml(compact, acts_metadata=args.acts)
+    if args.acts:
+        os.environ['LD_LIBRARY_PATH'] = f'{args.build.resolve()}:{os.environ.get("LD_LIBRARY_PATH", "")}'
     export = output / 'export'
     write_fixture(export)
     parent_output = output / 'parents-only'
@@ -112,10 +141,16 @@ def main():
     baseline = None
     for threads in (1, 4):
         target = output / f'threads-{threads}'
+        plugins = ['dd4hep', 'evaluator', 'acts', 'algorithms_init', 'beam', 'MosaixSplitting', 'MosaixChildAudit']
+        parameters = [f'-Pdd4hep:xml_files={compact}',
+                      '-Pmosaix_seed_tracks=1', '-Pmosaix_child_audit:check_seeds=1',
+                      f'-Pmosaix_child_audit:output={target / "children.jsonl"}']
+        if args.acts:
+            plugins.append('MosaixTracking')
+            parameters.extend(['-Pacts:MaterialMap=',
+                               f'-Pmosaix_tracking_audit:output={target / "tracks.jsonl"}'])
         run(export, target, args.build, threads=threads, audit_parent=False,
-            extra_plugins=('dd4hep', 'evaluator', 'acts', 'algorithms_init', 'MosaixSplitting', 'MosaixChildAudit'),
-            extra_parameters=(f'-Pdd4hep:xml_files={compact}',
-                              f'-Pmosaix_child_audit:output={target / "children.jsonl"}'))
+            extra_plugins=plugins, extra_parameters=parameters)
         children = verify(target, parents, geometry)
         # JANA can unfold ready parents in a different order across worker
         # counts. The TF ID and child ordinal are the stable identity.
@@ -124,7 +159,10 @@ def main():
         if baseline is not None and stable != baseline:
             raise ValueError('PhysicsEvent contents differ across thread counts')
         baseline = stable
-        print(f'{threads} threads: verified {len(children)} PhysicsEvents')
+        print(f'{threads} threads: verified {len(children)} PhysicsEvents and '
+              f'{sum(len(child["seedPaths"]) for child in children)} seeds')
+        if args.acts:
+            print(f'{threads} threads: verified {verify_tracking(target, children)} ACTS tracks')
 
 
 if __name__ == '__main__':

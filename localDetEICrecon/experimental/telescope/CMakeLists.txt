@@ -58,6 +58,18 @@ if(TELESCOPE_BUILD_MOSAIX_SPLITTING)
   target_compile_definitions(MosaixChildAudit PRIVATE USE_MODERN_PODIO_GLUE=1)
   target_link_libraries(MosaixChildAudit PRIVATE JANA::jana2_shared_lib
     EDM4EIC::edm4eic EDM4HEP::edm4hep podio::podio nlohmann_json::nlohmann_json)
+
+  add_library(MosaixTracking SHARED splitting/MosaixTracking.cc
+    algorithms/tracking/TrackerMeasurementFromHits.cc algorithms/tracking/CKFTracking.cc)
+  set_target_properties(MosaixTracking PROPERTIES PREFIX "")
+  target_include_directories(MosaixTracking PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/upstream_support ${EICRECON_INCLUDE_DIR})
+  target_compile_definitions(MosaixTracking PRIVATE Acts_VERSION_MAJOR=${Acts_VERSION_MAJOR}
+    Acts_VERSION_MINOR=${Acts_VERSION_MINOR} USE_MODERN_PODIO_GLUE=1)
+  target_link_libraries(MosaixTracking PRIVATE EICrecon::algorithms_tracking_library
+    JANA::jana2_shared_lib DD4hep::DDCore DD4hep::DDRec Acts::Core Acts::PluginDD4hep
+    ${ACTS_EXAMPLES_FRAMEWORK} EDM4EIC::edm4eic algorithms::core nlohmann_json::nlohmann_json spdlog::spdlog)
+  add_dependencies(MosaixTracking Components_TestbenchBarrelMetadata)
 endif()
 
 option(TELESCOPE_BUILD_STREAMING_SERIALIZATION

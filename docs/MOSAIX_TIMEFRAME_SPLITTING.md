@@ -210,3 +210,19 @@ The fixed EIC fixture at one and four threads produced six seeds for five
 PhysicsEvents. This includes a three-layer seed and two seeds for the child
 with alternative hits. The audit checked child RecHit indices, one hit per
 layer, and seed-to-parameter PODIO relations.
+
+### ACTS Tracking
+
+Build `MosaixTracking` and include it after `MosaixSplitting` in the plugin
+list. Load the fixed EIC services `log,dd4hep,evaluator,acts,algorithms_init,beam`,
+use the MOSAIX compact with ACTS metadata, and enable `mosaix_seed_tracks`.
+The plugin uses the telescope measurement and CKF factories with distinct
+`MosaixMeasurements`, `MosaixActsStates` and `MosaixActsTracks` names.
+The command above accepts `--acts` to exercise this path with an empty
+material map and the development geometry.
+
+The fixture produced five accepted CKF tracks before ambiguity resolution
+at both thread counts. All five had six measurements. The three-layer
+child still had a seed but yielded zero tracks under the CKF minimum of
+four measurements. The child containing two directional alternatives
+yielded two accepted tracks before ambiguity resolution.

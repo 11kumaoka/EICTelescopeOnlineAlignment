@@ -6,6 +6,7 @@
 #include <algorithms/tracking/TrackerHitReconstruction.h>
 #include <extensions/jana/JOmniFactory.h>
 #include <extensions/jana/JOmniFactoryGeneratorT.h>
+#include <services/algorithms_init/AlgorithmsInit_service.h>
 #include <services/geometry/dd4hep/DD4hep_service.h>
 #include <memory>
 #include <mutex>
@@ -17,6 +18,7 @@ class MosaixHitReconstructionFactory
   PodioInput<edm4eic::RawTrackerHit> m_rawTrackerHits_inCol{this};
   PodioOutput<edm4eic::TrackerHit> m_trackerHits_outCol{this};
   Service<DD4hep_service> m_geoSvc{this};
+  Service<AlgorithmsInit_service> m_algorithmsInit{this};
   std::unique_ptr<Algorithm> m_algorithm;
   inline static std::mutex s_geometryMutex;
 
