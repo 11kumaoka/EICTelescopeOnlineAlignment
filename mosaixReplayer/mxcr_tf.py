@@ -91,6 +91,10 @@ class _Layer:
     timing: tuple | None = None
     window_shift: int | None = None
     latest_id: int = -1
+    excluded: int = 0
+    # One example offset per Window16 since the last accepted anchor.
+    prefix_windows: dict = field(default_factory=dict)
+    prefix_at_anchor: int | None = None
     windows: dict = field(default_factory=dict)
     closed_ranges: list = field(default_factory=list)
     frontier: int = -1
@@ -133,9 +137,40 @@ class DirectTFBuilder:
             raise ValueError(f'Layer {layer}: missing or unrepresentable MXCR acquisition timing')
         self.layers[layer].timing = hz, cycles
 
+    def _prefix_anchor(self, layer, record, previous):
+        state = self.layers[layer]
+        anchor = state.resolver.anchor
+        if anchor != previous:
+            state.prefix_at_anchor = None
+        lower = max(0, (previous or 0) - self.policy.counter_lag_windows)
+        for low, offset in state.prefix_windows.items():
+            absolute, count = unwrap_candidates(low, lower, anchor)
+            if count != 1:
+                self.report(layer, 'prefix_window_unresolved', offset=offset, window16=low,
+                            candidates=count, lower=lower, upper=anchor)
+                state.issues.add('prefix_window_unresolved')
+            if low == anchor % MODULUS:
+                state.prefix_at_anchor = offset
+        state.prefix_windows.clear()
+        if record.kind == 2:
+            self.audit(dict(kind='pre_trigger_data', layer=layer, count=state.excluded,
+                            trigger_id=record.trigger_id, window=anchor))
+            if state.prefix_at_anchor is not None:
+                self.report(layer, 'start_window_before_trigger', offset=state.prefix_at_anchor,
+                            window=anchor, trigger_id=record.trigger_id)
+                state.issues.add('start_window_before_trigger')
+
     def observe(self, layer, record, now):
         state = self.layers[layer]
         self.stats[f'record_kind_{record.kind}'] += 1
+        if record.kind == 1 and state.latest_id < 0:
+            state.excluded += 1
+            self.stats[f'pre_trigger_data_layer{layer}'] += 1
+            state.prefix_windows.setdefault(record.window16, record.offset)
+            return
+        if record.kind in (3, 4):
+            self.audit(dict(kind='heartbeat' if record.kind == 3 else 'readout_status',
+                            layer=layer, offset=record.offset, raw=record.raw.hex()))
         if record.kind == 2 and record.trigger_id <= state.latest_id:
             reason = 'duplicate_trigger' if record.trigger_id == state.latest_id else 'trigger_id_regression'
             self.report(layer, reason, trigger_id=record.trigger_id, offset=record.offset)
@@ -146,7 +181,14 @@ class DirectTFBuilder:
                 self._packet(layer, packet, window, preceding)
             else:
                 self.stats['resolved_readout_status'] += 1
-        if record.kind != 2 or old_anchor is not None and record.local_absolute_window < old_anchor:
+        if record.kind not in (2, 3):
+            return
+        anchor = record.local_absolute_window if record.kind == 2 else record.sync64_raw - 1
+        if anchor != state.resolver.anchor:
+            return
+        if state.latest_id < 0:
+            self._prefix_anchor(layer, record, old_anchor)
+        if record.kind != 2:
             return
         state.latest_id = record.trigger_id
         if record.trigger_id not in self.markers:
@@ -275,6 +317,7 @@ class DirectTFBuilder:
                     continue
                 relative = absolute - state.window_shift
                 found.append(dict(absolute_window=absolute, relative_window=relative,
+                                  data_packets=len(window.packets),
                                   nominal_start_seconds=[relative * cycles, hz],
                                   observed_tiles=sorted(window.observed), explicit_empty_tiles=sorted(window.empty),
                                   hits=window.hits, late_hits=window.late_hits))
@@ -300,7 +343,10 @@ class DirectTFBuilder:
         return dict(schema=SCHEMA, time_basis='nominal_window', run=self.run, frame=frame)
 
     def finish_inputs(self):
-        for state in self.layers:
+        for i, state in enumerate(self.layers):
+            if state.latest_id < 0:
+                self.audit(dict(kind='pre_trigger_data', layer=i, count=state.excluded,
+                                trigger_id=None, window=None))
             state.resolver.finish()
         for trigger_id, windows in sorted(self.markers.items()):
             self.stats['trigger_id_missing'] += 1

@@ -2,7 +2,7 @@
 
 The direct path accepts six MXCRAW01 v2 byte streams on separate ZeroMQ PULL
 endpoints. Each configured input has a layer number and a GTA-to-logical-tile
-permutation. The Step 3 Decoder validates the header, records and DATA
+permutation. The Step 3 Decoder validates the header, records and in-scope DATA
 checksums, including records that span messages. One connection per layer
 preserves that source's byte order. The finite Replayer run adds an empty
 ZeroMQ message at the end of each stream when invoked with `--end-marker`.
@@ -18,6 +18,29 @@ Sidecar, sender index, truth information or physical event identifier.
 | HEARTBEAT | Treat the observed 64-bit SYNC-like field as an absolute Window anchor with the same one-based convention. Its raw counter fields carry no ownership or completion semantics. |
 | READOUT_STATUS | Validate the wrapper Window16 against the two payload low bytes and resolve its modulo counter against the same anchors. This validates and counts the observation. |
 | Header | Use a layer's nominal `sync_interval_cycles / clock_hz` to derive its Window duration. |
+
+### Start of a measured stream
+
+In the 2026-12-17 19:32:54 capture, **all DATA for each starting
+Window followed its layer's first Trigger**. The builder relies on this
+ordering. Until that layer accepts a Trigger, count and discard DATA after
+framing, without decoding pixels or checking chip checksums. Use the
+separate MXCR audit for full-file integrity and TRU/counter anomalies.
+Keep one example offset per distinct Window16 between anchors (at most
+65,536 per layer), carrying equality across repeated anchors. Report
+`start_window_before_trigger` or `prefix_window_unresolved` as a quality
+issue if the assumption fails or cannot be established under the anchor
+model below. Discarded hits cannot be recovered. No counters or TRU bits
+are corrected.
+
+The `pre_trigger_data` audit rows give counts by layer, including streams
+ending without a valid Trigger. HEARTBEAT and READOUT_STATUS retain their
+raw bytes (hex), layer and offset in the audit and follow normal resolution.
+Once a layer starts, its DATA follows the bounded buffering policy even
+while other layers are waiting. Records preceding the first common origin
+after local startup remain subject to the ordinary pre-sync audit.
+Published windows count distinct DATA packets, including empty ones,
+in `data_packets`.
 
 Sub-window tick has no role in synchronization, ownership, time projection
 or publication. The first common Trigger ID supplies each layer's origin.
