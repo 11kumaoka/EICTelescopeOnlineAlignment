@@ -1,0 +1,19 @@
+namespace eic.telescope.streaming.mosaix_fb;
+
+struct Hit {
+  layer: ubyte;    // 0..5
+  tile: ubyte;     // 0..11
+  column: ushort;  // 0..155
+  row: ushort;     // 0..443
+  window: uint;    // Common synchronized TF window, not a per-layer RAW counter.
+}
+
+table Timeframe {
+  // Optional scalar on the wire so a missing ID is distinguishable from 0.
+  // Consumers must reject a missing ID.
+  timeframe_id: ulong = null;
+  hits: [Hit] (required);
+}
+
+root_type Timeframe;
+file_identifier "MXTF";

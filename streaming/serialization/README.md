@@ -11,6 +11,37 @@ adds a required versioned metadata string. Use `serializeMosaixTimeframe`
 and the [Timeslice runbook](../../mosaixReplayer/docs/eicrecon-parent.md).
 The v1 ROOT serializer continues to reject arbitrary Frame parameters.
 
+## MOSAIX common timeframe (MXTF)
+
+`schema/MosaixTimeframe.fbs` defines an independent `MXTF` FlatBuffer for a
+synchronized six-layer timeframe. It does not change or replace ETFB v1/v2.
+`MosaixTimeframeSerialization` provides `serializeMosaixCommonTimeframe` and
+`deserializeMosaixCommonTimeframe` without PODIO or JSON dependencies.
+
+The required `timeframe_id` is a uint64; zero is valid. Its schema uses an
+optional scalar solely to distinguish zero from an absent ID, which consumers
+must reject. The required `hits` vector may be empty; its order and repeated
+hits are preserved. Each hit has `layer` uint8 (0–5), `tile` uint8 (0–11),
+`column` uint16 (0–155), `row` uint16 (0–443), and `window` uint32. A window
+is a common number within the synchronized TF, **not** a per-layer raw
+counter: producers must map all layers to the same window coordinate and
+preserve inter-layer relative window differences. This format does not define
+how that synchronization or mapping is obtained.
+
+Each FlatBuffers Hit struct occupies 12 bytes including 2 alignment bytes.
+The enclosing buffer also has a root, identifier, table, vector and alignment
+overhead; its exact size depends on the message. Serialization and decoding
+validate coordinates, and decoding checks the identifier, structure and
+required data before reading hits. FlatBuffers verification is not a checksum:
+corruption that remains structurally valid and within range is not detectable.
+
+`MXTF` is a format definition and codec only. Existing ETFB v1/v2 and ZeroMQ
+clients continue unchanged and do not accept MXTF as ETFB. The existing
+transport protocol has no MXTF payload encoding or MXTF-aware endpoint yet;
+those must be specified separately before using MXTF over ZeroMQ. No trigger,
+run, CellID, charge, timestamp, sub-window tick, or hardware RAW data is
+required.
+
 ## Exact field mapping
 
 | EDM field | C++ type | FlatBuffers field | FlatBuffers type |

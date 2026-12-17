@@ -18,6 +18,20 @@ flatbuffers_generate_headers(
   SCHEMAS ${CMAKE_CURRENT_SOURCE_DIR}/schema/TelescopeTimeframe.fbs
   FLAGS --scoped-enums)
 
+flatbuffers_generate_headers(
+  TARGET MosaixTimeframeSchema
+  SCHEMAS ${CMAKE_CURRENT_SOURCE_DIR}/schema/MosaixTimeframe.fbs
+  FLAGS --scoped-enums)
+
+add_library(MosaixTimeframeSerialization STATIC
+  src/MosaixTimeframeSerialization.cc)
+set_target_properties(MosaixTimeframeSerialization PROPERTIES
+  POSITION_INDEPENDENT_CODE ON)
+target_include_directories(MosaixTimeframeSerialization PUBLIC
+  ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(MosaixTimeframeSerialization PUBLIC
+  MosaixTimeframeSchema flatbuffers::flatbuffers_shared)
+
 add_library(TelescopeTimeframeSerialization STATIC
   src/TelescopeTimeframeSerialization.cc)
 set_target_properties(TelescopeTimeframeSerialization PROPERTIES
@@ -53,6 +67,13 @@ target_link_libraries(TelescopeRootEventCompare PRIVATE
   TelescopeRootEventComparison)
 
 if(BUILD_TESTING)
+  add_executable(MosaixTimeframeSerializationTest
+    tests/MosaixTimeframeSerializationTest.cc)
+  target_link_libraries(MosaixTimeframeSerializationTest PRIVATE
+    MosaixTimeframeSerialization TelescopeTimeframeSerialization)
+  add_test(NAME MosaixTimeframeSerializationTest
+    COMMAND MosaixTimeframeSerializationTest)
+
   add_executable(TelescopeTimeframeSerializationTest
     tests/TelescopeTimeframeSerializationTest.cc)
   target_link_libraries(TelescopeTimeframeSerializationTest PRIVATE
