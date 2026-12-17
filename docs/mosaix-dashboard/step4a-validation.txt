@@ -1,0 +1,15 @@
+Chrome 159.0.8154.60
+step3a 0 [ 'Resolved tracks 3', 'Mean χ²/NDF 1.7413 ± 0.1847 · n = 3' ] 12 layer statistics and 13 error bars verified
+step3a 1 [ 'Resolved tracks 165', 'Mean χ²/NDF 1.7192 ± 0.0509 · n = 165' ] 12 layer statistics and 13 error bars verified
+step3b 0 [ 'Resolved tracks 3', 'Mean χ²/NDF 1.7413 ± 0.1847 · n = 3' ] 12 layer statistics and 13 error bars verified
+step3b 1 [ 'Resolved tracks 165', 'Mean χ²/NDF 1.7192 ± 0.0509 · n = 165' ] 12 layer statistics and 13 error bars verified
+Measured unassigned and absent v0 are distinct
+Legacy hit-only snapshot passed
+Run isolation, unassigned, n=1, zero tracks, missing layer/version, pause, resume and automatic update passed
+Alignment dashboard passed
+Before EOS: snapshot_000001.root TF=2 events=4 tracks=3
+Before EOS: snapshot_000003.root TF=96 events=192 tracks=168
+Before EOS: pause, incomplete ROOT rejection, atomic recovery, resume and detail passed
+Track dashboard passed
+All dashboard checks passed without external HTTP requests
+100% tests passed, 0 tests failed out of 12

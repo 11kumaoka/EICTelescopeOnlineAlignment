@@ -235,6 +235,7 @@ async function load(retry = true) {
         await draw(plot, hist, spec);
       }
     }
+    stage.append(alignmentView(meta, enabled));
     const acquired = new Date();
     const time = new Date(meta.captured_unix_ms);
     const timestamp = 'Retrieved ' + acquired.toLocaleTimeString('en-GB');

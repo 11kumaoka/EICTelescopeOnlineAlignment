@@ -573,3 +573,56 @@ NODE_PATH="$PWD/external/dashboard-test/node_modules" \
 範囲外がない分布は PyROOT の平均・標準偏差とも比較した。
 
 [Chrome・PyROOT・回帰検証ログ抜粋](mosaix-dashboard/step3b-validation.txt)
+
+## Step 4a — Alignment 画面
+
+Step 2b で JSROOT を準備した環境で次を実行する。
+
+```sh
+python3 visualization/mosaix/server.py \
+  --snapshots result/step3a/check/six/snapshots-4 --port 8080
+```
+
+[Dashboard](http://127.0.0.1:8080/) で **Alignment** を選択する。
+実行中のデータには同じコマンドで Snapshot 出力先を指定する。
+
+- **Run** で Run number を選ぶ。ヘッダーは Snapshot 全体の情報。
+  6 グラフは選択中の Run のみを対象とし、横軸は再構成に使った
+  Alignment version。v0 が初期状態。MillePede-II の内部反復回数を表さない。
+- **Inspect** またはグラフ上の点で version を選ぶと、表に該当する
+  Track 数、χ²/NDF の有効件数、各層の X・Y 別の件数と統計を表示する。
+  **Layers** で重なった系列を 1 層ずつ確認できる。更新後も選択があれば維持する。
+- **Unassigned** の集計は表だけに表示する。未割り当てのみの Run では
+  この表を最初に開く。欠番は N/A とし、グラフの線も切る。
+  Track 数 0 は実際の 0 として表示する。件数 0 の平均と幅は N/A、
+  非使用層は Inactive、Hit 専用 Snapshot では Track 無効と表示する。
+
+各点は `latest.json` の `track_summary[run][version]` の単独の統計から計算する。
+平均は sum / n、幅 σ は Tracks 画面と同じ母標準偏差。平均の誤差棒は
+各測定が独立と仮定した標準誤差 ±1 SE で、n ≥ 2 のとき σ / √(n − 1) を使う。
+n = 1 では平均と幅 0 を表示し、SE は N/A。測定間の相関や系統誤差は含まない。
+グラフはブラウザ内で SVG 描画し、外部通信や追加ライブラリは不要。
+
+### Chrome による再検証
+
+Step 3b と同じ Playwright と固定 Docker 環境を使う。第 2 引数は
+Step 3b の Chrome 検証で生成した live/snapshots-4 を指定する。
+
+```sh
+r=$(mktemp -d result/alignment-web.XXXXXX)
+bash environment/run.sh python3 -Bu -m validation.alignment_dashboard_fixture \
+  result/step3a/check/six/snapshots-4 "$r/fixtures"
+NODE_PATH="$PWD/external/dashboard-test/node_modules" \
+  node validation/check_alignment_dashboard.cjs result/step3a/check \
+  result/step3b/verified/live/snapshots-4 result/step3a/snapshot-check/live-4/snapshots \
+  "$r/fixtures" "$r/browser" >"$r/browser.log" 2>&1
+```
+
+2026-12-18 の検証で Step 3a と Step 3b の両 Snapshot を照合した。
+Run 42 の [v0](mosaix-dashboard/alignment-v0.png) は 3 Tracks、
+平均 χ²/NDF 1.7413 ± 0.1847。[v1](mosaix-dashboard/alignment-v1.png) は
+165 Tracks、1.7192 ± 0.0509。両 version の 6 層 × 2 軸の統計を確認した。
+[実測 4 層](mosaix-dashboard/alignment-measured.png) は未割り当てで 0 Tracks。
+[模擬データ](mosaix-dashboard/alignment-synthetic.png) では Run 42 と 73 の分離、
+欠番、少数統計、停止・再開と 3 Snapshot の自動更新を確認した。
+[検証ログ抜粋](mosaix-dashboard/step4a-validation.txt)
