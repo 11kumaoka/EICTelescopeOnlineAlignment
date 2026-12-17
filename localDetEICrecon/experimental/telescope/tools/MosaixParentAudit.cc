@@ -1,5 +1,6 @@
 // Optional Timeslice-only validation sink. No unfolding or hit selection.
 #include "MosaixTimeframeInfo.h"
+#include "../alignment/AlignmentContextFactory.h"
 #include <chrono>
 #include <mutex>
 #include <JANA/JApplication.h>
@@ -55,8 +56,25 @@ public:
     for (const auto hit : *hits)
       values.push_back({hit.getCellID(), hit.getCharge(), hit.getTimeStamp()});
     const auto metadata = frame->getParameter<std::string>("MosaixTimeframe").value();
-    const auto record = nlohmann::json::array({header.getEventNumber(), header.getRunNumber(),
+    auto record = nlohmann::json::array({header.getEventNumber(), header.getRunNumber(),
         header.getTimeStamp(), header.getWeight(), values, metadata});
+    if (parent->timeBasis == Basis::TfRelativeWindow) {
+      auto windows = nlohmann::json::array();
+      for (const auto& hit : parent->hits) {
+        const auto& w = hit.nominal.value();
+        windows.push_back({hit.layer, w.relativeWindow, w.startSeconds.numerator,
+                           w.startSeconds.denominator, w.durationSeconds.numerator,
+                           w.durationSeconds.denominator});
+      }
+      record.push_back(windows);
+      const auto assignments = event->Get<telescope::GeometryAlignmentService::Assignment>(
+          telescope::kMosaixAlignmentAssignment, false);
+      if (!assignments.empty()) {
+        if (assignments.size() != 1 || !assignments.front()->snapshot)
+          throw std::runtime_error("invalid parent alignment assignment");
+        record.push_back({assignments.front()->sequence, assignments.front()->snapshot->version});
+      }
+    }
     std::lock_guard<std::mutex> lock(mutex);
     output << record.dump() << std::endl;
     if (timing.is_open())

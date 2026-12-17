@@ -31,6 +31,11 @@ public:
 private:
   class ReceiverWorker;
 
+  bool m_mxtf{};
+  Parameter<std::uint32_t> m_runNumber{
+      this, "run_number", 0, "MXTF EventHeader run number"};
+  Parameter<std::uint64_t> m_windowPs{
+      this, "integration_window_ps", 50'000'000, "MXTF integration window width in ps"};
   Parameter<int> m_timeoutMs{
       this, "timeout_ms", 250,
       "ZeroMQ receive-poll and empty-FIFO retry interval in milliseconds"};

@@ -15,13 +15,20 @@ namespace eic::telescope::streaming {
 
 ConvertedMosaixTimeframe convertMosaixTimeframe(
     std::span<const std::uint8_t> bytes, const MosaixConversionOptions& options) {
-  constexpr std::uint64_t psPerSecond = 1'000'000'000'000ULL;
+  return convertMosaixTimeframe(deserializeMosaixCommonTimeframe(bytes), options);
+}
+
+void validateMosaixConversionOptions(const MosaixConversionOptions& options) {
   constexpr auto maxWindow = std::numeric_limits<std::uint32_t>::max();
   if (!options.integrationWindowPs ||
       options.integrationWindowPs > std::numeric_limits<std::uint64_t>::max() / maxWindow)
     throw std::runtime_error("invalid MOSAIX integration window width in ps");
+}
 
-  const auto input = deserializeMosaixCommonTimeframe(bytes);
+ConvertedMosaixTimeframe convertMosaixTimeframe(
+    const MosaixTimeframe& input, const MosaixConversionOptions& options) {
+  validateMosaixConversionOptions(options);
+  constexpr std::uint64_t psPerSecond = 1'000'000'000'000ULL;
   ConvertedMosaixTimeframe result;
   result.info.index = input.timeframeId;
   result.info.timeBasis = MosaixTimeframeInfo::TimeBasis::TfRelativeWindow;

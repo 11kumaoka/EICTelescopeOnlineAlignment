@@ -35,6 +35,7 @@ target_include_directories(TelescopeZmqTransport PUBLIC
 target_link_libraries(TelescopeZmqTransport PUBLIC cppzmq)
 
 add_library(MosaixZmqTransport STATIC src/MosaixZmqTransport.cc)
+set_target_properties(MosaixZmqTransport PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(MosaixZmqTransport PUBLIC
   TelescopeZmqTransport MosaixTimeframeSerialization)
 
@@ -66,3 +67,7 @@ endif()
 add_executable(MosaixTimeframeSender tools/MosaixTimeframeSender.cc)
 target_link_libraries(MosaixTimeframeSender PRIVATE
   TelescopeZmqTransport TelescopeTimeframeSerialization)
+
+add_executable(MosaixMxtfSender tools/MosaixMxtfSender.cc)
+target_link_libraries(MosaixMxtfSender PRIVATE
+  MosaixZmqTransport nlohmann_json::nlohmann_json)

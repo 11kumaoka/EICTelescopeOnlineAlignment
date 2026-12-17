@@ -139,3 +139,84 @@ to JANA audit latency. Throughput and peak RSS describe that workload.
 The measured input is one layer. Neither six-layer hardware synchronization
 nor hardware counter resets, true readout completeness, direct NestDAQ
 compatibility or high-occupancy hardware performance has been established.
+
+## Common MXTF output (Step 6-4)
+
+Choose either the existing `--etfb-sender` or the new pair
+`--mxtf-sender` and `--mxtf-ready`. Both consume the same published intervals.
+The builder retains the original `parents.jsonl` and `audit.jsonl` with
+Trigger IDs, absolute windows, synchronization, quality and late-data diagnostics.
+Only the TF index and the ordered hits go to the MXTF sender over stdin.
+The C++ sender uses `MosaixZmqSender` to serialize one MXTF FlatBuffer per
+ETZ1 DATA request. ACK confirms validated reception. Check the EICrecon
+parent audit for processed JEvents.
+
+The TF index becomes `timeframe_id`. The logical tile already includes the
+GTA mapping. Pixel X and Z become column and row. Each window contributes
+`hits` followed by `late_hits`, retaining repeated pixels. A hit-free TF
+has an empty vector. Publication decisions stay in DirectTFBuilder.
+
+For every TF compute the minimum of `window_begin - first_trigger_window`
+over all six layers, including layers without hits. Subtract this single
+origin from every hit's `relative_window`. For example, starts 5 through 10
+and hits at relative windows 7 through 12 give MXTF windows 2 through 7.
+With a 50 µs width, the first and last nominal times are 100 and 350 µs.
+ETFB RawTrackerHit uses elapsed time from each layer's own start and gives
+100 µs for both. The common coordinate preserves the five-window separation.
+Absolute timing and late flags remain available in the builder logs. No
+sub-window tick is used.
+
+Supply the current run's newly created ready receipt to the builder.
+The advertised endpoint must match the output endpoint exactly. The builder
+checks MXTF mode, run number and the EICrecon integration width. Each layer
+must satisfy `sync_interval_cycles * 10^12 == clock_hz * integration_window_ps`.
+Nonzero calibration offsets, inconsistent bounds and windows outside uint32
+are unsupported. A stale receipt for the same endpoint and run cannot be
+distinguished automatically. Use a new directory for each run.
+
+### Reproduce the six-stream comparison
+
+From the host, after configuring the telescope build with the parent guide:
+
+```bash
+d=build/mosaix_step62
+bash environment/run.sh cmake --build "$d" -j 3 --target TelescopeStreaming \
+  MosaixParentAudit MosaixTimeframeSender MosaixMxtfSender
+r=$(mktemp -d result/mxtf64.XXXXXX)
+bash environment/run.sh python3 -B -m validation.check_direct_mxtf \
+  --build "$d" --output "$r/direct"
+```
+
+This launches the six-input Replayer, builder, sender and EICrecon in one
+container. It writes the input configurations, parent and hit records,
+EICrecon receipts and process logs below the output directory. The cases
+include Window16 wrap, different bounds, repeated pixels, changed Trigger
+ticks and a packet sent 500 ms after the initial batch.
+
+### Run with separate processes in the same container
+
+Use a new run directory and the input and replay configs described above.
+The following commands share the same shell variables. Wait for each ready
+file before starting its upstream producer.
+
+```bash
+d=build/mosaix_step62
+export JANA_PLUGIN_PATH="$PWD/$d:$JANA_PLUGIN_PATH"
+r=$(mktemp -d result/direct-mxtf.XXXXXX)
+endpoint=tcp://127.0.0.1:5569
+eicrecon -Pplugins_to_ignore=default -Pplugins=log,TelescopeStreaming,MosaixParentAudit \
+  -Pnthreads=1 -Pmosaix_audit:output="$r/events.jsonl" \
+  -Ptelescope_zmq_source:run_id=direct-mxcr -Ptelescope_zmq_source:run_number=42 \
+  -Ptelescope_zmq_source:integration_window_ps=50000000 \
+  -Ptelescope_zmq_source:ready_file="$r/ready.json" \
+  -Ptelescope_zmq_source:eos_file="$r/eos.json" "mosaix-mxtf-ack:$endpoint" &
+eic=$!
+until test -f "$r/ready.json"; do kill -0 "$eic" || exit 1; sleep 0.1; done
+python3 -B -m mosaixReplayer.direct_mxcr_zmq --input-config "$input_cfg" \
+  --output-dir "$r/builder" --run-number 42 --output-endpoint "$endpoint" \
+  --mxtf-ready "$r/ready.json" --mxtf-sender "$d/streaming_zeromq/MosaixMxtfSender" &
+builder=$!
+until test -f "$r/builder/ready.json"; do kill -0 "$builder" || exit 1; sleep 0.1; done
+python3 -B -m mosaixReplayer.mxcr_filesink send "$sender_cfg" --end-marker
+wait "$builder" && wait "$eic"
+```

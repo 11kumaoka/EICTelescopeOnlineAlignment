@@ -128,7 +128,8 @@ if(TELESCOPE_BUILD_ZMQ_EVENT_SOURCE)
     JANA::jana2_shared_lib
     nlohmann_json::nlohmann_json
     Threads::Threads
-    TelescopeZmqTransport
+    MosaixZmqTransport
+    MosaixTimeframeConversion
     TelescopeTimeframeSerialization)
 
   add_library(TelescopeStreaming SHARED
@@ -146,6 +147,8 @@ if(TELESCOPE_BUILD_ZMQ_EVENT_SOURCE)
   target_link_libraries(TelescopeZmqEventSourceTest PRIVATE
     TelescopeZmqEventSourceCore)
   if(BUILD_TESTING)
+    add_executable(MosaixMxtfTestSender tools/MosaixMxtfTestSender.cc)
+    target_link_libraries(MosaixMxtfTestSender PRIVATE MosaixZmqTransport)
     add_test(NAME TelescopeZmqEventSourceTest
       COMMAND TelescopeZmqEventSourceTest 1)
     add_test(NAME TelescopeZmqEventSourceMultithreadTest

@@ -1,0 +1,40 @@
+// Small loopback fixture for validation.check_mxtf_parent.
+#include "MosaixZmqTransport.h"
+#include <iostream>
+
+int main(int argc, char **argv) {
+  using namespace eic::telescope::streaming;
+  using namespace eic::telescope::streaming::transport;
+  try {
+    if (argc == 3 && std::string_view(argv[2]) == "--invalid") {
+      TransportOptions options;
+      options.deliveryMode = DeliveryMode::acknowledgedRequestReply;
+      options.timeout = std::chrono::milliseconds(1500);
+      options.acknowledgementRetries = 0;
+      TimeframeSender sender(argv[1], options);
+      sender.beginStream(73);
+      auto bytes = serializeMosaixCommonTimeframe({0, {}});
+      bytes.resize(8);
+      try {
+        sender.sendPayload(bytes, PayloadEncoding::mosaixTimeframeFlatBuffer);
+      } catch (const TransportTimeout &) {
+        return 0;
+      }
+      throw std::runtime_error("invalid MXTF acknowledged");
+    }
+    if (argc != 2) throw std::runtime_error("expected ENDPOINT [--invalid]");
+    MosaixZmqSender sender(argv[1], 73);
+    MosaixTimeframe tf{0, {}};
+    for (std::uint8_t layer = 0; layer < 6; ++layer)
+      tf.hits.push_back({layer, layer, 155, 443, layer});
+    tf.hits.push_back(tf.hits.back());
+    sender.send(tf);
+    sender.send({1, {}});
+    sender.send({2, {{4, 0, 12, 34, 3}, {4, 0, 12, 34, 4}}});
+    sender.send({3, {{0, 11, 0, 0, 100}}});
+    sender.endStream();
+  } catch (const std::exception &e) {
+    std::cerr << e.what() << '\n';
+    return 1;
+  }
+}

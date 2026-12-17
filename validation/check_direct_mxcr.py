@@ -243,7 +243,8 @@ def endpoints():
 
 
 def run(export, output, build, *, speed=1, chunk_size=65536, threads=1,
-        extra_plugins=(), extra_parameters=(), audit_parent=True, eicrecon_env=None, on_ready=None):
+        extra_plugins=(), extra_parameters=(), audit_parent=True, eicrecon_env=None, on_ready=None,
+        mxtf_endpoint=None):
     output = output.resolve()
     output.mkdir()
     build = build.resolve()
@@ -261,7 +262,15 @@ def run(export, output, build, *, speed=1, chunk_size=65536, threads=1,
                                          for i, endpoint in enumerate(addresses)]))
     builder_log = output / 'builder'
     with TemporaryDirectory(prefix='direct-mxcr-') as socket_dir, ExitStack() as stack:
-        downstream = f'ipc://{socket_dir}/parent'
+        downstream = mxtf_endpoint or f'ipc://{socket_dir}/parent'
+        resource = 'mosaix-tf-ack:'
+        sender = ['--etfb-sender', str(build / 'streaming_zeromq/MosaixTimeframeSender')]
+        if mxtf_endpoint:
+            resource = 'mosaix-mxtf-ack:'
+            sender = ['--mxtf-sender', str(build / 'streaming_zeromq/MosaixMxtfSender'),
+                      '--mxtf-ready', str(output / 'ready.json')]
+            extra_parameters = [*extra_parameters, '-Ptelescope_zmq_source:run_number=42',
+                                '-Ptelescope_zmq_source:integration_window_ps=50000000']
         env = os.environ | {'JANA_PLUGIN_PATH': f'{build}:{os.environ.get("JANA_PLUGIN_PATH", "")}'}
         processes = []
 
@@ -285,13 +294,13 @@ def run(export, output, build, *, speed=1, chunk_size=65536, threads=1,
                                '-Ptelescope_zmq_source:run_id=direct-mxcr',
                                f'-Ptelescope_zmq_source:ready_file={output / "ready.json"}',
                                f'-Ptelescope_zmq_source:eos_file={output / "eos.json"}',
-                               f'mosaix-tf-ack:{downstream}'], 'eicrecon', env | (eicrecon_env or {}))
+                               resource + downstream], 'eicrecon', env | (eicrecon_env or {}))
             wait_ready(output / 'ready.json', eicrecon)
             if on_ready:
                 on_ready()
             builder = launch([sys.executable, '-B', '-m', 'mosaixReplayer.direct_mxcr_zmq',
                               '--input-config', str(input_config), '--output-dir', str(builder_log),
-                              '--etfb-sender', str(build / 'streaming_zeromq/MosaixTimeframeSender'),
+                              *sender,
                               '--output-endpoint', downstream, '--run-number', '42',
                               '--timeout-ms', '1000', '--idle-ms', '30000'], 'builder')
             wait_ready(builder_log / 'ready.json', builder)
@@ -318,7 +327,10 @@ def run(export, output, build, *, speed=1, chunk_size=65536, threads=1,
 
     summary = json.loads((builder_log / 'summary.json').read_text())
     eos = json.loads((output / 'eos.json').read_text())
-    if not audit_parent:
+    if mxtf_endpoint:
+        if (eos['payload_encoding'], eos['eos_sequence']) != ('mxtf-flatbuffers', summary['frames']):
+            raise ValueError('Wrong MXTF EOS')
+    if not audit_parent or mxtf_endpoint:
         if eos['data_messages_emitted'] != summary['frames']:
             raise ValueError('Wrong EICrecon EOS count')
         return summary | {'seconds_through_eicrecon_exit': (exit_ns - summary['first_receive_ns']) / 1e9}
