@@ -1,0 +1,36 @@
+Chrome 159.0.8154.60
+Before EOS: snapshot_000001.root TF=2 events=4 tracks=3
+Before EOS: snapshot_000003.root TF=96 events=192 tracks=168
+Before EOS: pause, incomplete ROOT rejection, atomic recovery, resume and detail passed
+live 4 workers: 96 TF, 192 events, 168 resolved tracks, all 35 histograms matched
+live all 35 counts and unbinned statistics verified [ '192', '168', '1.7195', '917', '917' ]
+six all 35 counts and unbinned statistics verified [ '192', '168', '1.7195', '917', '917' ]
+measured all 35 counts and unbinned statistics verified [ '13', '0', 'N/A', '0', '0' ]
+Track dashboard passed
+residual_x_l0 168.0 -0.23479272323697792 7.79765599213706 flow 0.0
+residual_x_l1 168.0 0.5841749101001784 8.504423550313176 flow 0.0
+residual_x_l2 153.0 0.10056339455201252 9.219547062064521 flow 3.0
+residual_x_l3 148.0 -1.4447741104362888 10.056179157785712 flow 7.0
+residual_x_l4 142.0 1.3110069953156913 8.652924664511433 flow 1.0
+residual_x_l5 138.0 -0.33635822116612285 7.098481447633387 flow 0.0
+residual_y_l0 168.0 0.4116596402462433 6.6016547626116 flow 0.0
+residual_y_l1 168.0 -0.34817765993086913 7.998172895074899 flow 0.0
+residual_y_l2 153.0 0.04359789736529005 9.324646829158976 flow 4.0
+residual_y_l3 148.0 -0.6807853766364119 8.386713587490936 flow 1.0
+residual_y_l4 142.0 0.49078611638805214 7.905592187581117 flow 0.0
+residual_y_l5 138.0 0.09949950060391947 6.2003230972699654 flow 0.0
+track_chi2_ndf 168.0 1.7195472548523614 0.6464519176578777 flow 0.0
+Verified 18 JSROOT plots and entries, reference 0 snapshot 3 TF 5 hits 16
+Verified 18 JSROOT plots and entries, reference 2 snapshot 1 TF 40 hits 2353
+Verified 18 JSROOT plots and entries, reference 2 snapshot 4 TF 240 hits 14052
+Verified 18 JSROOT plots and entries, reference 2 snapshot 7 TF 480 hits 28143
+Automatic recovery to the new snapshot passed
+Verified 18 JSROOT plots and entries, reference 2 snapshot 7 TF 480 hits 28143
+Live automatic, pause, manual, resume, detail and cold reload after EOS passed
+All dashboard checks passed without external HTTP requests
+100% tests passed, 0 tests failed out of 12
+six: identical monitoring OFF/ON reconstruction, 1/4-worker bins and EOS
+etfb: identical monitoring OFF/ON reconstruction, 1/4-worker bins and EOS
+nominal: identical monitoring OFF/ON reconstruction, 1/4-worker bins and EOS
+measured: identical monitoring OFF/ON reconstruction, 1/4-worker bins and EOS
+Standalone track monitoring without audits or periodic snapshots passed

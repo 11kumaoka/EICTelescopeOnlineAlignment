@@ -14,6 +14,14 @@ const views = {
   quality: () => [
     {name: 'timeframes', title: 'Timeframe counts', option: 'HIST TEXT0'},
     {name: 'layer_quality', title: 'Layer quality', option: 'COLZ TEXT'}
+  ],
+  tracks: () => [
+    ...['x', 'y'].flatMap(axis => layers.map(layer => ({
+      name: `residual_${axis}_l${layer}`, title: 'Layer ' + layer, layer, residual: axis, option: 'HIST'
+    }))),
+    ...[['track_chi2', 'χ²'], ['track_chi2_ndf', 'χ² / NDF'], ['track_ndf', 'NDF'],
+        ['track_measurements', 'Measurements'], ['tracks_per_event', 'Tracks / event']]
+      .map(([name, title]) => ({name, title, option: 'HIST'}))
   ]
 };
 
@@ -49,6 +57,54 @@ function summary(meta) {
   const disabled = layers.filter(i => !((meta.active_layer_mask ?? 63) & (1 << i)));
   if (disabled.length) item('Inactive', disabled.map(i => 'L' + i).join(', '));
   return dl;
+}
+
+// Combine raw moments across runs and versions, including histogram flow bins.
+function trackStats(meta, specs) {
+  const entries = meta.entries;
+  const groups = Object.values(meta.track_summary ?? {}).flatMap(run => Object.values(run));
+  const sum = (rows, key) => rows.every(row => Number.isFinite(row?.[key]))
+    ? rows.reduce((total, row) => total + row[key], 0) : NaN;
+  const check = (name, count) => {
+    if (entries[name] !== count) throw new Error('Inconsistent track count for ' + name);
+  };
+  const events = entries.tracks_per_event, tracks = entries.track_chi2;
+  if (meta.track_summary) {
+    check('tracks_per_event', sum(groups, 'events'));
+    check('track_chi2', sum(groups, 'tracks'));
+    check('track_chi2_ndf', tracks - sum(groups, 'invalid_ndf'));
+  }
+  for (const key of ['track_chi2', 'track_ndf', 'track_measurements']) check(key, tracks);
+  function moments(name, rows) {
+    if (!meta.track_summary || rows.some(row => row?.count == null)) return {};
+    const n = sum(rows, 'count');
+    check(name, n);
+    if (!n) return {};
+    const mean = sum(rows, 'sum') / n;
+    const variance = sum(rows, 'sum_squares') / n - mean ** 2;
+    return {mean, sigma: Math.sqrt(Math.max(0, variance))};
+  }
+  const ratio = moments('track_chi2_ndf', groups.map(g => g.chi2_ndf));
+  const totals = {x: 0, y: 0};
+  for (const spec of specs) {
+    if (!spec.residual) continue;
+    const key = 'residual_' + spec.residual + '_um';
+    spec.stats = moments(spec.name, groups.map(g => g[key]?.[spec.layer]));
+    totals[spec.residual] += entries[spec.name];
+    if (spec.residual === 'y') check(spec.name, entries['residual_x_l' + spec.layer]);
+  }
+  const dl = element('dl');
+  for (const [label, value] of [['PhysicsEvents', format(events)], ['Resolved tracks', format(tracks)],
+      ['Mean χ² / NDF', decimal(ratio.mean)], ['X residuals', format(totals.x)], ['Y residuals', format(totals.y)]]) {
+    const field = element('div');
+    field.append(element('dt', label), element('dd', value));
+    dl.append(field);
+  }
+  return dl;
+}
+
+function decimal(value) {
+  return Number.isFinite(value) ? value.toFixed(4) : 'N/A';
 }
 
 async function fetchData(path, json = false) {
@@ -90,16 +146,43 @@ async function load(retry = true) {
   plots.append(stage);
   try {
     const fields = summary(meta);
-    for (const [view, specs] of Object.entries(views)) {
+    if (Object.values(meta.entries).some(value => !Number.isSafeInteger(value) || value < 0))
+      throw new Error('Invalid histogram entries');
+    const enabled = Object.hasOwn(meta, 'track_summary') || Object.keys(meta.entries).length === 35;
+    if (Object.keys(meta.entries).length !== (enabled ? 35 : 18))
+      throw new Error('Incomplete histogram set');
+    for (const [view, makeSpecs] of Object.entries(views)) {
       const sheet = element('section', undefined, 'sheet ' + view);
       stage.append(sheet);
-      for (const spec of specs(meta.reference_layer)) {
+      const specs = makeSpecs(meta.reference_layer);
+      const tracks = view === 'tracks';
+      let grid = sheet;
+      if (tracks) {
+        if (!enabled) {
+          sheet.append(element('div', 'Track monitoring disabled in this snapshot.', 'track-note'));
+          continue;
+        }
+        sheet.append(trackStats(meta, specs),
+          element('div', 'Cumulative across all runs and alignment versions · Biased residuals in μm · Unbinned statistics', 'track-note'));
+        grid = element('div', undefined, 'residual-grid');
+        sheet.append(grid);
+      }
+      for (const spec of specs) {
+        if (spec.name === 'track_chi2') {
+          grid = element('div', undefined, 'fit-grid');
+          sheet.append(grid);
+        }
         const hist = await file.readObject(spec.name);
-        if (!hist || hist.fName !== spec.name || hist.fEntries !== meta.entries[spec.name])
+        if (!hist || (tracks && hist._typename !== 'TH1D') || hist.fName !== spec.name || hist.fEntries !== meta.entries[spec.name])
           throw new Error('Inconsistent histogram ' + spec.name);
         const card = element('article');
         card.dataset.hist = spec.name;
         const head = element('div', undefined, 'card-head');
+        if (spec.residual) {
+          const axis = spec.residual.toUpperCase();
+          head.append(element('span', axis, 'axis ' + spec.residual));
+          hist.fXaxis.fTitle = axis + ' residual [μm]';
+        }
         if (spec.axis) {
           const axis = spec.axis.toUpperCase();
           head.append(element('span', axis + '–' + axis, 'axis ' + spec.axis));
@@ -111,10 +194,16 @@ async function load(retry = true) {
           card.className = 'inactive';
           head.append(element('strong', spec.title), element('span', 'Inactive', 'count'));
           card.append(head, element('div', 'Layer ' + spec.layer + ' excluded from run', 'excluded'));
-          sheet.append(card);
+          grid.append(card);
           continue;
         }
-        if (view !== 'quality' && hist.fEntries) {
+        if (tracks) {
+          hist.fFillStyle = 1001;
+          hist.fLineColor = spec.residual === 'y' ? 9 : 8;
+          hist.fFillColor = spec.residual === 'y' ? 38 : 30;
+          if (!hist.fEntries) hist.fMaximum = 1;
+        }
+        if (!tracks && view !== 'quality' && hist.fEntries) {
           // Show singleton bins alongside hot pixels without clipping the peak.
           const peak = hist.fArray.reduce((a, b) => Math.max(a, b), 0);
           if (peak >= 10) {
@@ -134,11 +223,19 @@ async function load(retry = true) {
           element('span', format(hist.fEntries) + (view === 'hits' ? ' hits' : ' entries'), 'count'), detail);
         const plot = element('div', undefined, 'plot');
         card.prepend(head);
+        if (spec.residual) {
+          const {mean, sigma} = spec.stats;
+          const stats = element('div', undefined, 'moments');
+          stats.append(element('span', 'Mean ' + decimal(mean)), element('span', 'σ ' + decimal(sigma)));
+          card.append(stats);
+          if (!hist.fEntries) card.append(element('div', 'No residuals', 'empty'));
+        }
         card.append(plot);
-        sheet.append(card);
+        grid.append(card);
         await draw(plot, hist, spec);
       }
     }
+    stage.append(alignmentView(meta, enabled));
     const acquired = new Date();
     const time = new Date(meta.captured_unix_ms);
     const timestamp = 'Retrieved ' + acquired.toLocaleTimeString('en-GB');
@@ -171,12 +268,17 @@ function draw(node, hist, spec) {
     fOptTitle: 0, fOptStat: 0, fPadTopMargin: quality ? .10 : .06, fPadBottomMargin: quality ? .14 : .17,
     fPadLeftMargin: spec.name === 'layer_quality' ? .32 : .17, fPadRightMargin: .16
   });
+  const compactTrack = spec.option === 'HIST' && node.id !== 'detail';
+  if (compactTrack) Object.assign(JSROOT.gStyle, {
+    fPadBottomMargin: .24, fPadLeftMargin: .19, fPadRightMargin: .07
+  });
   if (!quality) {
     const scale = node.id === 'detail' ? 1.35 : 1;
     for (const axis of [hist.fXaxis, hist.fYaxis]) {
       axis.fTitleSize = 11 * scale;
       axis.fLabelSize = 10 * scale;
-      axis.fTitleOffset = axis === hist.fYaxis ? 2.3 : 1.65;
+      axis.fTitleOffset = compactTrack ? (axis === hist.fYaxis ? 1.85 : 1.25)
+        : (axis === hist.fYaxis ? 2.3 : 1.65);
       axis.fNdivisions = 505;
     }
   } else if (spec.name === 'layer_quality') {

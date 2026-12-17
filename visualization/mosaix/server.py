@@ -16,6 +16,7 @@ SHA256 = "9b249e68171cea7018377f195670ddf559aeb45144e1df190e7059d5e167dda8"
 ASSETS = {
     "/": (HERE / "index.html", "text/html; charset=utf-8"),
     "/dashboard.css": (HERE / "dashboard.css", "text/css"),
+    "/alignment.js": (HERE / "alignment.js", "text/javascript"),
     "/dashboard.js": (HERE / "dashboard.js", "text/javascript"),
     "/jsroot-7.10.1.js": (BUNDLE, "text/javascript"),
 }

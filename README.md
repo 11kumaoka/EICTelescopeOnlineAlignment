@@ -56,10 +56,9 @@ Use the [integrated beamtest runbook](docs/MOSAIX_BEAMTEST_REPLAYER.md)
 for six-layer Geometry, KEK beam simulation, MXCR replay and parent TF
 validation in EICrecon. For an existing export, see the
 [Timeslice input guide](mosaixReplayer/docs/eicrecon-parent.md).
-See [MOSAIX Hit Monitoring](docs/MOSAIX_HIT_MONITORING.md) for ROOT
-histograms and the ETFB and MXTF regression with ACTS tracking.
-The [local JSROOT dashboard](docs/MOSAIX_HIT_MONITORING.md#step-2b-browser-dashboard)
-can follow live snapshots or display a completed run.
+The [beamtest monitoring guide](docs/MOSAIX_HIT_MONITORING.md#beamtest-quick-start)
+covers four-plane measured MXTF replay, six-plane simulated ACTS tracking,
+ROOT snapshots and all five tabs of the local dashboard.
 
 ## KEK Simulation Timeframe
 

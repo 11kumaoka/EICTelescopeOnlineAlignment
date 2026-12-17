@@ -1,6 +1,8 @@
 #pragma once
 
+#include "TrackStatistics.h"
 #include <TH1.h>
+#include <optional>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -21,6 +23,8 @@ struct SnapshotConfig {
 };
 
 struct Snapshot {
+  std::uint64_t revision = 0;
+  std::optional<TrackSummary> tracks;
   std::uint64_t timeframes = 0;
   unsigned activeLayerMask = 0;
   std::chrono::system_clock::time_point captured;

@@ -1,5 +1,5 @@
 #include "MosaixTimeframeInfo.h"
-#include "SnapshotWriter.h"
+#include "TrackMonitoring.h"
 #include "../alignment/AlignmentContextFactory.h"
 
 #include <JANA/JApplication.h>
@@ -84,7 +84,8 @@ auto histogram(Args&&... args) {
 
 class MosaixMonitoring final : public JEventProcessor {
 public:
-  explicit MosaixMonitoring(Configuration config) : cfg(std::move(config)) {
+  MosaixMonitoring(Configuration config, std::shared_ptr<mosaix::monitoring::MonitoringState> state)
+      : cfg(std::move(config)), data(std::move(state)) {
     SetLevel(JEventLevel::Timeslice);
     SetTypeName("MosaixMonitoring");
     if (cfg.reference >= layers || cfg.output.empty() || cfg.xBins < 1 || cfg.yBins < 1 ||
@@ -184,11 +185,9 @@ public:
       hits[tf->hits[id.index].layer].push_back({point.y, point.z, windows[id.index]});
     }
 
-    std::lock_guard lock(mutex);
-    // Histograms accumulate across this run. Never mix different layer sets.
-    if (totals.activeLayerMask && totals.activeLayerMask != mask)
-      throw std::runtime_error("MOSAIX active layer mask changed during monitoring");
-    totals.activeLayerMask = mask;
+    std::lock_guard lock(data->mutex);
+    data->checkMask(mask);
+    auto& totals = data->totals;
     if (!cfg.auditPath.empty()) {
       std::ofstream audit;
       audit.exceptions(std::ios::failbit | std::ios::badbit);
@@ -197,6 +196,7 @@ public:
             << (version ? std::to_string(*version) : "unassigned") << std::endl;
     }
     if (cfg.snapshots.enabled) {
+      ++totals.revision;
       ++totals.timeframes;
       ++totals.versions[version ? std::to_string(*version) : "unassigned"];
       ++totals.runs[header.getRunNumber()];
@@ -230,6 +230,9 @@ public:
       if (h.Write() <= 0) throw std::runtime_error("Cannot write MOSAIX monitoring histogram");
     };
     visitHistograms(write);
+    const auto& totals = data->totals;
+    if (totals.tracks && TObjString(nlohmann::json(*totals.tracks).dump().c_str()).Write("track_summary") <= 0)
+      throw std::runtime_error("Cannot write MOSAIX track summary");
     if (totals.activeLayerMask && totals.activeLayerMask != 0x3f &&
         TObjString(std::to_string(totals.activeLayerMask).c_str()).Write("active_layer_mask") <= 0)
       throw std::runtime_error("Cannot write active layer mask");
@@ -240,6 +243,7 @@ public:
 private:
   template <typename Visitor>
   void visitHistograms(Visitor visit) const {
+    data->visitTracks(visit);
     visit(*quality);
     visit(*layerQuality);
     for (unsigned layer = 0; layer < layers; ++layer) {
@@ -251,8 +255,11 @@ private:
   mosaix::monitoring::Snapshot capture(std::uint64_t previous) {
     mosaix::monitoring::Snapshot copy;
     TDirectory::TContext context(nullptr);
-    std::lock_guard lock(mutex);
-    if (totals.timeframes == previous) return copy;
+    std::lock_guard lock(data->mutex);
+    const auto& totals = data->totals;
+    if (totals.revision == previous) return copy;
+    copy.revision = totals.revision;
+    copy.tracks = totals.tracks;
     copy.captured = std::chrono::system_clock::now();
     copy.timeframes = totals.timeframes;
     copy.activeLayerMask = totals.activeLayerMask;
@@ -291,11 +298,10 @@ private:
   }
 
   Configuration cfg;
-  std::mutex mutex;
+  std::shared_ptr<mosaix::monitoring::MonitoringState> data;
   std::unique_ptr<TH1D> quality;
   std::unique_ptr<TH2D> layerQuality;
   std::array<std::unique_ptr<TH2D>, layers> maps, xx, yy;
-  mosaix::monitoring::Snapshot totals;
   // Destroy first, so the capture callback cannot outlive any of its inputs.
   std::jthread writer;
 };
@@ -349,7 +355,9 @@ extern "C" void InitPlugin(JApplication* app) {
                            "Dedicated directory for ROOT snapshots and latest.json");
   app->SetDefaultParameter("MosaixMonitoring:snapshotRetentionSeconds", cfg.snapshots.retentionSeconds,
                            "Keep superseded snapshots for at least this many seconds");
-  app->Add(new MosaixMonitoring(std::move(cfg)));
+  auto state = std::make_shared<mosaix::monitoring::MonitoringState>();
+  app->Add(new MosaixMonitoring(std::move(cfg), state));
+  mosaix::monitoring::configureTracks(app, state);
   auto topology = app->GetService<JTopologyBuilder>();
   topology->set_configure_fn([previous = topology->m_configure_topology](JTopologyBuilder& builder) {
     if (previous) previous(builder);

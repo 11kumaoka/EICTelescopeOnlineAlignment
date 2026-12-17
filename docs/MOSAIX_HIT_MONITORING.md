@@ -1,4 +1,92 @@
-# MOSAIX Hit Monitoring
+# MOSAIX Hit, Track and Alignment Monitoring
+
+## Beamtest quick start
+
+`feature/mosaix-beamtest` のルートから実行する。以下の例はホストで
+同じシェルを使い、固定 EIC Docker に相対パスを渡す。
+出力は実行ごとに新しく作る。既存の解析結果は上書きしない。
+
+### 共通準備
+
+```sh
+cd "$HOME/eic/EICTelescopeOnlineAlignment-beamtest"
+mkdir -p result
+r=$(mktemp -d result/monitor.XXXXXX)
+echo "$r"
+bash environment/run.sh cmake -S localDetEICrecon/experimental/telescope -B "$r/build" \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DTELESCOPE_BUILD_MOSAIX_MONITORING=ON -DTELESCOPE_BUILD_MOSAIX_SPLITTING=ON \
+  -DTELESCOPE_BUILD_STREAMING_SERIALIZATION=ON -DTELESCOPE_BUILD_ZMQ_TRANSPORT=ON \
+  -DTELESCOPE_BUILD_ZMQ_EVENT_SOURCE=ON
+bash environment/run.sh cmake --build "$r/build" -j4
+bash environment/run.sh ctest --test-dir "$r/build" --output-on-failure
+bash visualization/mosaix/prepare.sh
+```
+
+prepare.sh は固定イメージから JSROOT 7.10.1 を準備する。準備済みなら省略できる。
+
+### 既存の EICrecon 受信コマンドに追加する設定
+
+コンテナ内で build ディレクトリを `JANA_PLUGIN_PATH` と `LD_LIBRARY_PATH`
+に追加する。下の再生スクリプトは必要なパスと設定を自動で指定する。
+
+| 目的 | 設定 |
+|---|---|
+| Hit Monitoring | `MosaixSplitting` のある既存のプラグイン一覧に `MosaixMonitoring` を追加。最終出力は `-PMosaixMonitoring:output=monitoring.root` |
+| Track Monitoring | ACTS 対応の Geometry、`MosaixTracking`、`-Pmosaix_seed_tracks=1` を使用し、`-PMosaixMonitoring:trackEnabled=1` を追加。`reconstructOnly=1` は外す |
+| 周期 Snapshot | `-PMosaixMonitoring:snapshotEnabled=1 -PMosaixMonitoring:snapshotIntervalSeconds=2 -PMosaixMonitoring:snapshotDirectory=monitoring` |
+| Alignment 表示 | Track 有効時の `track_summary` を使用。割り当てがない場合は Unassigned。別の Web 用プラグインは不要 |
+
+Track と周期保存は既定で無効。Snapshot 用に専用ディレクトリを使う。
+Web サーバーの入力は latest.json と対応する snapshot_*.root のあるディレクトリ。
+
+### 実測 4 層の Hit 確認
+
+検証済みの 1,000 TF の frames.jsonl をホストで指定する。下記は統合先の
+既存データを使う例。prepare がハッシュ、TF ID、使用層を確認する。
+L0、L1、L2、L4 を使用し、L3、L5 は Inactive。1 worker、25 TF/s、
+1 秒間隔の Snapshot で再生し、EOS 後に最終 ROOT と照合する。
+
+```sh
+input=result/hit-monitor.LWNZYY/measured/frames.jsonl
+python3 -B -m validation.monitor_measured_mxtf prepare "$r/measured" --input "$input"
+bash environment/run.sh bash validation/run_measured_monitor.sh "$r/measured" "$r/build" 25
+```
+
+### 6 層のシミュレーションと Tracking
+
+[補正対応の ACTS provider](ONLINE_ALIGNMENT_CHECKPOINT.md#実-eicrecon-への接続)
+を同じ worktree 内に用意する。以下は統合検証時のパス。
+固定条件で 1 / 4 worker、Monitoring OFF / ON を比較し、監査値、
+Histogram、Snapshot と EOS 出力を検査する。実測を準備していない場合は
+最後の `--measured` と引数を省略できる。
+
+```sh
+provider=result/unfolder_merge_6804e06/svt/libalgorithms_tracking.so
+bash environment/run.sh python3 -Bu -m validation.check_mosaix_track_monitoring \
+  --build "$r/build" --aligned-provider "$provider" --output "$r/check" \
+  --measured "$r/measured/frames.jsonl"
+```
+
+### Web Dashboard
+
+ホストで別端末を開き、同じ worktree に移動して `r` に共通準備で表示した
+相対パスを設定する。次の 2 コマンドは対象に応じて一方を使う。
+再生開始前から待機でき、終了後の再表示にも使える。
+
+```sh
+# 実測 4 層
+python3 visualization/mosaix/server.py --snapshots "$r/measured/snapshots" --port 8080
+# 6 層シミュレーション（4 worker、1 worker は snapshots-1）
+python3 visualization/mosaix/server.py --snapshots "$r/check/six/snapshots-4" --port 8080
+```
+
+[ローカル Dashboard](http://127.0.0.1:8080/) の Correlations、Hit maps、
+Data quality で Hit を確認する。Tracks は全 version 累積、Alignment は
+選択した Run の version ごとの統計。Hit 専用 Snapshot では両タブに
+Track 無効と表示する。停止はサーバー端末で Ctrl+C。
+
+## Hit monitoring overview
 
 `MosaixMonitoring` is an opt-in EICrecon plugin. It observes the parent JANA
 Timeslice, including empty parents and parents that produce zero PhysicsEvents.
@@ -280,7 +368,7 @@ uploads or remote resources are enabled.
 The browser fetches an uncached index and downloads each new ROOT file
 in a single GET. JSROOT reads the complete ArrayBuffer locally. This
 avoids range requests racing retention. The client checks the embedded
-metadata and each histogram's entries, then swaps all 18 staged plots and
+metadata and each histogram's entries, then swaps all 18 or 35 staged plots and
 the header together. It schedules the next poll after completion. A
 missing ROOT file triggers one immediate index retry. Errors leave the
 previous display intact. New histogram views can be registered in
@@ -434,3 +522,195 @@ L1 の 497 TF、L4 の 172 TF には RawHit がない。MXTF の coverage は全
 unknown となり、timeframes の分類は重複する。ピークが 10 以上のマップは
 対数カラーと最大ビン内容を表示する。ビンは複数 Pixel を含み得る。
 Geometry と GTA-to-tile の対応は暫定のまま使用する。
+
+## Step 3a — Resolved Track の集計
+
+ACTS 用の Geometry と Tracking を設定した ETFB または MXTF の EICrecon
+コマンドで、次のプラグインと引数を使用する。実測 Hit 専用設定の
+`reconstructOnly=1` は外す。Track audit は不要。
+`trackEnabled` は既定で無効。周期保存が不要なら snapshot 関連の引数は省略できる。
+
+```sh
+-Pplugins_to_ignore=default -Pplugins=log,TelescopeStreaming,dd4hep,evaluator,acts,algorithms_init,beam,MosaixSplitting,MosaixTracking,MosaixMonitoring \
+-Pmosaix_seed_tracks=1 -PMosaixMonitoring:trackEnabled=1 \
+-PMosaixMonitoring:snapshotEnabled=1 -PMosaixMonitoring:snapshotIntervalSeconds=2 \
+-PMosaixMonitoring:snapshotDirectory=monitoring
+```
+
+PhysicsEvent ごとに Ambiguity Solver 後の MosaixResolvedActsTracks と
+MosaixResolvedActsStates を走査する。Measurement 状態の SourceLink から
+MosaixMeasurements を引き、surface と MosaixRecHits への relation を検査する。
+対象 Hit を含む smoothed state を、そのイベントの TelescopeAlignment で
+global 座標に変換する。未割り当て時は nominal geometry を使う。
+Biased residual は X が global Y、Y が global Z で、いずれも
+(Hit − Track) を μm で記録する。
+
+各設定名に `Bins`、`Min`、`Max` を付ける。例として
+`-PMosaixMonitoring:residualXBins=200` は全層の X に適用される。
+
+| TH1D 名（N は 0〜5） | MosaixMonitoring 設定名 | 既定ビン数 | 下限 | 上限 |
+|---|---|---:|---:|---:|
+| residual_x_lN | residualX | 400 | -100 | 100 |
+| residual_y_lN | residualY | 400 | -100 | 100 |
+| track_chi2 | trackChi2 | 200 | 0 | 100 |
+| track_chi2_ndf | trackChi2Ndf | 200 | 0 | 10 |
+| track_ndf | trackNdf | 31 | -0.5 | 30.5 |
+| track_measurements | trackMeasurements | 11 | -0.5 | 10.5 |
+| tracks_per_event | tracksPerEvent | 21 | -0.5 | 20.5 |
+
+最終 monitoring.root の TObjString `track_summary` と、Snapshot の
+`snapshot_metadata` および latest.json 内の `track_summary` には
+Run number、Alignment version の順で集計を保存する。キーは文字列で、
+未割り当ては `unassigned`、初期 version は `0`。
+各組に events（0 Track も含む）、tracks、invalid_ndf（NDF ≤ 0）、
+chi2_ndf（NDF > 0 のみ）、residual_x_um、residual_y_um（層順の配列）を持つ。
+後者 3 量の統計は count、sum、sum_squares。範囲外の値も含む。
+親 TF と子イベントは別々に集計されるため、処理中は子が先に反映され得る。
+同じ TF 数でも Track 更新を保存し、EOS で最終状態を出力する。
+
+### 固定 Docker での再検証
+
+上記 Step 1.5 と同じ build ディレクトリと aligned provider を使用する。
+実測も含める場合は prepare 済みの `--measured path/to/frames.jsonl` を追加する。
+
+```sh
+bash environment/run.sh cmake --build "$d/build" -j3
+bash environment/run.sh ctest --test-dir "$d/build" --output-on-failure
+r=$(mktemp -d result/track-monitor.XXXXXX)
+bash environment/run.sh python3 -Bu -m validation.check_mosaix_track_monitoring \
+  --build "$d/build" --aligned-provider "$provider" --output "$r/check"
+```
+
+2026-12-18 の検証では各入力で 1 / 4 worker、Monitoring OFF / ON の
+再構成結果が一致した。ON では最終 Snapshot と EOS 出力、worker 間で
+全 35 Histogram のビンが一致した。CTest は 12 件合格。
+
+| 入力 | TF | PhysicsEvent | Resolved Track |
+|---|---:|---:|---:|
+| MXTF 6層シミュレーション | 96 | 192 | 168 |
+| ETFB | 5 | 5 | 4 |
+| MXTF 未割り当て | 8 | 16 | 13 |
+| MXTF 実測 L0/L1/L2/L4 | 1000 | 13 | 0 |
+
+6層では Run 42 の version 0 に 3 本、version 1 に 165 本。
+両軸各 917 件の residual を、タイルの向きと単位を変換した ACTS audit と照合した。
+EOS 前に 2 TF と 96 TF で ROOT を読み戻した。実測では 0 Track の
+13 イベントを確認したため、残差の検証はシミュレーションに限る。
+Chrome で 4層・6層の Hit 表示と、混在 Snapshot の 18 項目を確認した。
+
+[層別 residual](mosaix-track-monitoring/residuals.png) と
+[Track 分布](mosaix-track-monitoring/tracks.png) は
+`check/six/mxtf-4-on/monitoring.root` から生成した。
+検証では residual の範囲を ±20.125 μm（161 ビン）に設定した。
+
+## Step 3b — Tracks 画面
+
+Step 2b と同じローカル JSROOT とサーバーを使う。Step 3a で生成した
+6 層シミュレーションの例を示す。実測 4 層の場合は six を measured に変える。
+
+```sh
+python3 visualization/mosaix/server.py \
+  --snapshots result/step3a/check/six/snapshots-4 --port 8080
+```
+
+[Dashboard](http://127.0.0.1:8080/) の **Tracks** タブを開く。
+X・Y の Biased Residual は μm 単位。下段に χ²、χ²/NDF、NDF、
+Track ごとの Measurement 数、PhysicsEvent ごとの Track 数を表示する。
+各図の右上から詳細を開き、ドラッグで拡大できる。詳細表示中は更新を保留する。
+
+Histogram と統計は Snapshot 内の全 Run・全 Alignment version の累積値。
+`latest.json` の `track_summary` で各群の count、sum、sum_squares を
+それぞれ合算し、平均と母標準偏差を求める。標準偏差は
+`sqrt(max(0, sum_squares/count - mean²))`。χ²/NDF の平均は NDF が正の
+Track のみが対象。ヒストグラムの範囲外も含めるため、通常の ROOT の
+GetMean、GetStdDev と異なる場合がある。表示は小数 4 桁。
+
+- Hit のみの 18 Histogram では Track monitoring disabled と表示する。
+- Track 有効時は 0 Track の PhysicsEvent も数える。未使用層は Inactive、
+  使用層で測定点がない場合は No residuals、計算できない平均・標準偏差は N/A。
+- 35 個の名前と Entries、ROOT 内のメタデータと latest.json、Track 集計件数を
+  確認後に全タブを切り替える。失敗時は最後の成功画面を保持する。
+
+### Chrome での再検証
+
+Step 2b の Playwright、Step 3a の build と aligned provider を使用する。
+第 1 引数は実測を含む Step 3a の検証出力、第 2 引数は既存の Hit 専用
+Snapshot ディレクトリ。出力先は新規作成する。
+
+```sh
+r=$(mktemp -d result/track-web.XXXXXX)
+NODE_PATH="$PWD/external/dashboard-test/node_modules" \
+  node validation/check_track_dashboard.cjs result/step3a/check \
+  result/step3a/snapshot-check/live-4/snapshots "$d/build" "$provider" \
+  "$r/browser" >"$r/browser.log" 2>&1
+```
+
+固定 Docker で 4 worker の MXTF 再生を行う。2 TF で一時停止し、
+96 TF で最後の Histogram の読み取りを 1 回だけ失敗させる。
+前の画面の保持と次回ポーリングでの自動復帰を確認し、EOS を送信する。
+終了後はページを再読込して PyROOT と latest.json を照合する。
+
+2026-12-18 の結果
+
+| Chrome 表示 | PhysicsEvents | Resolved tracks | 平均 χ²/NDF | X / Y 件数 |
+|---|---:|---:|---:|---:|
+| [6 層](mosaix-dashboard/tracks-six.png) | 192 | 168 | 1.7195 | 917 / 917 |
+| [実測 4 層](mosaix-dashboard/tracks-measured.png) | 13 | 0 | N/A | 0 / 0 |
+
+6 層で X 11 件、Y 5 件が範囲外。全層で非ビン化統計を照合し、
+範囲外がない分布は PyROOT の平均・標準偏差とも比較した。
+
+[Chrome・PyROOT・回帰検証ログ抜粋](mosaix-dashboard/step3b-validation.txt)
+
+## Step 4a — Alignment 画面
+
+Step 2b で JSROOT を準備した環境で次を実行する。
+
+```sh
+python3 visualization/mosaix/server.py \
+  --snapshots result/step3a/check/six/snapshots-4 --port 8080
+```
+
+[Dashboard](http://127.0.0.1:8080/) で **Alignment** を選択する。
+実行中のデータには同じコマンドで Snapshot 出力先を指定する。
+
+- **Run** で Run number を選ぶ。ヘッダーは Snapshot 全体の情報。
+  6 グラフは選択中の Run のみを対象とし、横軸は再構成に使った
+  Alignment version。v0 が初期状態。MillePede-II の内部反復回数を表さない。
+- **Inspect** またはグラフ上の点で version を選ぶと、表に該当する
+  Track 数、χ²/NDF の有効件数、各層の X・Y 別の件数と統計を表示する。
+  **Layers** で重なった系列を 1 層ずつ確認できる。更新後も選択があれば維持する。
+- **Unassigned** の集計は表だけに表示する。未割り当てのみの Run では
+  この表を最初に開く。欠番は N/A とし、グラフの線も切る。
+  Track 数 0 は実際の 0 として表示する。件数 0 の平均と幅は N/A、
+  非使用層は Inactive、Hit 専用 Snapshot では Track 無効と表示する。
+
+各点は `latest.json` の `track_summary[run][version]` の単独の統計から計算する。
+平均は sum / n、幅 σ は Tracks 画面と同じ母標準偏差。平均の誤差棒は
+各測定が独立と仮定した標準誤差 ±1 SE で、n ≥ 2 のとき σ / √(n − 1) を使う。
+n = 1 では平均と幅 0 を表示し、SE は N/A。測定間の相関や系統誤差は含まない。
+グラフはブラウザ内で SVG 描画し、外部通信や追加ライブラリは不要。
+
+### Chrome による再検証
+
+Step 3b と同じ Playwright と固定 Docker 環境を使う。第 2 引数は
+Step 3b の Chrome 検証で生成した live/snapshots-4 を指定する。
+
+```sh
+r=$(mktemp -d result/alignment-web.XXXXXX)
+bash environment/run.sh python3 -Bu -m validation.alignment_dashboard_fixture \
+  result/step3a/check/six/snapshots-4 "$r/fixtures"
+NODE_PATH="$PWD/external/dashboard-test/node_modules" \
+  node validation/check_alignment_dashboard.cjs result/step3a/check \
+  result/step3b/verified/live/snapshots-4 result/step3a/snapshot-check/live-4/snapshots \
+  "$r/fixtures" "$r/browser" >"$r/browser.log" 2>&1
+```
+
+2026-12-18 の検証で Step 3a と Step 3b の両 Snapshot を照合した。
+Run 42 の [v0](mosaix-dashboard/alignment-v0.png) は 3 Tracks、
+平均 χ²/NDF 1.7413 ± 0.1847。[v1](mosaix-dashboard/alignment-v1.png) は
+165 Tracks、1.7192 ± 0.0509。両 version の 6 層 × 2 軸の統計を確認した。
+[実測 4 層](mosaix-dashboard/alignment-measured.png) は未割り当てで 0 Tracks。
+[模擬データ](mosaix-dashboard/alignment-synthetic.png) では Run 42 と 73 の分離、
+欠番、少数統計、停止・再開と 3 Snapshot の自動更新を確認した。
+[検証ログ抜粋](mosaix-dashboard/step4a-validation.txt)

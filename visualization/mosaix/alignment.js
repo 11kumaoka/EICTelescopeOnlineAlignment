@@ -1,0 +1,219 @@
+'use strict';
+
+// One block is one (run, alignment version). Never pool blocks for this view.
+function alignmentMoments(row) {
+  const n = row?.count;
+  if (!Number.isSafeInteger(n) || n <= 0 || !Number.isFinite(row.sum)) return {n};
+  const mean = row.sum / n;
+  if (!Number.isFinite(row.sum_squares)) return {n, mean};
+  const variance = Math.max(0, row.sum_squares / n - mean ** 2);
+  // Population width as on Tracks. Estimate the mean error with sample variance.
+  return {n, mean, sigma: Math.sqrt(variance), error: n > 1 ? Math.sqrt(variance / (n - 1)) : undefined};
+}
+
+function alignmentView(meta, enabled) {
+  const sheet = element('section', undefined, 'sheet alignment');
+  const summary = meta.track_summary ?? {};
+  const runs = [...new Set([...Object.keys(meta.run_numbers), ...Object.keys(summary)])];
+  if (!enabled || !runs.length || !meta.track_summary) {
+    sheet.append(element('div', enabled ? 'Alignment statistics N/A' :
+      'Track monitoring disabled in this snapshot.', 'track-note'));
+    return sheet;
+  }
+
+  const colors = ['#007976', '#6551bc', '#c15a14', '#2872c1', '#b33573', '#617c16'];
+  const mask = meta.active_layer_mask ?? 63;
+  const active = layers.filter(i => mask & (1 << i));
+  const controls = element('div', undefined, 'align-controls');
+  const charts = element('div', undefined, 'align-charts');
+  const detail = element('div', undefined, 'align-detail');
+  sheet.append(controls, charts, detail);
+
+  function select(label, name) {
+    const field = element('label', label);
+    const input = element('select');
+    input.name = name;
+    field.append(input);
+    controls.append(field);
+    return input;
+  }
+  const run = select('Run', 'run');
+  const version = select('Inspect', 'version');
+  const filter = select('Layers', 'layer');
+  const previous = $('#active .alignment');
+  const saved = name => previous?.querySelector('select[name=' + name + ']')?.value;
+  for (const id of runs) run.add(new Option(id, id));
+  if (runs.includes(saved('run'))) run.value = saved('run');
+  filter.add(new Option('All active', 'all'));
+  for (const i of active) {
+    filter.add(new Option('Layer ' + i, i));
+    const label = element('span', 'L' + i, 'layer-key');
+    label.style.color = colors[i];
+    controls.append(label);
+  }
+  if (active.includes(Number(saved('layer')))) filter.value = saved('layer');
+  controls.append(element('span', 'Bars show ±1 SE of the mean · N/A for fewer than 2 samples', 'track-note'));
+
+  let groups, versions;
+  function updateRun(preferred) {
+    groups = summary[run.value] ?? {};
+    versions = Object.keys(groups).filter(key => key !== 'unassigned').map(key => {
+      if (!/^(0|[1-9]\d*)$/.test(key) || !Number.isSafeInteger(Number(key)))
+        throw new Error('Invalid alignment version');
+      return Number(key);
+    }).sort((a, b) => a - b);
+    version.replaceChildren();
+    let next = 1;
+    version.add(new Option('v0 · Initial' + (groups[0] ? '' : ' · N/A'), '0'));
+    for (const v of versions) {
+      if (v === 0) continue;
+      // One option per gap keeps sparse version ranges bounded.
+      if (v > next) {
+        const end = v === next + 1 ? '' : '–v' + (v - 1);
+        version.add(new Option('v' + next + end + ' · N/A', String(next)));
+      }
+      version.add(new Option('v' + v, String(v)));
+      next = v + 1;
+    }
+    if (groups.unassigned) version.add(new Option('Unassigned', 'unassigned'));
+    if (preferred && Array.from(version.options).some(o => o.value === preferred)) version.value = preferred;
+    else if (!versions.length && groups.unassigned) version.value = 'unassigned';
+    render();
+  }
+
+  function residual(group, axis, layer) {
+    return alignmentMoments(group?.['residual_' + axis + '_um']?.[layer]);
+  }
+
+  function inspect() {
+    const group = groups[version.value];
+    const ratio = alignmentMoments(group?.chi2_ndf);
+    const count = n => Number.isSafeInteger(n) ? format(n) : 'N/A';
+    const value = m => Number.isFinite(m.mean) ? decimal(m.mean) + ' ± ' + decimal(m.error) : 'N/A';
+    const label = version.selectedOptions[0].textContent;
+    const heading = element('div', undefined, 'align-heading');
+    heading.append(element('strong', label), element('span', 'Resolved tracks ' + count(group?.tracks)),
+      element('span', 'Mean χ²/NDF ' + value(ratio) + ' · n = ' + count(ratio.n)));
+    if (groups.unassigned && version.value !== 'unassigned')
+      heading.append(element('span', 'Unassigned · ' + count(groups.unassigned.tracks) + ' tracks outside graphs'));
+    const table = element('table');
+    const row = table.insertRow();
+    for (const title of ['Layer', 'X entries', 'X mean ± SE (μm)', 'X σ (μm)', 'Y entries', 'Y mean ± SE (μm)', 'Y σ (μm)'])
+      row.append(element('th', title));
+    for (const i of layers) {
+      const tr = table.insertRow();
+      const cell = tr.insertCell();
+      cell.textContent = 'L' + i;
+      cell.style.color = colors[i];
+      if (!active.includes(i)) {
+        const inactive = tr.insertCell();
+        inactive.colSpan = 6;
+        inactive.textContent = 'Inactive';
+        continue;
+      }
+      for (const axis of ['x', 'y']) {
+        const m = residual(group, axis, i);
+        for (const text of [count(m.n), value(m), decimal(m.sigma)]) tr.insertCell().textContent = text;
+      }
+    }
+    detail.replaceChildren(heading, table);
+  }
+
+  function render() {
+    charts.replaceChildren();
+    const selected = active.filter(i => filter.value === 'all' || +filter.value === i);
+    function plot(title, series, metric, counts = false) {
+      const lines = series.map(i => ({
+        color: colors[i] ?? '#007976',
+        label: i == null ? title : 'L' + i,
+        points: versions.map(v => ({v, ...metric(groups[v], i)})).filter(p => Number.isFinite(p.y))
+      }));
+      charts.append(versionChart(title, lines, versions.at(-1), v => {
+        version.value = String(v);
+        inspect();
+      }, counts));
+    }
+    plot('Mean χ² / NDF', [null], g => {
+      const {mean, error, n} = alignmentMoments(g.chi2_ndf);
+      return {y: mean, error, n};
+    });
+    for (const metric of ['mean', 'sigma']) {
+      for (const axis of ['x', 'y']) {
+        const title = axis.toUpperCase() + ' residual ' + (metric === 'mean' ? 'mean' : 'σ') + ' (μm)';
+        plot(title, selected, (g, i) => {
+          const m = residual(g, axis, i);
+          return {y: m[metric], error: metric === 'mean' ? m.error : undefined, n: m.n};
+        });
+      }
+      if (metric === 'mean') plot('Resolved tracks', [null], g => ({y: g.tracks}), true);
+    }
+    inspect();
+  }
+  run.onchange = () => updateRun();
+  version.onchange = inspect;
+  filter.onchange = render;
+  updateRun(saved('run') === run.value ? saved('version') : undefined);
+  return sheet;
+}
+
+// Use numeric spacing, and break the line across missing versions or measurements.
+function versionChart(title, lines, last, inspect, counts) {
+  const card = element('div', undefined, 'version-chart');
+  card.append(element('strong', title));
+  function svg(tag, attrs, text) {
+    const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+  const graph = svg('svg', {viewBox:'0 0 450 188', role:'img', 'aria-label': title + ' by alignment version'});
+  card.append(graph);
+  const x = v => last ? 60 + v / last * 365 : 240;
+  let low = 0, high = 0, size = 0;
+  for (const line of lines) for (const p of line.points) {
+    low = Math.min(low, p.y - (p.error ?? 0));
+    high = Math.max(high, p.y + (p.error ?? 0));
+    ++size;
+  }
+  if (high === low) high = 1;
+  const y = value => 139 - 122 * (value - low) / (high - low);
+  if (size) {
+    const ticks = counts ? Math.min(high, 4) : 4;
+    if (counts) high = Math.ceil(high / ticks) * ticks;
+    for (let k = 0; k <= ticks; ++k) {
+      const value = low + (high - low) * k / ticks;
+      graph.append(svg('path', {d:'M54 ' + y(value) + 'H432', stroke:'#dce5ee'}),
+        svg('text', {x:47, y:y(value)+4, 'text-anchor':'end'}, Number(value.toPrecision(3))));
+    }
+  } else graph.append(svg('text', {x:240, y:85}, 'N/A'));
+  if (last !== undefined) {
+    const step = Math.max(1, Math.ceil(last / 7));
+    for (let v = 0; v <= last; v += step) {
+      if (v && last - v < step) break;
+      graph.append(svg('text', {x:x(v), y:157}, 'v' + v));
+    }
+    if (last) graph.append(svg('text', {x:x(last), y:157}, 'v' + last));
+  }
+  graph.append(svg('text', {x:240, y:180}, 'Alignment version'));
+  for (const {color, label, points} of lines) {
+    let prev;
+    for (const p of points) {
+      const cx = x(p.v), cy = y(p.y);
+      if (prev && p.v === prev.v + 1)
+        graph.append(svg('line', {x1:x(prev.v), y1:y(prev.y), x2:cx, y2:cy, stroke:color, 'stroke-width':1.8}));
+      const point = svg('g', {'data-version':p.v, 'data-series':label});
+      const error = p.error === undefined ? '' : ' ± ' + decimal(p.error);
+      point.append(svg('title', {}, label + ' · v' + p.v + ' · ' + decimal(p.y) + error +
+        (p.n === undefined ? '' : ' · n = ' + p.n)));
+      if (p.error !== undefined) {
+        const top = y(p.y + p.error), bottom = y(p.y - p.error);
+        point.append(svg('path', {d:`M${cx} ${top}V${bottom} M${cx-4} ${top}h8 M${cx-4} ${bottom}h8`, stroke:color}));
+      }
+      point.append(svg('circle', {cx, cy, r:4, fill:color, stroke:'white'}));
+      point.onclick = () => inspect(p.v);
+      graph.append(point);
+      prev = p;
+    }
+  }
+  return card;
+}

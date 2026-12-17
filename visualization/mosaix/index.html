@@ -3,10 +3,11 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>MOSAIX · Hit Monitor</title>
+<title>MOSAIX · Telescope Monitor</title>
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/dashboard.css">
 <script defer src="/jsroot-7.10.1.js"></script>
+<script defer src="/alignment.js"></script>
 <script defer src="/dashboard.js"></script>
 </head>
 <body>
@@ -18,7 +19,7 @@
 <header>
   <div class="brand">
     <svg viewBox="0 0 36 36" aria-hidden="true"><path fill="#43daca" d="M1 1h9v9H1zM13 1h9v9h-9zM1 13h9v9H1zM13 13h9v9h-9zM25 13h9v9h-9zM13 25h9v9h-9zM25 25h9v9h-9z"/><path fill="#fff" d="M26 2h7v7h-7zM2 26h7v7H2z"/></svg>
-    MOSAIX <h1>Hit Monitor</h1>
+    MOSAIX <h1>Telescope Monitor</h1>
   </div>
   <div class="controls">
     <label><i></i><span id="mode">Auto-refresh</span>
@@ -37,6 +38,8 @@
     <button data-tab="correlations" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M7 16h.5M11 13h.5M14 8h.5M18 6h.5M17 11h.5M10 17h.5"/></svg>Correlations</button>
     <button data-tab="hits" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Hit maps</button>
     <button data-tab="quality" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M8 16V9m5 7V4m5 12v-5"/></svg>Data quality</button>
+    <button data-tab="tracks" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 19L21 5M5 13v8m7-13v8m7-13v8"/></svg>Tracks</button>
+    <button data-tab="alignment" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M6 7l5 6 4-3 6 6M6 4v6m9-3v6m6 0v6"/></svg>Alignment</button>
     <span id="timestamp"></span>
   </nav>
   <div id="notice" role="status">Waiting for the first snapshot…</div>
