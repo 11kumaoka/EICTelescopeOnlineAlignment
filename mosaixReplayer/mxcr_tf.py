@@ -1,0 +1,319 @@
+"""Build nominal-window TFs from independent mixed MXCR observations."""
+
+from __future__ import annotations
+
+from bisect import bisect_right
+from collections import Counter, deque
+from dataclasses import dataclass, field
+from heapq import heappop, heappush
+
+from .mxcr import decode
+
+MODULUS = 65536
+SCHEMA = 'mosaix-parent-mxcr-v1'
+
+
+@dataclass(frozen=True)
+class Policy:
+    wait_ms: int = 4
+    progress_windows: int = 2
+    timeout_ms: int = 100
+    counter_lag_windows: int = 64
+    max_buffered: int = 100_000
+
+    def __post_init__(self):
+        for name, value in vars(self).items():
+            if type(value) is not int or value < 0:
+                raise ValueError(f'{name} must be a nonnegative integer')
+        if (self.wait_ms > self.timeout_ms or not self.timeout_ms or not self.max_buffered
+                or self.counter_lag_windows >= MODULUS or self.progress_windows >= MODULUS):
+            raise ValueError('Invalid MXCR receipt or counter policy')
+
+
+def unwrap_candidates(window16, lower, upper):
+    first = lower + (window16 - lower) % MODULUS
+    return first, max(0, (upper - first) // MODULUS + 1)
+
+
+class WindowResolver:
+    """Bracket wrapped observations with absolute Trigger/Heartbeat anchors."""
+
+    def __init__(self, policy, report):
+        self.policy = policy
+        self.report = report
+        self.anchor = None
+        self.pending = []
+        self.latest_trigger = None
+
+    def push(self, record):
+        if record.kind in (1, 4):
+            if len(self.pending) >= self.policy.max_buffered:
+                raise ValueError('Too many records awaiting an absolute Window anchor')
+            self.pending.append((record, self.latest_trigger))
+            return []
+        anchor = record.local_absolute_window if record.kind == 2 else record.sync64_raw - 1
+        if anchor < 0 or self.anchor is not None and anchor < self.anchor:
+            self.report('anchor_regression', offset=record.offset, anchor=anchor, previous=self.anchor)
+            return []
+        lower = max(0, (self.anchor or 0) - self.policy.counter_lag_windows)
+        resolved = []
+        for queued, preceding in self.pending:
+            value, candidates = unwrap_candidates(queued.window16, lower, anchor)
+            if candidates != 1:
+                self.report('window_unresolved', offset=queued.offset, window16=queued.window16,
+                            candidates=candidates, lower=lower, upper=anchor)
+            else:
+                resolved.append((queued, value, preceding))
+        self.pending.clear()
+        self.anchor = anchor
+        if record.kind == 2:
+            self.latest_trigger = anchor
+        return resolved
+
+    def finish(self):
+        for record, _ in self.pending:
+            self.report('unbracketed_tail', offset=record.offset, window16=record.window16)
+        self.pending.clear()
+
+
+@dataclass
+class _Window:
+    packets: set = field(default_factory=set)
+    observed: set = field(default_factory=set)
+    empty: set = field(default_factory=set)
+    hits: list = field(default_factory=list)
+    late_hits: list = field(default_factory=list)
+
+
+@dataclass
+class _Layer:
+    resolver: WindowResolver
+    timing: tuple | None = None
+    window_shift: int | None = None
+    latest_id: int = -1
+    windows: dict = field(default_factory=dict)
+    closed_ranges: list = field(default_factory=list)
+    frontier: int = -1
+    next_hit_id: int = 0
+    issues: set = field(default_factory=set)
+    gtas: tuple = tuple(range(12))
+
+
+class DirectTFBuilder:
+    def __init__(self, policy, mappings, audit, run=0):
+        if type(run) is not int or not 0 <= run < 2**32:
+            raise ValueError('run must be uint32')
+        if len(mappings) != 6 or any(sorted(row) != list(range(12)) or
+                                    any(type(value) is not int for value in row) for row in mappings):
+            raise ValueError('Expected a GTA-to-logical-tile permutation for each of six layers')
+        self.policy, self.audit, self.run = policy, audit, run
+        self.layers = [_Layer(WindowResolver(policy, self._reporter(i)), gtas=tuple(mapping))
+                       for i, mapping in enumerate(mappings)]
+        self.markers = {}
+        self.marker_ids = []
+        self.boundaries = deque()
+        self.previous = None
+        self.count = 0
+        self.buffered_packets = 0
+        self.stats = Counter()
+
+    def _reporter(self, layer):
+        return lambda reason, **fields: self.report(layer, reason, **fields)
+
+    def report(self, layer, reason, **fields):
+        self.stats[reason] += 1
+        self.audit(dict(layer=layer, kind=reason, **fields))
+        if reason in {'anchor_regression', 'window_unresolved', 'trigger_id_regression',
+                      'duplicate_trigger', 'invalid_input', 'unbracketed_tail', 'duplicate_data'}:
+            self.layers[layer].issues.add(reason)
+
+    def header(self, layer, header):
+        hz, cycles = header.clock_hz, header.sync_interval_cycles
+        if hz is None or cycles is None or max(hz, cycles) >= 2**32:
+            raise ValueError(f'Layer {layer}: missing or unrepresentable MXCR acquisition timing')
+        self.layers[layer].timing = hz, cycles
+
+    def observe(self, layer, record, now):
+        state = self.layers[layer]
+        self.stats[f'record_kind_{record.kind}'] += 1
+        if record.kind == 2 and record.trigger_id <= state.latest_id:
+            reason = 'duplicate_trigger' if record.trigger_id == state.latest_id else 'trigger_id_regression'
+            self.report(layer, reason, trigger_id=record.trigger_id, offset=record.offset)
+            return
+        old_anchor = state.resolver.anchor
+        for packet, window, preceding in state.resolver.push(record):
+            if packet.kind == 1:
+                self._packet(layer, packet, window, preceding)
+            else:
+                self.stats['resolved_readout_status'] += 1
+        if record.kind != 2 or old_anchor is not None and record.local_absolute_window < old_anchor:
+            return
+        state.latest_id = record.trigger_id
+        if record.trigger_id not in self.markers:
+            if len(self.markers) >= self.policy.max_buffered:
+                raise ValueError('Too many Trigger IDs awaiting six-layer synchronization')
+            self.markers[record.trigger_id] = {}
+            heappush(self.marker_ids, record.trigger_id)
+        self.markers[record.trigger_id][layer] = record.local_absolute_window
+        self._synchronize(now)
+
+    def _synchronize(self, now):
+        limit = min(state.latest_id for state in self.layers)
+        while self.marker_ids and self.marker_ids[0] <= limit:
+            trigger_id = heappop(self.marker_ids)
+            observations = self.markers.pop(trigger_id)
+            self.audit(dict(kind='trigger', trigger_id=trigger_id, windows=observations))
+            if len(observations) < 6:
+                self.stats['trigger_id_missing'] += 1
+                self.audit(dict(kind='trigger_id_missing', trigger_id=trigger_id,
+                                layers=sorted(set(range(6)) - observations.keys())))
+                continue
+            windows = tuple(observations[i] for i in range(6))
+            previous = self.previous
+            self.previous = (trigger_id, windows)
+            if previous is None:
+                for state, start in zip(self.layers, windows):
+                    state.window_shift = start
+                continue
+            first, begins = previous
+            if trigger_id != first + 1:
+                self.stats['trigger_id_gap'] += 1
+                self.audit(dict(kind='trigger_id_gap', trigger_ids=[first, trigger_id],
+                                begin=begins, end=windows))
+                continue
+            if begins == windows:
+                self.stats['unchanged_boundary'] += 1
+                self.audit(dict(kind='unchanged_boundary', trigger_ids=[first, trigger_id], windows=windows))
+                continue
+            if len(self.boundaries) >= self.policy.max_buffered:
+                raise ValueError('Too many TF intervals awaiting publication')
+            self.boundaries.append((now, first, begins, windows))
+
+    def _packet(self, layer, packet, absolute, preceding):
+        state = self.layers[layer]
+        decoded = decode(packet, verify_checksum=True, profile='plane0-20261217')
+        late = preceding is not None and absolute < preceding
+        if late:
+            self.stats['data_older_than_preceding_trigger'] += 1
+        if absolute < state.frontier:
+            # The frontier includes skipped intervals. Distinguish them from
+            # actually published ranges and from pre-sync data.
+            i = bisect_right(state.closed_ranges, (absolute, float('inf'))) - 1
+            published = i >= 0 and absolute < state.closed_ranges[i][1]
+            reason = 'post_publication_data' if published else 'outside_tf_data'
+            self.report(layer, reason, window=absolute, offset=packet.offset,
+                        tile=packet.tile_raw, pixels=decoded['pixels'])
+            return
+        window = state.windows.setdefault(absolute, _Window())
+        if packet.raw in window.packets:
+            self.report(layer, 'duplicate_data', window=absolute, offset=packet.offset)
+            return
+        if self.buffered_packets >= self.policy.max_buffered:
+            raise ValueError('Too many DATA packets awaiting publication')
+        window.packets.add(packet.raw)
+        self.buffered_packets += 1
+        logical = state.gtas[packet.tile_raw]
+        window.observed.add(logical)
+        if decoded['kind'] == 'empty':
+            window.empty.add(logical)
+        else:
+            items = window.late_hits if late else window.hits
+            for _, col, row in decoded['pixels']:
+                items.append(dict(source_id=f'layer{layer}', sequence=state.next_hit_id, tile=logical,
+                                  pixel_x=col, pixel_z=row, signal=1, packet_offset=packet.offset))
+                state.next_hit_id += 1
+
+    def _pending(self, ends):
+        pending = []
+        for i, (layer, end) in enumerate(zip(self.layers, ends)):
+            if layer.resolver.anchor < end + self.policy.progress_windows:
+                pending.append(f'layer{i}')
+                continue
+            # A wrapped packet received since the latest anchor can still
+            # belong below this boundary. Wait for the next absolute anchor.
+            lower = max(0, layer.resolver.anchor - self.policy.counter_lag_windows)
+            if any(record.kind == 1 and unwrap_candidates(record.window16, lower, end - 1)[1]
+                   for record, _ in layer.resolver.pending):
+                pending.append(f'layer{i}')
+        return pending
+
+    def ready(self, now, *, eos=False):
+        while self.boundaries:
+            closed_at, first, begins, ends = self.boundaries[0]
+            pending = self._pending(ends)
+            elapsed = now - closed_at
+            if not pending and elapsed >= self.policy.wait_ms * 1_000_000:
+                reason = 'grace'
+            elif eos:
+                reason = 'eos'
+            elif elapsed >= self.policy.timeout_ms * 1_000_000:
+                reason = 'timeout'
+            else:
+                break
+            self.boundaries.popleft()
+            yield self._frame(first, begins, ends, reason, pending), closed_at
+
+    def _frame(self, first, begins, ends, reason, pending):
+        layers = {}
+        any_hits, any_late, all_explicit = False, False, True
+        for i, (state, begin, end) in enumerate(zip(self.layers, begins, ends)):
+            name = f'layer{i}'
+            hz, cycles = state.timing
+            found = []
+            issues = sorted(state.issues)
+            state.issues.clear()
+            if begin == end:
+                issues.append('unchanged_boundary')
+            for absolute in sorted(state.windows):
+                if absolute >= end:
+                    break
+                window = state.windows.pop(absolute)
+                self.buffered_packets -= len(window.packets)
+                if absolute < begin:
+                    self.report(i, 'pre_sync_window' if absolute < state.window_shift else 'skipped_window',
+                                window=absolute, hits=window.hits + window.late_hits)
+                    continue
+                relative = absolute - state.window_shift
+                found.append(dict(absolute_window=absolute, relative_window=relative,
+                                  nominal_start_seconds=[relative * cycles, hz],
+                                  observed_tiles=sorted(window.observed), explicit_empty_tiles=sorted(window.empty),
+                                  hits=window.hits, late_hits=window.late_hits))
+                all_explicit &= len(window.empty) == 12
+                any_hits |= bool(window.hits or window.late_hits)
+                any_late |= bool(window.late_hits)
+            all_explicit &= len(found) == end - begin
+            state.frontier = end
+            if begin < end:
+                if state.closed_ranges and state.closed_ranges[-1][1] == begin:
+                    state.closed_ranges[-1] = (state.closed_ranges[-1][0], end)
+                else:
+                    state.closed_ranges.append((begin, end))
+            layers[name] = dict(window_begin=begin, window_end=end, first_trigger_window=state.window_shift,
+                                clock_hz=hz, sync_interval_cycles=cycles, calibration_offset_ps=0,
+                                issues=issues, windows=found)
+        frame = dict(index=self.count, trigger_ids=[first, first + 1], layers=layers,
+                     has_late_data=any_late, occupancy='nonempty' if any_hits else
+                     'empty' if all_explicit and reason == 'grace' else 'unknown',
+                     publication=dict(reason=reason, pending_layers=pending))
+        self.stats[f'publication_{reason}'] += 1
+        self.count += 1
+        return dict(schema=SCHEMA, time_basis='nominal_window', run=self.run, frame=frame)
+
+    def finish_inputs(self):
+        for state in self.layers:
+            state.resolver.finish()
+        for trigger_id, windows in sorted(self.markers.items()):
+            self.stats['trigger_id_missing'] += 1
+            self.audit(dict(kind='trigger_id_missing', trigger_id=trigger_id,
+                            windows=windows, layers=sorted(set(range(6)) - windows.keys())))
+
+    def finish(self):
+        if self.previous is not None:
+            trigger, windows = self.previous
+            self.stats['unclosed_final_tf'] += 1
+            self.audit(dict(kind='unclosed_final_tf', trigger_id=trigger, windows=windows))
+        for i, state in enumerate(self.layers):
+            for window, data in sorted(state.windows.items()):
+                reason = 'no_common_trigger' if state.window_shift is None else (
+                    'pre_sync_window' if window < state.window_shift else 'unpublished_window')
+                self.report(i, reason, window=window, hits=data.hits + data.late_hits)

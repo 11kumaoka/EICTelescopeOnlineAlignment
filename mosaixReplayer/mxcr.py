@@ -1,7 +1,8 @@
 """Decode the observed MXCRAW01 v2 record formats without changing their bytes."""
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from io import BytesIO
 import json
 from pathlib import Path
 from statistics import mean, median
@@ -364,6 +365,60 @@ def main():
                                   hardware_readout_complete='unknown'), indent=2))
     except (OSError, ValueError) as error:
         parser.exit(1, f'{error}\n')
+
+
+class MixedStreamDecoder:
+    """Incremental v2 Decoder for concatenated bytes from one source."""
+
+    def __init__(self):
+        self.buffer = bytearray()
+        self.header = None
+        self.offset = 0
+
+    def feed(self, data):
+        self.buffer.extend(data)
+        pos = 0
+        if self.header is None:
+            if len(self.buffer) < FILE_HEADER.size:
+                return
+            _, _, size, _, _, _, _, _ = FILE_HEADER.unpack_from(self.buffer)
+            if size < FILE_HEADER.size:
+                raise FormatError(0, 'invalid_header_lengths')
+            if len(self.buffer) < size:
+                return
+            self.header = read_header(BytesIO(self.buffer[:size]))
+            pos = size
+        try:
+            while len(self.buffer) - pos >= 2:
+                kind = int.from_bytes(self.buffer[pos:pos + 2], 'little')
+                available = len(self.buffer) - pos
+                if kind in (1, 4):
+                    if available < DATA_HEADER.size:
+                        break
+                    _, count = struct.unpack_from('<HH', self.buffer, pos)
+                    size = DATA_HEADER.size + 2 * count
+                elif kind == 2:
+                    size = TRIGGER_HEADER.size
+                elif kind == 3:
+                    size = HEARTBEAT_HEADER.size
+                else:
+                    raise FormatError(self.offset + pos, 'unknown_record_kind', kind=kind)
+                if available < size:
+                    break
+                try:
+                    record = next(iter_records(BytesIO(self.buffer[pos:pos + size])))
+                except FormatError as error:
+                    raise FormatError(self.offset + pos, error.reason, kind=kind) from error
+                offset = self.offset + pos
+                pos += size
+                yield replace(record, offset=offset)
+        finally:
+            del self.buffer[:pos]
+            self.offset += pos
+
+    def finish(self):
+        if self.header is None or self.buffer:
+            raise FormatError(self.offset, 'truncated_mxcr_stream')
 
 
 if __name__ == '__main__':

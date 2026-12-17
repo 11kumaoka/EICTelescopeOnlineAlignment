@@ -112,7 +112,7 @@ def chunks(stream, row, size, chunk_size):
         raise ValueError('Unexpected trailing bytes during scheduled replay')
 
 
-def send(config, chunk_size, timeout_ms, hwm, data_only, speed=1.):
+def send(config, chunk_size, timeout_ms, hwm, data_only, speed=1., *, end_marker=False):
     import zmq
 
     if not 1 <= chunk_size <= MAX_CHUNK or timeout_ms <= 0 or hwm <= 0 or not 0 < speed < math.inf:
@@ -160,6 +160,8 @@ def send(config, chunk_size, timeout_ms, hwm, data_only, speed=1.):
                     raise ValueError('Schedule changed during replay')
                 if total != wanted['bytes'] or sha.hexdigest() != wanted['sha256']:
                     raise ValueError(f"Layer {row['layer']}: input changed during replay")
+                if end_marker:
+                    sock.send(b'')
                 return dict(wanted, layer=row['layer'], chunks=count, max_send_ns=max_send_ns,
                             enqueue_elapsed_ns=time.monotonic_ns() - origin[0])
         except BaseException:
@@ -297,6 +299,8 @@ def main():
     transmit.add_argument('--hwm', type=int, default=8)
     transmit.add_argument('--data-only', action='store_true')
     transmit.add_argument('--speed', type=float, default=1.)
+    transmit.add_argument('--end-marker', action='store_true',
+                          help='send an empty transport message to a direct MXCR TF Builder')
     collect = commands.add_parser('capture')
     collect.add_argument('config', type=Path)
     collect.add_argument('output', type=Path)
@@ -309,7 +313,8 @@ def main():
     args = parser.parse_args()
     try:
         if args.command == 'send':
-            result = send(args.config, args.chunk_size, args.timeout_ms, args.hwm, args.data_only, args.speed)
+            result = send(args.config, args.chunk_size, args.timeout_ms, args.hwm, args.data_only,
+                          args.speed, end_marker=args.end_marker)
         elif args.command == 'capture':
             result = capture(args.config, args.output, args.binary, args.timeout)
         else:

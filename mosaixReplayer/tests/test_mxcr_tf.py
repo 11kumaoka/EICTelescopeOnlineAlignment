@@ -1,0 +1,139 @@
+import io
+import unittest
+
+from mosaixReplayer.mxcr import (HEARTBEAT_HEADER, TRIGGER_HEADER, FormatError,
+                                  MixedStreamDecoder, iter_records)
+from mosaixReplayer.mxcr_export import data_record, header
+from mosaixReplayer.mxcr_tf import DirectTFBuilder, Policy, WindowResolver
+
+NS_MS = 1_000_000
+PROFILE = dict(info_high=1, field=0, sequence_modulus=256, flags=0)
+HEADER = header({'acquisition': {'clock_hz': 40_000_000, 'sync_interval_cycles': 2000}})
+
+
+def trigger(trigger_id, window, sub_tick=0):
+    return TRIGGER_HEADER.pack(2, window & 65535, trigger_id, window + 1, sub_tick)
+
+
+def heartbeat(window):
+    return HEARTBEAT_HEADER.pack(3, 0, 0, window + 1)
+
+
+def packet(window, pixels=((38, 5),), tile=0):
+    return data_record(tile, window, 0, pixels, PROFILE, tag_offset=0)
+
+
+def read(raw):
+    return next(iter_records(io.BytesIO(raw)))
+
+
+class DirectBuilderTests(unittest.TestCase):
+    def setUp(self):
+        self.audit = []
+        self.policy = Policy(wait_ms=4, progress_windows=2, timeout_ms=30, counter_lag_windows=64)
+        self.builder = self.new_builder(self.audit)
+
+    def new_builder(self, audit):
+        builder = DirectTFBuilder(self.policy, [list(range(12)) for _ in range(6)], audit.append)
+        decoder = MixedStreamDecoder()
+        list(decoder.feed(HEADER))
+        for layer in range(6):
+            builder.header(layer, decoder.header)
+        return builder
+
+    def observer(self, builder, layer, data, ms=0):
+        builder.observe(layer, read(data), ms * NS_MS)
+
+    def pair(self, builder, trigger_id, windows, ms=0, tick=0):
+        for layer, window in enumerate(windows):
+            self.observer(builder, layer, trigger(trigger_id, window, tick), ms)
+
+    def test_fragmented_decode_and_offsets(self):
+        records = [trigger(1, 65535, 32), packet(65535), trigger(2, 65536),
+                   heartbeat(65539), packet(65536)]
+        decoder = MixedStreamDecoder()
+        result = [r for byte in HEADER + b''.join(records) for r in decoder.feed(bytes([byte]))]
+        decoder.finish()
+        self.assertEqual([r.raw for r in result], records)
+        self.assertEqual([r.offset for r in result],
+                         [len(HEADER) + sum(map(len, records[:i])) for i in range(len(records))])
+        with self.assertRaisesRegex(FormatError, 'unknown_record_kind'):
+            list(decoder.feed(b'\x05\x00'))
+        broken = MixedStreamDecoder()
+        list(broken.feed(HEADER + records[0][:-1]))
+        with self.assertRaisesRegex(FormatError, 'truncated_mxcr_stream'):
+            broken.finish()
+
+    def test_ambiguous_wrap_is_audited(self):
+        audit = []
+        resolver = WindowResolver(self.policy, lambda reason, **row: audit.append((reason, row)))
+        resolver.push(read(heartbeat(1)))
+        resolver.push(read(packet(2)))
+        self.assertEqual(resolver.push(read(heartbeat(2 * 65536 + 4))), [])
+        self.assertEqual((audit[0][0], audit[0][1]['candidates']), ('window_unresolved', 3))
+        resolver.push(read(heartbeat(7)))
+        self.assertEqual(audit[-1][0], 'anchor_regression')
+
+    def test_late_before_and_after_publication_and_tick_invariance(self):
+        def run(tick):
+            audit = []
+            b = self.new_builder(audit)
+            initial = [65535 + layer for layer in range(6)]
+            self.pair(b, 1, initial, tick=tick)
+            self.pair(b, 2, [value + 2 for value in initial], ms=1, tick=tick)
+            self.assertEqual(list(b.ready(NS_MS)), [])
+            self.observer(b, 0, packet(65536), ms=2)
+            self.observer(b, 0, packet(65536), ms=2)
+            for i, value in enumerate(initial):
+                self.observer(b, i, heartbeat(value + 4), ms=3)
+            self.assertEqual(list(b.ready(4 * NS_MS)), [])
+            (doc, _), = b.ready(5 * NS_MS)
+            layer = doc['frame']['layers']['layer0']
+            self.assertEqual((layer['window_begin'], layer['window_end']), (65535, 65537))
+            (window,) = layer['windows']
+            self.assertEqual((window['absolute_window'], window['relative_window'],
+                              window['nominal_start_seconds']), (65536, 1, [2000, 40_000_000]))
+            self.assertEqual(len(window['late_hits']), 1)
+            self.observer(b, 0, packet(65536, ((0, 5),)), ms=6)
+            self.observer(b, 0, heartbeat(65542), ms=7)
+            self.assertEqual(audit[-1]['kind'], 'post_publication_data')
+            self.assertEqual(len(window['late_hits']), 1)
+            return doc, audit
+
+        self.assertEqual(run(0), run(0xffffffff))
+
+    def test_repeated_boundary_missing_id_timeout_and_tail(self):
+        b = self.builder
+        self.observer(b, 0, packet(4))
+        self.pair(b, 1, [5] * 6)
+        self.pair(b, 2, [5] * 6)
+        self.pair(b, 3, [5, 6, 6, 6, 6, 6])
+        (doc, _), = b.ready(30 * NS_MS)
+        self.assertEqual(doc['frame']['trigger_ids'], [2, 3])
+        self.assertEqual(doc['frame']['publication']['reason'], 'timeout')
+        self.assertEqual(doc['frame']['occupancy'], 'unknown')
+        self.assertIn('unchanged_boundary', doc['frame']['layers']['layer0']['issues'])
+        self.pair(b, 5, [9] * 6)
+        for i in range(1, 6):
+            self.observer(b, i, trigger(6, 10))
+        self.pair(b, 7, [11] * 6)
+        self.pair(b, 8, [12] * 6)
+        b.finish_inputs()
+        (doc, _), = b.ready(31 * NS_MS, eos=True)
+        self.assertEqual(doc['frame']['trigger_ids'], [7, 8])
+        self.assertEqual(doc['frame']['publication']['reason'], 'eos')
+        b.finish()
+        self.assertTrue({'trigger_id_gap', 'trigger_id_missing', 'pre_sync_window',
+                         'unclosed_final_tf'} <= {row['kind'] for row in self.audit})
+
+    def test_zero_occupancy_only_with_explicit_coverage(self):
+        b = self.builder
+        self.pair(b, 1, [0] * 6)
+        for layer in range(6):
+            for tile in range(12):
+                self.observer(b, layer, packet(0, (), tile))
+        self.pair(b, 2, [1] * 6)
+        for layer in range(6):
+            self.observer(b, layer, heartbeat(3))
+        (doc, _), = b.ready(5 * NS_MS)
+        self.assertEqual(doc['frame']['occupancy'], 'empty')
