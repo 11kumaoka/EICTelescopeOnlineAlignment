@@ -243,3 +243,58 @@ until test -f "$r/builder/ready.json"; do kill -0 "$builder" || exit 1; sleep 0.
 python3 -B -m mosaixReplayer.mxcr_filesink send "$sender_cfg" --end-marker
 wait "$builder" && wait "$eic"
 ```
+
+## Measured six-plane regression (2026-12-17 19:32:54)
+
+Read each original file from its header through Trigger 1001 inclusive.
+Advance one Trigger at a time per layer using a logical clock and zero
+grace duration, retaining the standard progress requirement and buffer
+limits. This checks record ownership without testing real-time pacing.
+The first 999 TFs published with progress, the last at EOS. Trigger 1001
+also opens an unclosed interval which is audited and never published.
+All 36 HEARTBEAT and 40,108 READOUT_STATUS observations were logged and
+all status windows resolved. No start-window conflict was reported.
+
+| Plane | Excluded DATA | First Window | DATA in = out | Pixels in = out |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 1,460,352 | 121696 | 144,000 | 6,340 |
+| 1 | 1,337,160 | 121560 | 132,000 | 745 |
+| 2 | 1,457,052 | 121421 | 144,000 | 7,480 |
+| 3 | 1,461,156 | 121763 | 144,000 | 1,369 |
+| 4 | 1,338,755 | 121705 | 132,000 | 2,065 |
+| 5 | 1,216,130 | 121613 | 120,000 | 29,270 |
+| Total | 8,270,605 | | 816,000 | 47,269 |
+
+The independent input count uses Window16 displacement from Trigger 1.
+Each layer spans 12,000 windows, well within one modulus. Require one
+packet per configured GTA per window, including empty packets. Compare
+packet and pixel counts by plane and window before projecting to MXTF,
+which carries hits only. The intermediate frames.jsonl is sender input.
+The C++ sender serializes each TF as MXTF and waits for its ZeroMQ ACK.
+EICrecon reads the 50 µs windows with validation run number 42.
+The identity GTA mapping and repository geometry are provisional.
+Reconstruction checks cover RawHit cell ID, charge and time, RecHit
+position finiteness and the association to the corresponding RawHit.
+With `MosaixSplitting:reconstructOnly=1` and `mosaix_audit:check_rec_hits=1`,
+the receiver confirmed EOS sequence 1,000 and processed 1,000 Timeslices,
+47,269 RawHits and 47,269 RecHits. The parent-only mode leaves PhysicsEvent
+unfolding disabled for this check. This does not calibrate the physical
+plane mapping or alignment.
+
+To reproduce with a new output directory and a read-only capture mount:
+
+```bash
+d=build/measured
+bash environment/run.sh cmake -S localDetEICrecon/experimental/telescope -B "$d" \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DTELESCOPE_BUILD_STREAMING_SERIALIZATION=ON -DTELESCOPE_BUILD_ZMQ_TRANSPORT=ON \
+  -DTELESCOPE_BUILD_ZMQ_EVENT_SOURCE=ON -DTELESCOPE_BUILD_MOSAIX_SPLITTING=ON
+bash environment/run.sh cmake --build "$d" -j3 --target TelescopeStreaming \
+  MosaixParentAudit MosaixSplitting MosaixMxtfSender
+r=$(mktemp -d result/measured.XXXXXX)
+docker run --rm --platform linux/amd64 -v "$PWD:/work" \
+  -v "$HOME/Downloads/MOSAIX_20261217_193254:/capture:ro" -w /work/result/.environment \
+  eicweb/eic_xl@sha256:67c914295a92396040c3051360d70786df9c1ee8458264ad0b83cd1a8ccf3d05 \
+  bash -lc 'cd /work && python3 -B -m validation.check_measured_mxtf --source /capture --build "$1" --output "$2"' \
+  testbench "$d" "$r/data"
+```

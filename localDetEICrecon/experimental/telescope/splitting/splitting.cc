@@ -100,6 +100,13 @@ extern "C" void InitPlugin(JApplication* app) {
   bool splitTimeframes=true;
   app->SetDefaultParameter("mosaix_split_timeframes",splitTimeframes,
                            "Enable MOSAIX timeslice to physics event splitting");
+  bool reconstructOnly = false;
+  app->SetDefaultParameter("MosaixSplitting:reconstructOnly", reconstructOnly,
+                           "Register parent hit reconstruction without unfolding PhysicsEvents");
+  if (reconstructOnly) {
+    app->Add(new MosaixHitReconstructionGenerator(app));
+    return;
+  }
   if(!splitTimeframes) return;
 
   bool eventAlignment = false;

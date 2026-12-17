@@ -2,6 +2,8 @@
 #include "MosaixTimeframeInfo.h"
 #include "../alignment/AlignmentContextFactory.h"
 #include <chrono>
+#include <cmath>
+#include <edm4eic/TrackerHitCollection.h>
 #include <mutex>
 #include <JANA/JApplication.h>
 #include <JANA/JEvent.h>
@@ -16,8 +18,10 @@
 namespace {
 class MosaixParentAudit final : public JEventProcessor {
   std::ofstream output, timing;
+  const bool checkRecHits;
 public:
-  MosaixParentAudit(const std::string& path, const std::string& timingPath) {
+  MosaixParentAudit(const std::string& path, const std::string& timingPath, bool check)
+      : checkRecHits(check) {
     SetLevel(JEventLevel::Timeslice);
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output.open(path, std::ios::out | std::ios::app);
@@ -75,6 +79,21 @@ public:
         record.push_back({assignments.front()->sequence, assignments.front()->snapshot->version});
       }
     }
+    if (checkRecHits) {
+      const auto* rec = event->GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
+      if (rec->size() != hits->size())
+        throw std::runtime_error("MOSAIX RecHit count mismatch");
+      for (size_t i = 0; i < rec->size(); ++i) {
+        const auto hit = rec->at(i);
+        const auto raw = hit.getRawHit();
+        const auto pos = hit.getPosition();
+        if (!raw.isAvailable() || raw.getObjectID() != hits->at(i).getObjectID() ||
+            hit.getCellID() != raw.getCellID() || !std::isfinite(pos.x) ||
+            !std::isfinite(pos.y) || !std::isfinite(pos.z))
+          throw std::runtime_error("Invalid MOSAIX RecHit position or RawHit relation");
+      }
+      record.push_back({{"rec_hits", rec->size()}});
+    }
     std::lock_guard<std::mutex> lock(mutex);
     output << record.dump() << std::endl;
     if (timing.is_open())
@@ -91,5 +110,8 @@ extern "C" void InitPlugin(JApplication* app) {
   app->SetDefaultParameter("mosaix_audit:output", path, "Parent JEvent validation JSONL");
   if (path.empty()) throw std::runtime_error("set mosaix_audit:output");
   app->SetDefaultParameter("mosaix_audit:timing_output", timing, "Optional monotonic receive times");
-  app->Add(new MosaixParentAudit(path, timing));
+  bool checkRecHits = false;
+  app->SetDefaultParameter("mosaix_audit:check_rec_hits", checkRecHits,
+                           "Verify parent MosaixRecHits and their RawHit relations");
+  app->Add(new MosaixParentAudit(path, timing, checkRecHits));
 }
