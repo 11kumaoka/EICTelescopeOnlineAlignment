@@ -54,6 +54,20 @@ def solve_batch(receipt, job, labels, count, build, timeout):
         raise ValueError("Non-finite Mille fit")
     expected = np.linalg.solve(normal, rhs)
 
+    fitted, status, pede_seconds = run_pede(binary, before, job, labels, build, timeout,
+                                            {"receipt": str(receipt)})
+    if set(fitted) != set(labels) or not np.allclose([fitted[k] for k in labels], expected,
+                                                   rtol=1e-5, atol=2e-8):
+        raise ValueError("Pede differs from the batch's independent normal-equation calculation")
+    return {"status": "fitted", "parent_version": version, "batch_sequence": ordinal,
+            "parameters": fitted, "pede_status": status[0],
+            "holdout_validated": False, "applied": False,
+            "fit_started_unix_ns": started_ns, "fit_finished_unix_ns": time.time_ns(),
+            "pede_seconds": pede_seconds}
+
+
+def run_pede(binary, before, job, labels, build, timeout, provenance):
+    """Fit a checked Mille file in a fresh directory without applying any corrections."""
     # Pede's steering parser reads unquoted filenames, so use a job-local name.
     local = job / "mille.dat"
     shutil.copyfile(binary, local)
@@ -63,7 +77,7 @@ def solve_batch(receipt, job, labels, count, build, timeout):
         "Cfiles\nmille.dat\n\nentries 5\nmethod inversion 3 0.001\n\nParameter\n"
         + "".join(f"{label} 0.0 1.0\n" for label in labels) + "\nprintcounts\nend\n")
     command = [str(prefix() / "bin/pede"), "pede.txt"]
-    write_json(job / "command.json", {"argv": command, "receipt": str(receipt), "mille_sha256": before})
+    write_json(job / "command.json", {"argv": command, **provenance, "mille_sha256": before})
     env = environment(build)
     env.setdefault("OMP_NUM_THREADS", "1")
     with (job / "stdout.log").open("x") as log:
@@ -85,14 +99,7 @@ def solve_batch(receipt, job, labels, count, build, timeout):
     if not status or status[0] not in {"0", "1"} or digest(local) != before:
         raise ValueError("Pede failed or Mille binary changed")
     fitted = read_pede(job / "millepede.res")
-    if set(fitted) != set(labels) or not np.allclose([fitted[k] for k in labels], expected,
-                                                   rtol=1e-5, atol=2e-8):
-        raise ValueError("Pede differs from the batch's independent normal-equation calculation")
-    return {"status": "fitted", "parent_version": version, "batch_sequence": ordinal,
-            "parameters": fitted, "pede_status": status[0],
-            "holdout_validated": False, "applied": False,
-            "fit_started_unix_ns": started_ns, "fit_finished_unix_ns": time.time_ns(),
-            "pede_seconds": pede_seconds}
+    return fitted, status, pede_seconds
 
 
 def active_state(mailbox):
