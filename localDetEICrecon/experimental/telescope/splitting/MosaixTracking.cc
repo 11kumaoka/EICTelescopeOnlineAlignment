@@ -44,6 +44,15 @@ public:
     const auto* frame = event->GetSingle<podio::Frame>();
     const auto metadata = nlohmann::json::parse(
         frame->getParameter<std::string>("MosaixPhysicsEvent").value());
+    if (metadata.contains("alignmentVersion")) {
+      const auto* context = event->GetSingle<telescope::EventAlignmentContext>("TelescopeAlignment");
+      const auto* snapshot =
+          context->geometry.maybeGet<telescope::GeometryAlignmentService::SnapshotPtr>();
+      if (!snapshot || !*snapshot || (*snapshot)->version != context->version ||
+          metadata.at("alignmentVersion") != context->version ||
+          metadata.at("inputSequence") != context->sequence)
+        throw std::runtime_error("MOSAIX tracking did not receive the parent alignment context");
+    }
     const auto* measurements = event->GetCollection<edm4eic::Measurement2D>("MosaixMeasurements");
     const auto* hits = event->GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
     if (measurements->size() != hits->size())

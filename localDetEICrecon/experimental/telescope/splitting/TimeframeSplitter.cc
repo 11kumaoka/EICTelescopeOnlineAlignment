@@ -1,6 +1,7 @@
 #include "TimeframeSplitter.h"
 #include "MosaixCandidatePaths.h"
 #include "MosaixTimeframeInfo.h"
+#include "../alignment/AlignmentContextFactory.h"
 
 #include <JANA/JEvent.h>
 #include <JANA/Utils/JTypeInfo.h>
@@ -176,6 +177,18 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
     metadata["boardHz"] = tf->boardHz;
     metadata["tfStart"] = tf->start;
     metadata["tfEnd"] = tf->end;
+  }
+  using Assignment = ::telescope::GeometryAlignmentService::Assignment;
+  const auto alignments = parent.Get<Assignment>(::telescope::kMosaixAlignmentAssignment, false);
+  if (!alignments.empty()) {
+    if (alignments.size() != 1 || !alignments.front()->snapshot ||
+        alignments.front()->sequence != tf->index)
+      throw std::runtime_error("MOSAIX parent alignment identity mismatch");
+    auto assignment = std::make_unique<Assignment>(*alignments.front());
+    metadata["alignmentVersion"] = assignment->snapshot->version;
+    metadata["inputSequence"] = assignment->sequence;
+    child.Insert(assignment.get());
+    assignment.release();
   }
   frame->putParameter("MosaixPhysicsEvent", metadata.dump());
   child.Insert(frame.get());

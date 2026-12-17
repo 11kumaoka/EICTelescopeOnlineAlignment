@@ -40,7 +40,8 @@ inline std::string alignmentFileDigest(const std::string& path) {
   return digest;
 }
 
-inline nlohmann::json runAlignmentIdentity(JApplication& app) {
+inline nlohmann::json runAlignmentIdentity(JApplication& app,
+                                           const std::string& configParameter = "TelescopeMille:config") {
   auto& parameters = *app.GetJParameterManager();
   const auto xml = parameters.GetParameterValue<std::vector<std::string>>("dd4hep:xml_files");
   if (xml.size() != 1) {
@@ -48,7 +49,7 @@ inline nlohmann::json runAlignmentIdentity(JApplication& app) {
   }
   return {{"base_geometry_sha256", alignmentFileDigest(xml.front())},
           {"alignment_config_sha256", alignmentFileDigest(
-              parameters.GetParameterValue<std::string>("TelescopeMille:config"))}};
+              parameters.GetParameterValue<std::string>(configParameter))}};
 }
 
 } // namespace telescope

@@ -1,21 +1,27 @@
 // MOSAIX-specific plugin; separate from the existing SVT tracking plugin.
 #include "TimeframeSplitter.h"
 #include "MosaixSeed_factory.h"
+#include "../alignment/AlignmentContextFactory.h"
 #include <JANA/JApplication.h>
 #include <JANA/JFactoryGenerator.h>
 #include <algorithms/tracking/TrackerHitReconstruction.h>
+#include <algorithms/tracking/ActsGeometryProvider.h>
+#include <DD4hep/VolumeManager.h>
 #include <extensions/jana/JOmniFactory.h>
 #include <extensions/jana/JOmniFactoryGeneratorT.h>
 #include <services/algorithms_init/AlgorithmsInit_service.h>
+#include <services/geometry/acts/ACTSGeo_service.h>
 #include <services/geometry/dd4hep/DD4hep_service.h>
 #include <memory>
 #include <mutex>
 
 namespace {
 using Algorithm = eicrecon::TrackerHitReconstruction;
+using AlignmentAssignment = telescope::GeometryAlignmentService::Assignment;
 class MosaixHitReconstructionFactory
     : public JOmniFactory<MosaixHitReconstructionFactory, eicrecon::TrackerHitReconstructionConfig> {
   PodioInput<edm4eic::RawTrackerHit> m_rawTrackerHits_inCol{this};
+  Input<AlignmentAssignment, true> m_alignment{this};
   PodioOutput<edm4eic::TrackerHit> m_trackerHits_outCol{this};
   Service<DD4hep_service> m_geoSvc{this};
   Service<AlgorithmsInit_service> m_algorithmsInit{this};
@@ -35,7 +41,33 @@ public:
     // The pinned DD4hep converter uses the shared TGeo navigator during
     // position lookup. Concurrent Timeslices must keep that lookup intact.
     std::lock_guard lock(s_geometryMutex);
-    m_algorithm->process({m_rawTrackerHits_inCol()}, {m_trackerHits_outCol().get()});
+    if (m_alignment().empty()) {
+      m_algorithm->process({m_rawTrackerHits_inCol()}, {m_trackerHits_outCol().get()});
+      return;
+    }
+    if (m_alignment().size() != 1) throw std::runtime_error("Expected one MOSAIX alignment assignment");
+    const auto& assignment = *m_alignment().front();
+    const auto alignedContext = telescope::alignmentContext(assignment);
+    const auto provider = GetApplication()->GetService<ACTSGeo_service>()->actsGeoProvider();
+    const auto& nominalContext = provider->getActsGeometryContext();
+    const auto converter = algorithms::GeoSvc::instance().cellIDPositionConverter();
+    edm4eic::TrackerHitCollection nominal;
+    m_algorithm->process({m_rawTrackerHits_inCol()}, {&nominal});
+    for (const auto hit : nominal) {
+      const auto* volume = converter->findContext(hit.getCellID());
+      if (!volume) throw std::runtime_error("MOSAIX hit has no DD4hep volume");
+      auto output = hit.clone();
+      if (assignment.snapshot->correction.contains(volume->identifier)) {
+        const auto* surface = provider->surfaceMap().at(volume->identifier);
+        const auto p = hit.getPosition();
+        const Acts::Vector3 point(p.x, p.y, p.z);
+        const Acts::Vector3 aligned = surface->localToGlobalTransform(alignedContext) *
+                                     (surface->localToGlobalTransform(nominalContext).inverse() * point);
+        output.setPosition({static_cast<float>(aligned.x()), static_cast<float>(aligned.y()),
+                            static_cast<float>(aligned.z())});
+      }
+      m_trackerHits_outCol()->push_back(output);
+    }
   }
 };
 
@@ -53,7 +85,8 @@ public:
     factory->SetFactoryName(JTypeInfo::demangle<Factory>());
     factory->SetLevel(JEventLevel::Timeslice);
     factory->config().timeResolution = 50000.f;
-    factory->PreInit("MosaixHitReconstruction", {"MosaixRawHits"}, {"MosaixRecHits"});
+    factory->PreInit("MosaixHitReconstruction",
+                     {"MosaixRawHits", telescope::kMosaixAlignmentAssignment}, {"MosaixRecHits"});
     factorySet->Add(factory.release());
   }
 
@@ -68,6 +101,13 @@ extern "C" void InitPlugin(JApplication* app) {
   app->SetDefaultParameter("mosaix_split_timeframes",splitTimeframes,
                            "Enable MOSAIX timeslice to physics event splitting");
   if(!splitTimeframes) return;
+
+  bool eventAlignment = false;
+  app->SetDefaultParameter("MosaixSplitting:eventAlignment", eventAlignment,
+                           "Enable MOSAIX Timeslice alignment assignments at the input source");
+  std::string alignmentConfig;
+  app->SetDefaultParameter("MosaixSplitting:alignmentConfig", alignmentConfig,
+                           "MOSAIX configuration file hashed into the live alignment identity");
 
   // RecHit is made at the parent Timeslice level, like EICrecon's detectors.
   app->Add(new MosaixHitReconstructionGenerator(app));

@@ -237,3 +237,34 @@ remain available. The fixed fixture resolved five CKF tracks to four at
 both thread counts. For the child with two fits, the lower-χ² fit survived.
 The solver operates within a child; overlaps across PhysicsEvents and
 across TF boundaries still require a study.
+
+### Online Alignment input
+
+Use the patched ACTS geometry provider from the
+[Online Alignment build instructions](ONLINE_ALIGNMENT_CHECKPOINT.md#実-eicrecon-への接続).
+Enable `MosaixSplitting:eventAlignment` and configure the source with an
+ordered correction plan or an alignment mailbox. A mailbox run also uses
+`MosaixSplitting:alignmentConfig` for the configuration digest. The
+receiver checks the run and configuration identity before accepting a
+candidate. Each TF gets its snapshot in input sequence order. RecHit
+reconstruction uses that snapshot before candidate finding. Every child
+inherits the same snapshot for measurement conversion and CKF and records
+the input sequence and alignment version.
+
+Use a new output directory for either fixed-runtime check:
+
+```bash
+r=$(mktemp -d result/mosaix-alignment.XXXXXX)
+bash environment/run.sh python3 -B -m validation.check_mosaix_children \
+  --acts --aligned-provider "$provider" --output "$r/ordered"
+bash environment/run.sh python3 -B -m validation.check_mosaix_children \
+  --acts --aligned-provider "$provider" --mailbox --output "$r/mailbox"
+```
+
+The ordered test changes one tile by +0.005 mm in global Y from TF 2.
+The mailbox test publishes a fixture candidate before the first DATA. The
+checks compare the corrected RecHit positions, child metadata, active
+receipt and ACTS context at one and four threads. The mailbox test uses an
+externally supplied correction. A MOSAIX Mille/Pede profile, derivative
+closure and automated candidate validation still need their own detector
+validation.

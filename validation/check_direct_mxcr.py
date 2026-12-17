@@ -243,7 +243,7 @@ def endpoints():
 
 
 def run(export, output, build, *, speed=1, chunk_size=65536, threads=1,
-        extra_plugins=(), extra_parameters=(), audit_parent=True):
+        extra_plugins=(), extra_parameters=(), audit_parent=True, eicrecon_env=None, on_ready=None):
     output = output.resolve()
     output.mkdir()
     build = build.resolve()
@@ -265,9 +265,9 @@ def run(export, output, build, *, speed=1, chunk_size=65536, threads=1,
         env = os.environ | {'JANA_PLUGIN_PATH': f'{build}:{os.environ.get("JANA_PLUGIN_PATH", "")}'}
         processes = []
 
-        def launch(command, name):
+        def launch(command, name, process_env=env):
             log = stack.enter_context((output / f'{name}.log').open('x'))
-            process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(command, env=process_env, stdout=log, stderr=subprocess.STDOUT)
             processes.append(process)
             return process
 
@@ -285,8 +285,10 @@ def run(export, output, build, *, speed=1, chunk_size=65536, threads=1,
                                '-Ptelescope_zmq_source:run_id=direct-mxcr',
                                f'-Ptelescope_zmq_source:ready_file={output / "ready.json"}',
                                f'-Ptelescope_zmq_source:eos_file={output / "eos.json"}',
-                               f'mosaix-tf-ack:{downstream}'], 'eicrecon')
+                               f'mosaix-tf-ack:{downstream}'], 'eicrecon', env | (eicrecon_env or {}))
             wait_ready(output / 'ready.json', eicrecon)
+            if on_ready:
+                on_ready()
             builder = launch([sys.executable, '-B', '-m', 'mosaixReplayer.direct_mxcr_zmq',
                               '--input-config', str(input_config), '--output-dir', str(builder_log),
                               '--etfb-sender', str(build / 'streaming_zeromq/MosaixTimeframeSender'),
@@ -319,7 +321,7 @@ def run(export, output, build, *, speed=1, chunk_size=65536, threads=1,
     if not audit_parent:
         if eos['data_messages_emitted'] != summary['frames']:
             raise ValueError('Wrong EICrecon EOS count')
-        return summary
+        return summary | {'seconds_through_eicrecon_exit': (exit_ns - summary['first_receive_ns']) / 1e9}
     count, hits = verify_parents(builder_log / 'parents.jsonl', output / 'events.jsonl', sources)
     if eos['data_messages_emitted'] != count or count != summary['frames']:
         raise ValueError('Wrong EICrecon EOS count')

@@ -51,7 +51,7 @@ if(TELESCOPE_BUILD_MOSAIX_SPLITTING)
   target_compile_definitions(MosaixSplitting PRIVATE USE_MODERN_PODIO_GLUE=1)
   target_link_libraries(MosaixSplitting PRIVATE MosaixTrackCandidateFinder
     EICrecon::algorithms_tracking_library JANA::jana2_shared_lib
-    DD4hep::DDCore DD4hep::DDRec EDM4EIC::edm4eic EDM4HEP::edm4hep
+    DD4hep::DDCore DD4hep::DDRec Acts::Core Acts::PluginDD4hep EDM4EIC::edm4eic EDM4HEP::edm4hep
     podio::podio algorithms::core nlohmann_json::nlohmann_json)
   add_library(MosaixChildAudit SHARED tools/MosaixChildAudit.cc)
   set_target_properties(MosaixChildAudit PROPERTIES PREFIX "")

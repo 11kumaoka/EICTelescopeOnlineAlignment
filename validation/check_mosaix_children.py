@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 
 from geometry.mosaix import Geometry
-from geometry.mosaix.cellid import decode
+from geometry.mosaix.cellid import decode, encode
 from mosaixReplayer.mxcr import HEARTBEAT_HEADER, TRIGGER_HEADER
 from mosaixReplayer.mxcr_export import data_record, header
 from research_common import digest, write_json
@@ -54,7 +54,7 @@ def write_fixture(directory):
     write_json(directory / 'manifest.json', dict(sources=sources))
 
 
-def verify(output, parents, geometry):
+def verify(output, parents, geometry, alignment_start):
     children = sorted((json.loads(line) for line in (output / 'children.jsonl').read_text().splitlines()),
                       key=lambda event: (event['tfID'], event['eventID']))
     expected = [(1, 0, 6, 6), (2, 0, 6, 6), (2, 1, 6, 6), (3, 0, 3, 3), (4, 0, 6, 7)]
@@ -65,6 +65,10 @@ def verify(output, parents, geometry):
         raise ValueError('Wrong PhysicsEvent numbering')
     for event in children:
         tf = event['tfID']
+        shifted = alignment_start is not None and tf >= alignment_start
+        if (alignment_start is not None
+                and (event.get('alignmentVersion'), event.get('inputSequence')) != (int(shifted), tf)):
+            raise ValueError('Child did not inherit the alignment snapshot from its parent')
         if (event['run'], event['timeBasis'], event['triggerIds'], event['tfComplete']) != (
                 42, 'nominal_window', [tf + 1, tf + 2], False):
             raise ValueError('Changed parent identity or time basis')
@@ -85,6 +89,9 @@ def verify(output, parents, geometry):
                     or layer != hit['layer'] or (x, z) not in pixels(tf, layer)):
                 raise ValueError('Wrong parent hit association')
             expected_position = geometry.pixel_global(layer, tile, x, z)
+            if shifted and (layer, tile) == (4, 0):
+                gx, gy, gz = expected_position
+                expected_position = gx, gy + 0.005, gz
             if any(not isclose(a, b, abs_tol=0.002)
                    for a, b in zip(rec['positionMM'], expected_position, strict=True)):
                 raise ValueError(f'Wrong reconstructed global position: {rec}, {expected_position}')
@@ -123,19 +130,41 @@ def verify_tracking(output, children):
     return sum(len(record['resolvedTracks']) for record in records)
 
 
+def publish_correction(mailbox, compact, config):
+    expected = dict(base_geometry_sha256=digest(compact), alignment_config_sha256=digest(config))
+    active = json.loads((mailbox / 'active.json').read_text())
+    if active['identity'] != expected or active['version'] != 0:
+        raise ValueError('Wrong initial MOSAIX alignment identity')
+    candidate = mailbox / 'fixture.tmp'
+    write_json(candidate, dict(schema='telescope-validated-alignment-v1', validated=True,
+                              run_id=active['run_id'], parent_version=0, identity=expected,
+                              corrections=[dict(volume_id=encode(4, 0, 0, 0),
+                                                translation_mm=[0, 0.005, 0],
+                                                rotation_vector_rad=[0, 0, 0])]))
+    candidate.rename(mailbox / 'parent-0.json')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--build', type=Path, default=Path('build/mosaix-splitting'))
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--acts', action='store_true', help='Also load and check MosaixTracking')
+    parser.add_argument('--aligned-provider', type=Path,
+                        help='Patched libalgorithms_tracking.so for the alignment boundary check')
+    parser.add_argument('--mailbox', action='store_true', help='Use a fixture candidate in the live mailbox')
     args = parser.parse_args()
+    if args.aligned_provider and not args.acts:
+        parser.error('--aligned-provider requires --acts')
+    if args.mailbox and not args.aligned_provider:
+        parser.error('--mailbox requires --aligned-provider')
     output = args.output.resolve()
     output.mkdir()
     geometry = Geometry()
     compact = output / 'mosaix.xml'
     geometry.write_xml(compact, acts_metadata=args.acts)
+    eic_env = {}
     if args.acts:
-        os.environ['LD_LIBRARY_PATH'] = f'{args.build.resolve()}:{os.environ.get("LD_LIBRARY_PATH", "")}'
+        eic_env['LD_LIBRARY_PATH'] = f'{args.build.resolve()}:{os.environ.get("LD_LIBRARY_PATH", "")}'
     export = output / 'export'
     write_fixture(export)
     parent_output = output / 'parents-only'
@@ -143,6 +172,12 @@ def main():
     parents = [json.loads(line) for line in (parent_output / 'events.jsonl').read_text().splitlines()]
     if len(parents) != 5 or parents[0][4]:
         raise ValueError('Wrong parent count or missing empty parent')
+    if args.aligned_provider:
+        eic_env['LD_PRELOAD'] = str(args.aligned_provider.resolve(strict=True))
+    alignment_start = (0 if args.mailbox else 2) if args.aligned_provider else None
+    if args.mailbox:
+        alignment_config = output / 'alignment-fixture.json'
+        write_json(alignment_config, dict(detector='MOSAIX', scope='validated-candidate fixture'))
     baseline = None
     for threads in (1, 4):
         target = output / f'threads-{threads}'
@@ -154,9 +189,24 @@ def main():
             plugins.append('MosaixTracking')
             parameters.extend(['-Pacts:MaterialMap=',
                                f'-Pmosaix_tracking_audit:output={target / "tracks.jsonl"}'])
+        if args.aligned_provider:
+            parameters.append('-PMosaixSplitting:eventAlignment=1')
+            if args.mailbox:
+                mailbox = target / 'alignment-mailbox'
+                parameters.extend([f'-Ptelescope_zmq_source:alignment_mailbox={mailbox}',
+                                   f'-PMosaixSplitting:alignmentConfig={alignment_config}'])
+            else:
+                parameters.extend(['-Ptelescope_zmq_source:alignment_first_sequence=2',
+                                   f'-Ptelescope_zmq_source:alignment_volume={encode(4, 0, 0, 0)}',
+                                   '-Ptelescope_zmq_source:alignment_global_y_mm=0.005'])
         run(export, target, args.build, threads=threads, audit_parent=False,
-            extra_plugins=plugins, extra_parameters=parameters)
-        children = verify(target, parents, geometry)
+            extra_plugins=plugins, extra_parameters=parameters, eicrecon_env=eic_env,
+            on_ready=(lambda: publish_correction(mailbox, compact, alignment_config)) if args.mailbox else None)
+        if args.mailbox:
+            active = json.loads((mailbox / 'active.json').read_text())
+            if (active['version'], active['first_sequence']) != (1, 0):
+                raise ValueError('MOSAIX mailbox candidate was not activated')
+        children = verify(target, parents, geometry, alignment_start)
         # JANA can unfold ready parents in a different order across worker
         # counts. The TF ID and child ordinal are the stable identity.
         stable = [{key: value for key, value in child.items() if key != 'physicsEventNumber'}

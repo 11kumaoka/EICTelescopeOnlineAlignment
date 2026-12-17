@@ -7,6 +7,8 @@
 
 namespace telescope {
 
+inline constexpr char kMosaixAlignmentAssignment[] = "MosaixAlignmentAssignment";
+
 struct EventAlignmentContext {
   GeometryAlignmentService::Sequence sequence;
   GeometryAlignmentService::Version version;
