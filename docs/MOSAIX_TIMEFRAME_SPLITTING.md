@@ -1,4 +1,4 @@
-# MOSAIX Timeframe Splitting — first development checkpoint
+# MOSAIX Timeframe Splitting
 
 ## Scope and style
 
@@ -41,8 +41,8 @@ Timeslice parent (TelescopeStreaming)
         exact per-selected-hit window bounds and original parent hit indices,
         forward/backward/common hit identities and residual
       |
-  MosaixChildAudit now; ACTS seeding / track ambiguity resolution / Online
-  Alignment in the next integration stage
+  Optional MosaixSeeds -> ACTS CKF -> resolved ACTS tracks
+  Optional alignment snapshot inherited from the Timeslice
 ```
 
 Empty/no-candidate parents yield no child. The parent's TF identity is
@@ -165,7 +165,8 @@ cmake -S localDetEICrecon/experimental/telescope -B build/mosaix-splitting \
   -DTELESCOPE_BUILD_ZMQ_EVENT_SOURCE=ON \
   -DTELESCOPE_BUILD_MOSAIX_SPLITTING=ON
 cmake --build build/mosaix-splitting -j4 --target TelescopeStreaming \
-  MosaixTimeframeSender MosaixSplitting MosaixChildAudit MosaixTrackCandidateFinderTest
+  MosaixTimeframeSender MosaixParentAudit MosaixSplitting MosaixChildAudit \
+  MosaixTracking MosaixTrackCandidateFinderTest
 ctest --test-dir build/mosaix-splitting -R MosaixTrackCandidateFinderTest --output-on-failure
 '
 ```
@@ -178,8 +179,8 @@ bash environment/run.sh python3 -B -m validation.check_mosaix_children \
   --build build/mosaix-splitting --output "$r/check"
 ```
 
-Include `MosaixParentAudit` in the build above. The fixture runs the direct
-MXCR Replayer, TF Builder and acknowledged ETFB sender. It audits parents
+The fixture runs the direct MXCR Replayer, TF Builder and acknowledged
+ETFB sender. It audits parents
 in a dedicated EICrecon pass, then audits the child flow at one and four
 threads. On the pinned JANA version the standalone parent audit is kept out
 of the folding topology. The child checks cover zero children from an empty
@@ -268,3 +269,41 @@ receipt and ACTS context at one and four threads. The mailbox test uses an
 externally supplied correction. A MOSAIX Mille/Pede profile, derivative
 closure and automated candidate validation still need their own detector
 validation.
+
+### Simulation identification evaluation
+
+The evaluation replays mixed MXCR and observes the unfolded PhysicsEvents.
+After replay, it joins each child's absolute Window number and CellID to
+the response ROOT contributions. It checks the ROOT, timing and profile
+hashes against the mixed-export manifest. Truth is used only by the evaluator.
+
+A primary is eligible when it contributes to at least three distinct
+published layers in the same TF. A child matches a unique primary when
+that primary has the most supporting layers and contributes to at least
+three. Efficiency is the fraction of eligible primaries found; event
+purity is the fraction of children with a unique match. Duplicate rate is
+the number of excess matches to the same primary divided by the number
+of matched children. The report also includes mean hit purity and
+published versus emitted pixel counts.
+
+```bash
+bash environment/run.sh python3 -B -m validation.evaluate_mosaix_identification \
+  --response "$response_root" --timing "$timing_json" \
+  --profile mosaixReplayer/configs/mxcr_mixed_simulation.json \
+  --export "$mixed_export" --compact "$mosaix_compact" \
+  --threads 4 --output "$new_output"
+```
+
+| Geant4 / Readout fixture | Published TFs | Identified / eligible | Event purity | Duplicate rate | TF/s | PhysicsEvents/s |
+|---|---:|---:|---:|---:|---:|---:|
+| Saved sparse mixed export | 1,999 | 5 / 5 (100%) | 100% | 0% | 1,399 | 3.5 |
+| 16 injected particles per 600 µs TF | 59 | 372 / 411 (90.5%) | 100% | 0% | 101 | 638 |
+| 48 injected particles per 600 µs TF | 59 | 1,145 / 1,235 (92.7%) | 99.8% | 0% | 143 | 2,774 |
+
+The occupancy tests recompose the same 32 Geant4 transport events with
+the fixed-multiplicity arrival model, seed 12345 and entry reuse enabled.
+Each has 60 simulated intervals and 59 pairs of transmitted Trigger IDs.
+The rate covers paced MXCR reception through EICrecon exit, including
+the audit, and measures the unfolding path. The samples establish an
+initial baseline for this geometry and replay profile. The dense sample
+has two children without a unique primary match.
