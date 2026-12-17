@@ -112,6 +112,12 @@ encodeHeader(const Header &header) {
   return bytes;
 }
 
+bool isDataEncoding(PayloadEncoding encoding) {
+  return encoding == PayloadEncoding::telescopeFlatBuffer ||
+         encoding == PayloadEncoding::milleRecordFlatBuffer ||
+         encoding == PayloadEncoding::mosaixTimeframeFlatBuffer;
+}
+
 Header decodeHeader(const zmq::message_t &message) {
   if (message.size() != kTransportHeaderBytes) {
     fail("transport headerサイズが32 bytesではありません");
@@ -132,8 +138,7 @@ Header decodeHeader(const zmq::message_t &message) {
     fail("未対応のmessage kindです");
   }
   if (encoding != PayloadEncoding::none &&
-      encoding != PayloadEncoding::telescopeFlatBuffer &&
-      encoding != PayloadEncoding::milleRecordFlatBuffer) {
+      !isDataEncoding(encoding)) {
     fail("未対応のpayload encodingです");
   }
   return {
@@ -346,8 +351,7 @@ void TimeframeSender::sendPayload(std::span<const std::uint8_t> payload,
   if (m_impl->state != Impl::State::streaming) {
     fail("DATA送信の前にbeginStreamが必要です");
   }
-  if (encoding != PayloadEncoding::telescopeFlatBuffer &&
-      encoding != PayloadEncoding::milleRecordFlatBuffer) {
+  if (!isDataEncoding(encoding)) {
     fail("DATA payload encodingが無効です");
   }
   if (payload.empty()) {
@@ -597,9 +601,7 @@ ReceivedStreamMessage TimeframeReceiver::receiveNext() {
                 PayloadEncoding::none};
       }
 
-      if ((message.header.encoding != PayloadEncoding::telescopeFlatBuffer &&
-           message.header.encoding != PayloadEncoding::milleRecordFlatBuffer) ||
-          message.payload.empty()) {
+      if (!isDataEncoding(message.header.encoding) || message.payload.empty()) {
         fail("DATA messageのencodingまたはpayloadが不正です");
       }
       if (m_impl->expectedSequence ==

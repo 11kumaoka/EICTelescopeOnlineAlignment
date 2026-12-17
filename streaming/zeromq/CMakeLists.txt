@@ -34,6 +34,10 @@ target_include_directories(TelescopeZmqTransport PUBLIC
   ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(TelescopeZmqTransport PUBLIC cppzmq)
 
+add_library(MosaixZmqTransport STATIC src/MosaixZmqTransport.cc)
+target_link_libraries(MosaixZmqTransport PUBLIC
+  TelescopeZmqTransport MosaixTimeframeSerialization)
+
 add_executable(TelescopeZmqSender tools/TelescopeZmqSender.cc)
 target_link_libraries(TelescopeZmqSender PRIVATE
   TelescopeZmqTransport
@@ -47,6 +51,10 @@ target_link_libraries(TelescopeZmqReceiver PRIVATE
   podio::podioRootIO)
 
 if(BUILD_TESTING)
+  add_executable(MosaixZmqTransportTest tests/MosaixZmqTransportTest.cc)
+  target_link_libraries(MosaixZmqTransportTest PRIVATE MosaixZmqTransport)
+  add_test(NAME MosaixZmqTransportTest COMMAND MosaixZmqTransportTest)
+
   add_executable(TelescopeZmqTransportTest
     tests/TelescopeZmqTransportTest.cc)
   target_link_libraries(TelescopeZmqTransportTest PRIVATE

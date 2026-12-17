@@ -36,6 +36,7 @@ enum class PayloadEncoding : std::uint8_t {
   none = 0,
   telescopeFlatBuffer = 1,
   milleRecordFlatBuffer = 2,
+  mosaixTimeframeFlatBuffer = 3,
 };
 
 struct TransportOptions {
@@ -76,7 +77,7 @@ struct ReceivedStreamMessage {
 // for a validated receiver ACK after every DATA and EOS. A missing ACK causes
 // a bounded resend of the exact same request; the receiver re-ACKs and drops an
 // exact duplicate so DATA is returned only once. The transport treats payload
-// bytes as opaque; callers that label them as ETFB must validate them.
+// bytes as opaque; callers must validate their application format.
 class TimeframeSender {
 public:
   TimeframeSender(std::string_view connectEndpoint,
@@ -91,7 +92,7 @@ public:
   // selects unacknowledged v2 or receiver-acknowledged v3.
   void beginStream(std::uint64_t streamId);
   void sendTimeframe(std::span<const std::uint8_t> payload);
-  // Generic DATA entry point for non-timeframe FlatBuffers payloads. The
+  // Generic DATA entry point for explicitly encoded FlatBuffers. The
   // reliability and sequencing rules are identical to sendTimeframe().
   void sendPayload(std::span<const std::uint8_t> payload,
                    PayloadEncoding encoding);
