@@ -58,9 +58,11 @@ ConvertedMosaixTimeframe convertMosaixTimeframe(
         {source.layer, std::nullopt, {0, 0}, std::nullopt, false, false, nominal});
   }
   result.frame.put(std::move(hits), "MosaixRawHits");
-  const nlohmann::json audit = {
+  nlohmann::json audit = {
       {"schema", "mosaix-common-tf-v1"}, {"time_basis", "tf_relative_window"},
       {"timeframe_id", input.timeframeId}, {"integration_window_ps", options.integrationWindowPs}};
+  if (input.activeLayerMask != 0x3f)
+    audit["active_layer_mask"] = input.activeLayerMask;
   result.frame.putParameter("MosaixTimeframe", audit.dump());
   return result;
 }

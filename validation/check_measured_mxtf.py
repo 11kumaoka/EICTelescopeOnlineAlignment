@@ -149,6 +149,11 @@ def receive(directory, binaries, splitting):
             frame, event = json.loads(line), json.loads(row)
             if event[:4] != [index, RUN, 0, 1] or frame['timeframe_id'] != index:
                 raise ValueError(('identity', index))
+            mask = sum(1 << i for i in summary.get('active_layers', range(6)))
+            metadata = json.loads(event[5])
+            if (metadata['timeframe_id'] != index or metadata.get('active_layer_mask', 63) != mask
+                    or frame.get('active_layer_mask', 63) != mask):
+                raise ValueError(('MXTF identity or active layers', index))
             for hit, raw, timing in zip(frame['hits'], event[4], event[6], strict=True):
                 layer, tile, col, pixel_row, window = hit
                 if (raw != [encode(layer, tile, col, pixel_row), 1, window * WIDTH] or

@@ -13,6 +13,8 @@ table Timeframe {
   // Consumers must reject a missing ID.
   timeframe_id: ulong = null;
   hits: [Hit] (required);
+  // Bit i identifies participating plane i. Legacy streams have all six.
+  active_layer_mask: ubyte = 63;
 }
 
 root_type Timeframe;

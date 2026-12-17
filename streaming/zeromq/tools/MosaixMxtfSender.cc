@@ -19,6 +19,8 @@ T number(const nlohmann::json &value) {
 
 MosaixTimeframe parse(const nlohmann::json &doc) {
   MosaixTimeframe tf{number<std::uint64_t>(doc.at("timeframe_id")), {}};
+  if (doc.contains("active_layer_mask"))
+    tf.activeLayerMask = number<std::uint8_t>(doc.at("active_layer_mask"));
   const auto &hits = doc.at("hits");
   if (!hits.is_array()) throw std::runtime_error("expected MXTF hit array");
   tf.hits.reserve(hits.size());

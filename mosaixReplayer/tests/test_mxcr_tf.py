@@ -114,6 +114,7 @@ class DirectBuilderTests(unittest.TestCase):
         (parent, _), = b.ready(0, eos=True)
         self.assertEqual(list(parent['frame']['layers']), ['layer0', 'layer1', 'layer2', 'layer4'])
         self.assertEqual(project(parent, 50_000_000)['hits'], [[4, 0, 38, 5, 1]])
+        self.assertEqual(project(parent, 50_000_000)['active_layer_mask'], 0x17)
         del parent['frame']['active_layers']
         with self.assertRaises(ValueError):
             project(parent, 50_000_000)

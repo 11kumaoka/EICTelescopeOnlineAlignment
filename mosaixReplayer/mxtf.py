@@ -52,4 +52,7 @@ def project(parent, width_ps):
             for field in ('hits', 'late_hits'):
                 for hit in window[field]:
                     hits.append([layer, hit['tile'], hit['pixel_x'], hit['pixel_z'], index])
-    return dict(timeframe_id=frame['index'], hits=hits)
+    result = dict(timeframe_id=frame['index'], hits=hits)
+    if len(active) != 6:
+        result['active_layer_mask'] = sum(1 << layer for layer in active)
+    return result
