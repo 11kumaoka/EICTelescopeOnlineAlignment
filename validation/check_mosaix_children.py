@@ -32,7 +32,7 @@ def hit_window(layer, adjacent):
     return 2 + layer % 2 if adjacent else 2
 
 
-def write_fixture(directory, adjacent=False):
+def write_fixture(directory, adjacent=False, *, pixel_source=pixels):
     directory.mkdir()
     sources = []
     for layer in range(6):
@@ -50,10 +50,10 @@ def write_fixture(directory, adjacent=False):
                 start = 65500 + 11 * layer + 12 * tf
                 ps = tf * 600_000_000
                 put(ps, TRIGGER_HEADER.pack(2, start % 65536, tf + 1, start + 1, layer * 17))
-                if pixels(tf, layer):
+                addresses = pixel_source(tf, layer)
+                if addresses:
                     put(ps + 200_000_000, data_record(0, start + hit_window(layer, adjacent), tf,
-                                                     pixels(tf, layer),
-                                                     PROFILE, tag_offset=0))
+                                                     addresses, PROFILE, tag_offset=0))
             put(3_100_000_000, HEARTBEAT_HEADER.pack(3, 0, 6, start + 3))
         sources.append(dict(layer=layer, chip=name, file=path.name, index=index.name,
                             sha256=digest(path), index_sha256=digest(index)))
@@ -169,6 +169,21 @@ def verify_tracking(output, children):
                     or any(len(state['residualMM']) != 2 for state in states)
                     or not all(x is not None and isfinite(x) for x in values)):
                 raise ValueError(f'Invalid ACTS audit for TF {tf}: {track}')
+        selected = []
+        decisions = []
+        for track in resolved:
+            layers = [decode(child['recHits'][i]['cellID'])[0] for i in track['hitIndices']]
+            if track['outliers']:
+                decisions.append('outlier')
+            elif len(layers) != 6:
+                decisions.append('measurementCount')
+            elif len(set(layers)) != 6:
+                decisions.append('duplicateLayer')
+            else:
+                decisions.append('accepted')
+                selected.append(track)
+        if record['alignmentTracks'] != selected or record['alignmentDecisions'] != decisions:
+            raise ValueError(f'Incorrect alignment selection or changed ACTS state: {record}')
         if tf == 3:
             if tracks or resolved:
                 raise ValueError('Three-layer candidate passed the four-measurement CKF cut')
