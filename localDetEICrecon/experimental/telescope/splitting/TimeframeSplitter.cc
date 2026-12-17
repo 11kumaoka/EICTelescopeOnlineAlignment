@@ -43,11 +43,26 @@ struct WindowTime {
 };
 
 WindowTime windowTime(const Info::Hit& window, const Info& tf, double fallback) {
-  if (window.nominal) {
+  if (tf.timeBasis != Info::TimeBasis::BoardTicks) {
+    if (!window.nominal || !window.nominal->durationSeconds.numerator ||
+        !window.nominal->durationSeconds.denominator ||
+        (tf.timeBasis == Info::TimeBasis::DirectNominalWindow) !=
+            window.nominal->absoluteWindow.has_value())
+      throw std::runtime_error("invalid MOSAIX nominal window");
     return {nominalNs(window.nominal->startSeconds), nominalNs(window.nominal->durationSeconds)};
   }
+  if (window.nominal) throw std::runtime_error("unexpected MOSAIX nominal window");
   const auto start = relativeNs(window.start, tf);
   return {start, window.end ? relativeNs(*window.end, tf) - start : fallback};
+}
+
+const char* timeBasisName(Info::TimeBasis basis) {
+  switch (basis) {
+  case Info::TimeBasis::BoardTicks: return "board_ticks";
+  case Info::TimeBasis::DirectNominalWindow: return "nominal_window";
+  case Info::TimeBasis::TfRelativeWindow: return "tf_relative_window";
+  }
+  throw std::runtime_error("unknown MOSAIX time basis");
 }
 size_t rawIndex(const edm4eic::TrackerHit& hit,const edm4eic::RawTrackerHitCollection& raws) {
   const auto raw=hit.getRawHit();
@@ -93,7 +108,8 @@ void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
     m_rawHitIndices.push_back(idx);
     const auto& window=tf->hits.at(idx);
     if(window.late && !m_includeLateHits()) continue;
-    if(!window.nominal && (!window.closed || !window.end) && !m_includeIncompleteWindows())
+    if(tf->timeBasis == Info::TimeBasis::BoardTicks &&
+       (!window.closed || !window.end) && !m_includeIncompleteWindows())
       continue;
     const auto time = windowTime(window, *tf, cfg.timeResolution_MOSAIX);
     const auto p=rec.getPosition();
@@ -145,17 +161,19 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
     rec.setTimeError(static_cast<float>(time.width));
     m_trackerHits_outCol()->push_back(rec);
     hitMetadata.push_back({{"parentRecHitIndex",hitId},{"parentRawHitIndex",rawId},
-      {"layer",window.layer},{"sequence",window.sequence},
+      {"layer",window.layer},{"sequence",window.sequence ? Json(*window.sequence) : Json(nullptr)},
       {"windowStart",window.nominal ? Json(nullptr) : rational(window.start)},
       {"windowEnd",window.end ? rational(*window.end) : Json(nullptr)},
       {"closed",window.closed},{"late",window.late}});
     if (window.nominal) {
       const auto& nominal = *window.nominal;
       hitMetadata.back()["nominalWindow"] = {
-        {"absoluteWindow", nominal.absoluteWindow}, {"relativeWindow", nominal.relativeWindow},
+        {"relativeWindow", nominal.relativeWindow},
         {"startSeconds", rational(nominal.startSeconds)},
         {"durationSeconds", rational(nominal.durationSeconds)}
       };
+      if (nominal.absoluteWindow)
+        hitMetadata.back()["nominalWindow"]["absoluteWindow"] = *nominal.absoluteWindow;
     }
   }
 
@@ -165,18 +183,21 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
   Json metadata{
     {"schema","mosaix-physics-event-v1"},{"tfID",tf->index},{"eventID",child_idx},
     {"run",header->at(0).getRunNumber()},{"physicsEventNumber",child.GetEventNumber()},
-    {"timeBasis",tf->triggerIds ? "nominal_window" : "board_ticks"},
+    {"timeBasis",timeBasisName(tf->timeBasis)},
     {"tfComplete",tf->complete},
     {"forwardHitIds",candidate.forwardHitIds},{"backwardHitIds",candidate.backwardHitIds},
     {"commonHitIds",candidate.commonHitIds},{"nLayers",candidate.nLayers},
     {"residualMM",candidate.residual},{"hits",std::move(hitMetadata)}
   };
-  if (tf->triggerIds) {
+  if (tf->timeBasis == Info::TimeBasis::DirectNominalWindow) {
+    if (!tf->triggerIds) throw std::runtime_error("missing direct MXCR trigger IDs");
     metadata["triggerIds"] = *tf->triggerIds;
-  } else {
+  } else if (tf->timeBasis == Info::TimeBasis::BoardTicks) {
     metadata["boardHz"] = tf->boardHz;
     metadata["tfStart"] = tf->start;
     metadata["tfEnd"] = tf->end;
+  } else if (tf->triggerIds) {
+    throw std::runtime_error("unexpected MXTF trigger IDs");
   }
   using Assignment = ::telescope::GeometryAlignmentService::Assignment;
   const auto alignments = parent.Get<Assignment>(::telescope::kMosaixAlignmentAssignment, false);

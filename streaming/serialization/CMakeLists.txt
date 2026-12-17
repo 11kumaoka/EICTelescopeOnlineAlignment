@@ -47,6 +47,13 @@ target_link_libraries(TelescopeTimeframeSerialization
     EDM4HEP::edm4hep
   PRIVATE nlohmann_json::nlohmann_json)
 
+add_library(MosaixTimeframeConversion STATIC src/MosaixTimeframeConversion.cc)
+set_target_properties(MosaixTimeframeConversion PROPERTIES POSITION_INDEPENDENT_CODE ON)
+target_include_directories(MosaixTimeframeConversion PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(MosaixTimeframeConversion
+  PUBLIC MosaixTimeframeSerialization podio::podio EDM4EIC::edm4eic EDM4HEP::edm4hep
+  PRIVATE nlohmann_json::nlohmann_json)
+
 add_executable(TelescopeFrameRoundTrip tools/TelescopeFrameRoundTrip.cc)
 target_link_libraries(TelescopeFrameRoundTrip PRIVATE
   TelescopeTimeframeSerialization
@@ -67,6 +74,10 @@ target_link_libraries(TelescopeRootEventCompare PRIVATE
   TelescopeRootEventComparison)
 
 if(BUILD_TESTING)
+  add_executable(MosaixTimeframeConversionTest tests/MosaixTimeframeConversionTest.cc)
+  target_link_libraries(MosaixTimeframeConversionTest PRIVATE MosaixTimeframeConversion)
+  add_test(NAME MosaixTimeframeConversionTest COMMAND MosaixTimeframeConversionTest)
+
   add_executable(MosaixTimeframeSerializationTest
     tests/MosaixTimeframeSerializationTest.cc)
   target_link_libraries(MosaixTimeframeSerializationTest PRIVATE

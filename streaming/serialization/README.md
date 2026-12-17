@@ -42,6 +42,28 @@ those must be specified separately before using MXTF over ZeroMQ. No trigger,
 run, CellID, charge, timestamp, sub-window tick, or hardware RAW data is
 required.
 
+### MXTF to EICrecon collections
+
+`convertMosaixTimeframe(bytes, options)` verifies and decodes MXTF, then
+returns a PODIO Frame and an index-aligned `MosaixTimeframeInfo`. It is
+independent of ZeroMQ and does not change any existing source or sender.
+`options.runNumber` defaults to 0; `options.integrationWindowPs` defaults to
+50,000,000 ps (50 us). The width must be between 1 and 4,294,967,297 ps,
+inclusive, so even the maximum uint32 window has an exact uint64 ps product.
+
+The Frame has one `EventHeader` (TF ID, configured run, timestamp 0, weight 1)
+and `MosaixRawHits`. Each hit uses the development-geometry CellID, charge 1,
+and window times width in ps, or INT32_MIN when that product exceeds INT32_MAX.
+Hit order and duplicates are unchanged. The metadata uses the explicit
+`TfRelativeWindow` time basis, a null absolute window and sequence, and exact
+start and duration as rational seconds. No Trigger ID or board time is
+invented. The Frame's `MosaixTimeframe` parameter is a small internal audit
+JSON; it is not an external communication format.
+
+The splitter accepts these nominal intervals without treating them as board
+ticks or Direct MXCR absolute windows. Connecting an MXTF source to a
+Timeslice JEvent and publishing the Frame and metadata remains future work.
+
 ## Exact field mapping
 
 | EDM field | C++ type | FlatBuffers field | FlatBuffers type |

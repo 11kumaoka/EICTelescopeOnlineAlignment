@@ -1,4 +1,5 @@
 #include "TelescopeTimeframeSerialization.h"
+#include "MosaixCellID.h"
 
 #include "TelescopeTimeframe_generated.h"
 
@@ -295,10 +296,9 @@ std::int32_t relativePs(const Json& start, std::uint64_t first, std::uint64_t la
 void addMosaixHit(edm4eic::RawTrackerHitCollection& hits, const Json& row,
                   const std::string& source, std::uint64_t layer, std::int32_t time) {
   if (row.at("source_id") != source) fail("wrong hit layer");
-  // geometry/mosaix/cellid.py, logical tile IDs are zero-based.
-  const auto cell = 201ULL | (1ULL << 17) | (layer << 11) |
-      ((natural(row.at("tile"), 11) + 1) << 23) |
-      (natural(row.at("pixel_x"), 155) << 32) | (natural(row.at("pixel_z"), 443) << 40);
+  const auto cell = mosaixCellID(layer, natural(row.at("tile"), 11),
+                                 natural(row.at("pixel_x"), 155),
+                                 natural(row.at("pixel_z"), 443));
   auto hit = hits.create();
   hit.setCellID(cell);
   hit.setCharge(natural(row.at("signal"), INT32_MAX));
@@ -307,6 +307,7 @@ void addMosaixHit(edm4eic::RawTrackerHitCollection& hits, const Json& row,
 
 podio::Frame projectDirectMxcr(const Json& doc, MosaixTimeframeInfo& info) {
   if (doc.at("time_basis") != "nominal_window") fail("invalid direct MXCR time basis");
+  info.timeBasis = MosaixTimeframeInfo::TimeBasis::DirectNominalWindow;
   const auto& tf = doc.at("frame");
   info.index = natural(tf.at("index"));
   const auto& ids = tf.at("trigger_ids");

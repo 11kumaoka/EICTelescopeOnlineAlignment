@@ -75,6 +75,7 @@ void checkParent() {
   auto decoded = deserializeTimeframe(serialized.bytes);
   const auto& hits = decoded.frame.get<edm4eic::RawTrackerHitCollection>("MosaixRawHits");
   if (!decoded.parent || decoded.parent->hits.size() != 2 ||
+      decoded.parent->timeBasis != MosaixTimeframeInfo::TimeBasis::BoardTicks ||
       !decoded.parent->hits[1].late || decoded.parent->hits[1].end->numerator != 612 ||
       decoded.parent->hits[1].start.denominator != 3 || decoded.parent->complete ||
       decoded.frame.getParameter<std::string>("MosaixTimeframe").value() != doc.dump() ||
@@ -119,6 +120,7 @@ void checkDirectMxcrParent() {
   const auto& info = decoded.parent.value();
   const auto& nominal = info.hits.at(0).nominal.value();
   if (hits.size() != 1 || hits[0].getTimeStamp() != 50000000 || headers[0].getTimeStamp() != 0 ||
+      info.timeBasis != MosaixTimeframeInfo::TimeBasis::DirectNominalWindow ||
       info.boardHz || info.triggerIds.value() != std::array<std::uint64_t, 2>{8, 9} ||
       !info.hits.at(0).late || nominal.absoluteWindow != 65536 || nominal.relativeWindow != 2 ||
       nominal.startSeconds.numerator != 4000 || nominal.durationSeconds.numerator != 2000 ||

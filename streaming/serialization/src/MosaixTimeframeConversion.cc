@@ -1,0 +1,61 @@
+#include "MosaixTimeframeConversion.h"
+
+#include "MosaixCellID.h"
+#include "MosaixTimeframeSerialization.h"
+
+#include <edm4eic/RawTrackerHitCollection.h>
+#include <edm4hep/EventHeaderCollection.h>
+#include <nlohmann/json.hpp>
+
+#include <limits>
+#include <stdexcept>
+#include <utility>
+
+namespace eic::telescope::streaming {
+
+ConvertedMosaixTimeframe convertMosaixTimeframe(
+    std::span<const std::uint8_t> bytes, const MosaixConversionOptions& options) {
+  constexpr std::uint64_t psPerSecond = 1'000'000'000'000ULL;
+  constexpr auto maxWindow = std::numeric_limits<std::uint32_t>::max();
+  if (!options.integrationWindowPs ||
+      options.integrationWindowPs > std::numeric_limits<std::uint64_t>::max() / maxWindow)
+    throw std::runtime_error("invalid MOSAIX integration window width in ps");
+
+  const auto input = deserializeMosaixCommonTimeframe(bytes);
+  ConvertedMosaixTimeframe result;
+  result.info.index = input.timeframeId;
+  result.info.timeBasis = MosaixTimeframeInfo::TimeBasis::TfRelativeWindow;
+  result.info.hits.reserve(input.hits.size());
+
+  edm4hep::EventHeaderCollection headers;
+  auto header = headers.create();
+  header.setEventNumber(input.timeframeId);
+  header.setRunNumber(options.runNumber);
+  header.setTimeStamp(0);
+  header.setWeight(1.);
+  result.frame.put(std::move(headers), "EventHeader");
+
+  edm4eic::RawTrackerHitCollection hits;
+  for (const auto& source : input.hits) {
+    const auto startPs = std::uint64_t(source.window) * options.integrationWindowPs;
+    auto hit = hits.create();
+    hit.setCellID(mosaixCellID(source.layer, source.tile, source.column, source.row));
+    hit.setCharge(1);
+    hit.setTimeStamp(startPs > std::numeric_limits<std::int32_t>::max()
+                         ? std::numeric_limits<std::int32_t>::min()
+                         : static_cast<std::int32_t>(startPs));
+    const MosaixTimeframeInfo::NominalWindow nominal{
+        std::nullopt, source.window, {startPs, psPerSecond},
+        {options.integrationWindowPs, psPerSecond}};
+    result.info.hits.push_back(
+        {source.layer, std::nullopt, {0, 0}, std::nullopt, false, false, nominal});
+  }
+  result.frame.put(std::move(hits), "MosaixRawHits");
+  const nlohmann::json audit = {
+      {"schema", "mosaix-common-tf-v1"}, {"time_basis", "tf_relative_window"},
+      {"timeframe_id", input.timeframeId}, {"integration_window_ps", options.integrationWindowPs}};
+  result.frame.putParameter("MosaixTimeframe", audit.dump());
+  return result;
+}
+
+} // namespace eic::telescope::streaming

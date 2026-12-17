@@ -52,6 +52,14 @@ particle time. The child RecHit time is the start of the observed integration wi
 The board-time path uses the TF start as origin. Direct MXCR uses the nominal
 window coordinate relative to the first shared Trigger ID, with the original
 Trigger ID pair and exact rational start and duration preserved in the child.
+The MXTF conversion supplies a third explicit `tf_relative_window` time
+basis: its nominal start is the synchronized TF-relative window multiplied by
+the configured integration width. Child metadata does not claim an absolute
+window, board time, packet sequence or Trigger ID for this basis. An MXTF
+Timeslice source is not yet implemented.
+`MosaixMxtfUnfolderTest` feeds converted MXTF and synthetic RecHits to the
+actual JANA splitter, including an empty TF and relative windows 1 and 2,
+and verifies the child associations, times and missing absolute provenance.
 The child RecHit timeError is the window width. Exact start and
 end are preserved in metadata. No external trigger information is fabricated.
 

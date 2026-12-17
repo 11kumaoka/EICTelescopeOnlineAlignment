@@ -8,29 +8,29 @@
 
 namespace eic::telescope::streaming {
 
-// Legacy boundaries are in unwrapped board ticks. Direct MXCR parents instead
-// provide a local window coordinate and nominal seconds per clock tick.
 struct MosaixTimeframeInfo {
+  enum class TimeBasis { BoardTicks, DirectNominalWindow, TfRelativeWindow };
   struct Tick {
     std::uint64_t numerator, denominator;
   };
   struct NominalWindow {
-    std::uint64_t absoluteWindow, relativeWindow;
+    std::optional<std::uint64_t> absoluteWindow;
+    std::uint64_t relativeWindow;
     Tick startSeconds, durationSeconds;
   };
   struct Hit {
     unsigned layer;
-    std::uint64_t sequence;
+    std::optional<std::uint64_t> sequence;
     Tick start;
     std::optional<Tick> end;
     bool closed;
     bool late;
     std::optional<NominalWindow> nominal;
   };
+  TimeBasis timeBasis{TimeBasis::BoardTicks};
   std::uint64_t index{}, boardHz{}, start{}, end{};
   bool complete{};
-  // Present for a direct MXCR parent. Legacy board coordinates then have
-  // no meaning and the EventHeader time is unavailable (encoded as zero).
+  // Present only when actually observed in a direct MXCR parent.
   std::optional<std::array<std::uint64_t, 2>> triggerIds;
   std::string publication;
   std::vector<std::string> missingWatermarks, unresolvedLayers, boardIssues;

@@ -37,13 +37,19 @@ public:
       throw std::runtime_error("unexpected parent identity");
     const auto arrived = std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count();
-    if (parent->triggerIds) {
+    using Basis = eic::telescope::streaming::MosaixTimeframeInfo::TimeBasis;
+    if (parent->timeBasis != Basis::BoardTicks) {
       if (header.getTimeStamp() != 0 || parent->boardHz != 0)
-        throw std::runtime_error("direct MXCR parent has a board timestamp");
+        throw std::runtime_error("nominal-window parent has a board timestamp");
+      if ((parent->timeBasis == Basis::DirectNominalWindow) != parent->triggerIds.has_value())
+        throw std::runtime_error("unexpected nominal-window trigger IDs");
       for (const auto& hit : parent->hits)
         if (!hit.nominal || !hit.nominal->startSeconds.denominator ||
-            !hit.nominal->durationSeconds.numerator)
-          throw std::runtime_error("direct MXCR hit lost nominal timing");
+            !hit.nominal->durationSeconds.numerator ||
+            !hit.nominal->durationSeconds.denominator ||
+            (parent->timeBasis == Basis::DirectNominalWindow) !=
+                hit.nominal->absoluteWindow.has_value())
+          throw std::runtime_error("nominal-window hit lost timing or provenance");
     }
     auto values = nlohmann::json::array();
     for (const auto hit : *hits)

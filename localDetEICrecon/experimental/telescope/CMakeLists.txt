@@ -78,6 +78,17 @@ if(TELESCOPE_BUILD_STREAMING_SERIALIZATION)
   add_subdirectory(
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/serialization
     ${CMAKE_CURRENT_BINARY_DIR}/streaming_serialization)
+  if(TELESCOPE_BUILD_MOSAIX_SPLITTING AND BUILD_TESTING)
+    add_executable(MosaixMxtfUnfolderTest tools/MosaixMxtfUnfolderTest.cc splitting/TimeframeSplitter.cc)
+    target_include_directories(MosaixMxtfUnfolderTest PRIVATE
+      ${CMAKE_CURRENT_SOURCE_DIR} ${EICRECON_INCLUDE_DIR})
+    target_link_libraries(MosaixMxtfUnfolderTest PRIVATE
+      MosaixTimeframeConversion MosaixTrackCandidateFinder
+      EICrecon::algorithms_tracking_library JANA::jana2_shared_lib
+      DD4hep::DDCore DD4hep::DDRec Acts::Core Acts::PluginDD4hep
+      EDM4EIC::edm4eic EDM4HEP::edm4hep podio::podio nlohmann_json::nlohmann_json)
+    add_test(NAME MosaixMxtfUnfolderTest COMMAND MosaixMxtfUnfolderTest)
+  endif()
 endif()
 
 option(TELESCOPE_BUILD_ZMQ_TRANSPORT
