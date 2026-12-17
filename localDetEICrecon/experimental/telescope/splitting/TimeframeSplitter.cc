@@ -1,10 +1,12 @@
 #include "TimeframeSplitter.h"
+#include "MosaixCandidatePaths.h"
 #include "MosaixTimeframeInfo.h"
 
 #include <JANA/JEvent.h>
 #include <JANA/Utils/JTypeInfo.h>
 #include <nlohmann/json.hpp>
 #include <podio/Frame.h>
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <memory>
@@ -122,9 +124,16 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
   m_eventHeader_outCol()->push_back(eventHeader);
 
   Json hitMetadata=Json::array();
+  auto paths = std::make_unique<MosaixCandidatePaths>();
   for(const auto hitId:candidate.hitIds) {
     const auto rawId=m_rawHitIndices.at(hitId);
     const auto& window=tf->hits.at(rawId);
+    const auto childHitIndex = paths->layers.size();
+    paths->layers.push_back(window.layer);
+    if (std::binary_search(candidate.forwardHitIds.begin(), candidate.forwardHitIds.end(), hitId))
+      paths->forward.push_back(childHitIndex);
+    if (std::binary_search(candidate.backwardHitIds.begin(), candidate.backwardHitIds.end(), hitId))
+      paths->backward.push_back(childHitIndex);
     auto raw=m_rawTrackerHits_inCol()->at(rawId).clone();
     m_rawTrackerHits_outCol()->push_back(raw);
     auto rec=m_trackerHits_inCol()->at(hitId).clone();
@@ -171,6 +180,8 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
   frame->putParameter("MosaixPhysicsEvent", metadata.dump());
   child.Insert(frame.get());
   frame.release();
+  child.Insert(paths.get(), "MosaixCandidatePaths");
+  paths.release();
 
   return size_t(child_idx)+1==m_physicsEventMap.size()
     ? Result::NextChildNextParent : Result::NextChildKeepParent;

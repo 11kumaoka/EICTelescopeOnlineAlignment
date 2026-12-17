@@ -3,10 +3,13 @@
 #include <JANA/JEvent.h>
 #include <JANA/JEventProcessor.h>
 #include <edm4eic/RawTrackerHitCollection.h>
+#include <edm4eic/TrackParametersCollection.h>
+#include <edm4eic/TrackSeedCollection.h>
 #include <edm4eic/TrackerHitCollection.h>
 #include <edm4hep/EventHeaderCollection.h>
 #include <podio/Frame.h>
 #include <nlohmann/json.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <fstream>
 #include <mutex>
@@ -17,8 +20,9 @@ namespace {
 class MosaixChildAudit final : public JEventProcessor {
   std::ofstream output;
   std::mutex mutex;
+  bool checkSeeds;
 public:
-  explicit MosaixChildAudit(const std::string& path) {
+  MosaixChildAudit(const std::string& path, bool seeds) : checkSeeds(seeds) {
     SetLevel(JEventLevel::PhysicsEvent);
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output.open(path,std::ios::out | std::ios::app);
@@ -57,6 +61,31 @@ public:
     if(layers.size()<3 || commonLayers.size()<3 || layers.size()!=metadata.at("nLayers").get<size_t>())
       throw std::runtime_error("MOSAIX child has fewer than 3 required distinct layers");
     metadata["recHits"]=std::move(records);
+    if (checkSeeds) {
+      const auto* seeds = event->GetCollection<edm4eic::TrackSeed>("MosaixSeeds");
+      const auto* parameters = event->GetCollection<edm4eic::TrackParameters>("MosaixSeedParameters");
+      if (seeds->size() != parameters->size()) throw std::runtime_error("MOSAIX seed parameter mismatch");
+      auto paths = nlohmann::json::array();
+      for (size_t i = 0; i < seeds->size(); ++i) {
+        const auto seed = seeds->at(i);
+        if (!seed.getParams().isAvailable() ||
+            seed.getParams().getObjectID() != parameters->at(i).getObjectID())
+          throw std::runtime_error("MOSAIX seed parameter relation mismatch");
+        std::set<unsigned> seedLayers;
+        std::vector<size_t> path;
+        for (const auto hit : seed.getHits()) {
+          const auto id = hit.getObjectID();
+          if (!hit.isAvailable() || id.index < 0 || size_t(id.index) >= rec->size() ||
+              id != rec->at(size_t(id.index)).getObjectID() ||
+              !seedLayers.insert(hits.at(id.index).at("layer").get<unsigned>()).second)
+            throw std::runtime_error("MOSAIX seed hit relation or layer mismatch");
+          path.push_back(hits.at(id.index).at("parentRecHitIndex").get<size_t>());
+        }
+        std::sort(path.begin(), path.end());
+        paths.push_back(path);
+      }
+      metadata["seedPaths"] = std::move(paths);
+    }
     std::lock_guard lock(mutex);
     output<<metadata.dump()<<std::endl;
   }
@@ -65,7 +94,9 @@ public:
 extern "C" void InitPlugin(JApplication* app) {
   InitJANAPlugin(app);
   std::string path;
+  bool checkSeeds = false;
   app->SetDefaultParameter("mosaix_child_audit:output",path,"PhysicsEvent audit JSONL");
   if(path.empty()) throw std::runtime_error("set mosaix_child_audit:output");
-  app->Add(new MosaixChildAudit(path));
+  app->SetDefaultParameter("mosaix_child_audit:check_seeds", checkSeeds, "Audit child MOSAIX seeds");
+  app->Add(new MosaixChildAudit(path, checkSeeds));
 }

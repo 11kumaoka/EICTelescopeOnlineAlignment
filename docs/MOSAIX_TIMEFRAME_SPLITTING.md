@@ -194,3 +194,19 @@ The standalone C++ test, 84 MOSAIX Replayer tests, 27 Timeframe tests and
 the existing sidecar replay to JANA Timeslice passed in the pinned runtime.
 Track candidates require at least three layers. The existing ACTS CKF
 minimum of four measurements is an independent track acceptance cut.
+
+### MOSAIX Track Seeding
+
+Enable the optional child factory with `-Pmosaix_seed_tracks=1`.
+It emits `MosaixSeeds` and `MosaixSeedParameters`. Each distinct directional
+path produces a straight-line fit in global coordinates with one hit per
+layer. If both directions select the same hits they share one seed. If they
+choose different hits in a layer each path has its own seed and the child
+keeps both hits. The position starts 1 mm upstream of the first contributing
+plane. The signed beam momentum parameter is a prior, default −1 GeV⁻¹,
+and can be set with `MosaixSplitting:MosaixSeeds:beamQOverP`.
+
+The fixed EIC fixture at one and four threads produced six seeds for five
+PhysicsEvents. This includes a three-layer seed and two seeds for the child
+with alternative hits. The audit checked child RecHit indices, one hit per
+layer, and seed-to-parameter PODIO relations.

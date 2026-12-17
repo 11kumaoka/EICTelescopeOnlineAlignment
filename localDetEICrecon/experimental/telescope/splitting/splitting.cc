@@ -1,9 +1,11 @@
 // MOSAIX-specific plugin; separate from the existing SVT tracking plugin.
 #include "TimeframeSplitter.h"
+#include "MosaixSeed_factory.h"
 #include <JANA/JApplication.h>
 #include <JANA/JFactoryGenerator.h>
 #include <algorithms/tracking/TrackerHitReconstruction.h>
 #include <extensions/jana/JOmniFactory.h>
+#include <extensions/jana/JOmniFactoryGeneratorT.h>
 #include <services/geometry/dd4hep/DD4hep_service.h>
 #include <memory>
 #include <mutex>
@@ -77,4 +79,14 @@ extern "C" void InitPlugin(JApplication* app) {
   splitter->WireOutputs(JEventLevel::PhysicsEvent,
                         {"EventHeader","MosaixRawHits","MosaixRecHits"},{},false);
   app->Add(splitter);
+
+  bool seedTracks = false;
+  app->SetDefaultParameter("mosaix_seed_tracks", seedTracks,
+                           "Produce straight-line MOSAIX seeds on the PhysicsEvent children");
+  if (seedTracks) {
+    using eicrecon::telescope::splitting::MosaixSeed_factory;
+    app->Add(new JOmniFactoryGeneratorT<MosaixSeed_factory>(
+        "MosaixSeeds", {"MosaixRecHits", "MosaixCandidatePaths"},
+        {"MosaixSeeds", "MosaixSeedParameters"}, app));
+  }
 }
