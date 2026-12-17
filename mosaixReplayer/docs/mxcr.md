@@ -1,5 +1,8 @@
 # MXCRAW01 v2 Decoder
 
+For six-layer simulation encoding and ZeroMQ replay with these record layouts,
+see the [mixed MXCR run guide](../../docs/MOSAIX_BEAMTEST_REPLAYER.md#mixed-mxcr-replay-with-in-band-observations).
+
 ## Run 540 DATA profile
 
 The measured input was `run540_head1500M.mxcr` (1,500,000,000 bytes), chip

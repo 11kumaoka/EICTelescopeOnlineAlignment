@@ -42,7 +42,7 @@ def hit_body(gta, window, pixels):
     return body
 
 
-def data_record(gta, window, seq, pixels, profile):
+def data_record(gta, window, seq, pixels, profile, *, tag_offset=1):
     gta_to_uta(gta)
     if pixels:
         body = hit_body(gta, window, pixels)
@@ -51,9 +51,14 @@ def data_record(gta, window, seq, pixels, profile):
         words = [*body, 0xb000 | packet_checksum(body)]
     else:
         words = [0xe000 | (window & 255)]
-    return DATA_HEADER.pack(1, len(words), (profile['info_high'] << 16) | (window & 65535),
-                            16 * gta + 1, gta, profile['field'], seq % profile['sequence_modulus'],
-                            profile['flags']) + struct.pack(f'<{len(words)}H', *words)
+    return wrapped_record(1, gta, window, seq, words, profile, tag_offset=tag_offset)
+
+
+def wrapped_record(kind, gta, window, seq, words, profile, *, tag_offset):
+    return DATA_HEADER.pack(kind, len(words), (profile['info_high'] << 16) | (window & 65535),
+                            16 * gta + tag_offset, gta, profile['field'],
+                            seq % profile['sequence_modulus'], profile['flags']
+                            ) + struct.pack(f'<{len(words)}H', *words)
 
 
 def header(metadata):
@@ -66,9 +71,9 @@ def header(metadata):
                             time.time_ns(), uid.bytes) + data
 
 
-def read_profile(path):
+def read_profile(path, *, schema=PROFILE):
     profile = json.loads(path.read_text())
-    if profile['schema'] != PROFILE or profile['assumed_configuration'] is not True:
+    if profile['schema'] != schema or profile['assumed_configuration'] is not True:
         raise ValueError('Expected explicit simulated MXCR profile')
     for key, lower, upper in (('info_high', 0, 65535), ('field', 0, 2**32-1),
                               ('flags', 0, 2**32-1), ('sequence_modulus', 1, 2**32)):
@@ -139,8 +144,7 @@ def write_sync(database, input_path, acquisition, path, reset_counts):
             print(row, file=stream)
 
 
-def export(input_path, timing_path, profile_path, output):
-    profile = read_profile(profile_path)
+def response_plan(input_path, timing_path):
     metadata, _ = read_timeframes(input_path)
     response = metadata['response']
     if (response.get('profile') != MOSAIX_OBSERVATION_SCHEMA
@@ -148,20 +152,41 @@ def export(input_path, timing_path, profile_path, output):
         raise ValueError('Expected a MOSAIX response ROOT bound to this timing configuration')
     timing = json.loads(timing_path.read_text())
     plan = TimingPlan(timing, stop_ps=metadata['run_duration_ps'])
-    slots = plan.acquisition_config()['sources']
     if set(plan.sensor_ids) != {f'layer{i}' for i in range(6)}:
         raise ValueError('Expected six MOSAIX sensor clocks')
+    return metadata, timing, plan
+
+
+def load_hits(db, input_path, plan):
+    db.execute('CREATE TABLE hits (layer, window, start, end, tile, col, row, sequence, '
+               'PRIMARY KEY(layer,window,tile,col,row)) WITHOUT ROWID')
+    collect_hits(db, read_columns(input_path, WINDOW_COLUMNS | SIGNAL_COLUMNS),
+                 plan.acquisition_config()['sources'])
+
+
+def window_hits(db, layer, window):
+    pixels = {}
+    for start, end, tile, col, row, obs_sequence in db.execute(
+            'SELECT start,end,tile,col,row,sequence FROM hits WHERE layer=? AND window=?',
+            (layer, window.index)):
+        if (start, end) != (window.start_ps, window.end_ps):
+            raise ValueError('Signal window does not match timing profile')
+        pixels.setdefault(tile, []).append((col, row, obs_sequence))
+    return pixels
+
+
+def export(input_path, timing_path, profile_path, output):
+    profile = read_profile(profile_path)
+    metadata, timing, plan = response_plan(input_path, timing_path)
     output.mkdir(parents=True)
     schedule = output / 'sender-schedule'
     schedule.mkdir()
     entries = []
     completed = []
     with TemporaryDirectory(dir=output) as work, closing(sqlite3.connect(Path(work) / 'hits.db')) as db:
-        db.execute('CREATE TABLE hits (layer, window, start, end, tile, col, row, sequence, '
-                   'PRIMARY KEY(layer,window,tile,col,row)) WITHOUT ROWID')
+        load_hits(db, input_path, plan)
         db.execute('CREATE TABLE links (layer,sequence,packet,pixel,tile,col,row, PRIMARY KEY(layer,sequence))')
         db.execute('CREATE TABLE observations (slot,sequence,record, PRIMARY KEY(slot,sequence))')
-        collect_hits(db, read_columns(input_path, WINDOW_COLUMNS | SIGNAL_COLUMNS), slots)
         expected_pixels, = db.execute('SELECT COUNT(*) FROM hits').fetchone()
         written_pixels = 0
         for layer, spec in enumerate(profile['layers']):
@@ -188,13 +213,7 @@ def export(input_path, timing_path, profile_path, output):
                     when = window.end_ps
                     if window.partial_at_start or window.partial_at_end:
                         continue
-                    pixels = {}
-                    for start, end, tile, col, row, obs_sequence in db.execute(
-                            'SELECT start,end,tile,col,row,sequence FROM hits WHERE layer=? AND window=?',
-                            (layer, window.index)):
-                        if (start, end) != (window.start_ps, window.end_ps):
-                            raise ValueError('Signal window does not match timing profile')
-                        pixels.setdefault(tile, []).append((col, row, obs_sequence))
+                    pixels = window_hits(db, layer, window)
                     for logical, gta in enumerate(spec['logical_tile_to_gta']):
                         tile_pixels = sorted(pixels.get(logical, ()))
                         put(data_record(gta, window.index, sequence,

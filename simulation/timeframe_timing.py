@@ -204,10 +204,21 @@ class TimingPlan:
             raise ValueError(f'Unknown sensor source {source_id!r}')
         return self._sensors[source_id].window_at(source_id, time_ps, self.stop_ps)
 
+    def window_position(self, source_id, time_ps):
+        """Return the containing window and the integer oscillator tick within it."""
+        window = self.window_for(source_id, time_ps)
+        sensor = self._sensors[source_id]
+        tick = sensor.clock.oscillator_ticks(time_ps)
+        return window, tick - (sensor.phase + window.index * sensor.period)
+
+    def periodic_times(self):
+        """Yield board pulse times through the run end, including startup."""
+        for marker in range(self._last_marker + 1):
+            yield self._board.time_of_elapsed_tick(marker * self._board_period)
+
     def _periodics(self):
         sources = sorted(self._sensors.items())
-        for marker in range(self._last_marker + 1):
-            time = self._board.time_of_elapsed_tick(marker * self._board_period)
+        for marker, time in enumerate(self.periodic_times()):
             yield time, 1, self.board_id, 0, 'periodic_trigger', {'board_periodic_id': marker}
             for source, sensor in sources:
                 yield time, 2, source, 0, 'periodic_trigger', {

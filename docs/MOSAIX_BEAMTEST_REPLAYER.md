@@ -1,5 +1,124 @@
 # MOSAIX Beamtest simulation, MXCR replay and EICrecon parent TFs
 
+## Mixed MXCR replay with in-band observations
+
+Use the pinned EIC runtime and a fresh directory under `result/`. This path
+produces six independent MXCRAW01 v2 file streams, one per layer. Each stream
+contains DATA, TRIGGER, HEARTBEAT and READOUT_STATUS. A PULL receiver identifies
+its layer by the configured endpoint. The sender schedule and manifest stay
+local. The payload contains the MXCR header and records in file order.
+
+### Generate and verify
+
+The example runs 1.2 s of simulated acquisition across four Composer TFs.
+Five same-time particles produce hit packets, and the quiet period exercises
+continued Trigger, status and Heartbeat generation.
+
+```bash
+unset TESTBENCH_CONTAINER TESTBENCH_IMAGE TESTBENCH_PLATFORM
+r=$(mktemp -d result/mosaix_mixed_NEW.XXXXXX)
+cat > "$r/arrival.json" <<'JSON'
+{"schema":"simulation-timeframe-arrival-v1","tf_duration_ps":300000000000,"tf_count":4,"allow_reuse":true,"arrival":{"model":"explicit","times_ps":[1010000000,1010000000,1010000000,1010000000,1010000000],"entries":[3,5,20,4,24]}}
+JSON
+bash environment/run.sh bash -ec '
+r=$1
+profile=mosaixReplayer/configs/mxcr_mixed_simulation.json
+python3 -B -m simulation.generate_beam --events 32 \
+  --beam-profile simulation/config/kek_pfar_dec2026.json --output-dir "$r/generation"
+python3 -B -m simulation.mosaix_geant4 --generated-beam "$r/generation" --output-dir "$r/transport"
+python3 -B -m simulation.timeframe_composer --input "$r/transport/events.edm4hep.root" \
+  --geometry "$r/transport/geometry.xml" --beam-profile "$r/transport/beam_profile.json" \
+  --config "$r/arrival.json" --output-dir "$r/composer"
+python3 -B -m simulation.timeframe_response --input "$r/composer/sim_timeframes.root" \
+  --geometry "$r/transport/geometry.xml" --config simulation/config/mosaix_timeframe_response.json \
+  --timing simulation/config/mosaix_timeframe_timing_mixed_mxcr.json --output-dir "$r/response"
+root=$r/response/digitized_timeframes.root
+timing=$r/response/timing_config.json
+python3 -B -m mosaixReplayer.mxcr_mixed --input "$root" --timing "$timing" \
+  --profile "$profile" --output "$r/mixed"
+python3 -B -m validation.check_mxcr_mixed_export "$root" "$timing" "$profile" "$r/mixed" \
+  > "$r/root-comparison.json"
+for layer in {0..5}; do
+  python3 -B -m mosaixReplayer.mxcr "$r/mixed/layer$layer.mxcr" \
+    --profile plane0-20261217 --verify-checksum --pixel-limit 10 > "$r/decoder-$layer.json"
+done
+' mixed "$r"
+```
+
+`root-comparison.json` checks tile, window and pixel identity against emitted
+ROOT signals, plus Trigger IDs and local ticks, status and Heartbeat cadences.
+It uses the sender index to check modeled arrival times locally, including
+across counter wraps. The local decoder reports record and checksum counts and
+EOF independently of that schedule.
+
+### Configure the model
+
+Copy the [timing JSON](../simulation/config/mosaix_timeframe_timing_mixed_mxcr.json)
+to set each sensor's `nominal_hz`, `sync_period_ticks`, `sync_phase_ticks`,
+`phase_ps` and `drift_ppb`, and the board's `period_ticks`. Run the response
+with the edited timing file and pass the response's exact timing snapshot to
+the exporter. The default sensor settings are 40 MHz and 2,000 cycles
+(50 µs nominal). The common board pulse is every 60,000 ticks at 100 MHz
+(600 µs nominal), starting at time zero. This is a design setting for future
+DAQ TF splitting. The measured Trigger intervals were variable.
+
+Copy the [mixed export profile](../mosaixReplayer/configs/mxcr_mixed_simulation.json)
+to change these assumptions.
+
+| Setting | Default and behavior |
+| --- | --- |
+| `triggers` | `{"mode":"periodic"}` uses the common board clock. `{"mode":"explicit","times_ps":[100,200,200]}` takes an ordered list of timestamps in picoseconds within the run. Each occurrence has a common ID, starting at 1. A Trigger on a local boundary belongs to the window starting there. |
+| `layers[].initial_window` | 0 in each layer. This numbers the window containing run start in the wire fields. The physical phase comes from the timing JSON. SYNC index is the local absolute window plus 1. |
+| `emit_empty` | `false` omits hit-free DATA. `true` writes one DATA record per tile per complete window. Partial endpoint windows follow the existing response policy. |
+| `data_delay_ps_by_gta` | Twelve deterministic delays added after a window closes. Packets are ordered by modeled send time, so a Trigger can precede DATA from an older window and GTA order can change. Queued DATA is drained after acquisition stops. |
+| `heartbeat_interval_ps`, `heartbeat_field16` | 1 s and raw zero. Heartbeat starts after one interval and carries the current local SYNC index and number of common Triggers observed through that time. |
+| `readout_status_interval_windows`, `readout_status_word_high_bytes` | 240 and `[156,240]`. Emit for all 12 tiles on closure of each interval's last local window. The upper bytes replicate an observed sample as an assumption. |
+| Wrapper and mapping | `info_high=1`, `field=0`, `flags=0`, sequence modulo 256 across DATA and status, identity logical tile-to-GTA map. These are simulation settings. |
+
+Integration windows remain continuous across Composer TFs. The common Trigger
+schedule is independent of Composer TF boundaries. A reset of a timestamp
+counter in the legacy observation model does not reset the oscillator or
+renumber the mixed stream. Likewise, the legacy missed-pulse simulation does
+not remove a common Trigger ID from a mixed stream. At equal modeled times,
+Trigger precedes Heartbeat, DATA, then status. The measured layouts, tag rule,
+checksum and window relations are described separately from the hardware
+unknowns in the [MXCR notes](../mosaixReplayer/docs/mxcr.md).
+
+### Send six streams and replay a measured file
+
+The harness binds independent loopback PULL sockets and exercises the existing
+FileSink-compatible PUSH sender. It compares captured files against references
+after reception. The receiver uses only endpoint and expected byte extent for
+this test. It gets no synchronization sidecar, sender timestamps or truth.
+
+```bash
+bash environment/run.sh python3 -B -m validation.check_mxcr_streams \
+  --export "$r/mixed" --output "$r/received" > "$r/mixed-transport.json"
+for layer in {0..5}; do
+  cmp "$r/mixed/layer$layer.mxcr" "$r/received/layer$layer.mxcr"
+done
+
+cp "$HOME/Downloads/plane0_20261217_104918.mxcr" "$r/measured.mxcr"
+bash environment/run.sh python3 -B -m validation.check_mxcr_streams \
+  --file "$r/measured.mxcr" --output "$r/received-measured" > "$r/measured-transport.json"
+cmp "$r/measured.mxcr" "$r/received-measured/layer0.mxcr"
+```
+
+To send to existing PULL receivers, create a source JSON from the export
+manifest in the mixed directory. Add an `endpoint` and `method` to each source
+and run `bash environment/run.sh python3 -B -m mosaixReplayer.mxcr_filesink send "$cfg"`
+without the legacy `--data-only` flag. The paths are relative to that source
+JSON. For opaque measured replay a source entry needs only the layer, chip,
+file, method and endpoint. The sender reads and transmits the original file
+bytes including its header. File chunks are transport boundaries.
+
+The mixed stream has no new RAW fields for Trigger classification or simulated
+hit truth. The role of READOUT_STATUS as a hardware completion signal, exact
+hardware latency, real NestDAQ acceptance and mixed-stream ingestion by
+TF Builder or EICrecon remain unverified.
+
+## Legacy DATA-only and Sidecar replay
+
 Run from the `feature/mosaix-beamtest` worktree. Use a fresh directory under
 `result/` every time. The standard simulation chain uses the pinned EIC
 Docker image in `environment/run.sh`. After export, choose either or both

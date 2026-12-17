@@ -1,0 +1,71 @@
+{
+  "schema": "mosaix-mxcr-mixed-simulation-v1",
+  "assumed_configuration": true,
+  "info_high": 1,
+  "field": 0,
+  "flags": 0,
+  "sequence_modulus": 256,
+  "layers": [
+    {
+      "layer": 0,
+      "chip": "SIM_MOSAIX_L0",
+      "logical_tile_to_gta": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      "initial_window": 0
+    },
+    {
+      "layer": 1,
+      "chip": "SIM_MOSAIX_L1",
+      "logical_tile_to_gta": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      "initial_window": 0
+    },
+    {
+      "layer": 2,
+      "chip": "SIM_MOSAIX_L2",
+      "logical_tile_to_gta": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      "initial_window": 0
+    },
+    {
+      "layer": 3,
+      "chip": "SIM_MOSAIX_L3",
+      "logical_tile_to_gta": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      "initial_window": 0
+    },
+    {
+      "layer": 4,
+      "chip": "SIM_MOSAIX_L4",
+      "logical_tile_to_gta": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      "initial_window": 0
+    },
+    {
+      "layer": 5,
+      "chip": "SIM_MOSAIX_L5",
+      "logical_tile_to_gta": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+      "initial_window": 0
+    }
+  ],
+  "emit_empty": false,
+  "triggers": {
+    "mode": "periodic"
+  },
+  "heartbeat_interval_ps": 1000000000000,
+  "heartbeat_field16": 0,
+  "readout_status_interval_windows": 240,
+  "readout_status_word_high_bytes": [
+    156,
+    240
+  ],
+  "data_delay_ps_by_gta": [
+    130000000,
+    10000000,
+    0,
+    90000000,
+    40000000,
+    70000000,
+    35000000,
+    100000000,
+    15000000,
+    160000000,
+    60000000,
+    20000000
+  ]
+}
