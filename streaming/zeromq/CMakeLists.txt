@@ -35,6 +35,7 @@ target_include_directories(TelescopeZmqTransport PUBLIC
 target_link_libraries(TelescopeZmqTransport PUBLIC cppzmq)
 
 add_library(MosaixZmqTransport STATIC src/MosaixZmqTransport.cc)
+set_target_properties(MosaixZmqTransport PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(MosaixZmqTransport PUBLIC
   TelescopeZmqTransport MosaixTimeframeSerialization)
 
