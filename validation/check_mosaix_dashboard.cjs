@@ -1,0 +1,191 @@
+// Run from the repository root. The browser and servers use isolated local data.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const { setTimeout: wait } = require('node:timers/promises');
+const { chromium } = require('playwright');
+
+const [existing, build, output] = process.argv.slice(2);
+if (!output) throw Error('Expected EXISTING_SNAPSHOT_DIR BUILD_DIR NEW_OUTPUT_DIR');
+fs.mkdirSync(output);
+const read = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const errors = [];
+
+async function withServer(browser, directory, test) {
+  const server = spawn('python3', ['-Bu', 'visualization/mosaix/server.py',
+    '--port', '0', '--snapshots', directory], {stdio: ['ignore', 'pipe', 'inherit']});
+  const page = await browser.newPage({viewport: {width: 1520, height: 960}});
+  try {
+    const [line] = await once(server.stdout, 'data');
+    const url = line.toString().trim();
+    page.on('pageerror', error => errors.push(error.message));
+    await page.route('**/*', route => {
+      if (route.request().url().startsWith(url)) return route.continue();
+      errors.push(route.request().url());
+      return route.abort();
+    });
+    await page.goto(url);
+    await test(page, url);
+  } finally {
+    await page.close();
+    server.kill();
+  }
+}
+
+async function verify(page, meta, screenshot = '') {
+  await page.waitForSelector('#active[data-snapshot="' + meta.snapshot_id + '"]');
+  const status = await page.locator('dd').allTextContents();
+  const total = Object.entries(meta.entries).reduce((v, [key, n]) => v + (key.startsWith('hit_xy_') ? n : 0), 0);
+  assert.deepEqual(status.slice(0, 6), [meta.run_id, Object.keys(meta.run_numbers).join(', '),
+    '#' + meta.snapshot_id, meta.timeframes.toLocaleString('en-US'), total.toLocaleString('en-US'),
+    'Layer ' + meta.reference_layer]);
+  const counts = await page.locator('#active article').evaluateAll(cards =>
+    Object.fromEntries(cards.map(c => [c.dataset.hist,
+      Number(c.querySelector('.count').textContent.split(' ')[0].replaceAll(',', ''))])));
+  assert.deepEqual(counts, meta.entries);
+  assert.equal(Object.keys(counts).length, 18);
+  for (const [view, size] of [['correlations', 10], ['hits', 6], ['quality', 2]]) {
+    await page.click('[data-tab=' + view + ']');
+    const plots = page.locator('#active .' + view + ' .plot');
+    assert.equal(await plots.count(), size);
+    const positions = await plots.evaluateAll(nodes => nodes.map(n => {
+      if (!n.querySelector('svg path') || n.clientHeight < 100) throw Error('Missing JSROOT plot');
+      return Math.round(n.getBoundingClientRect().top);
+    }));
+    assert.equal(new Set(positions).size, view === 'quality' ? 1 : 2);
+    if (screenshot) {
+      await page.mouse.move(0, 0);
+      await page.screenshot({path: path.join(output, screenshot + '-' + view + '.png')});
+    }
+  }
+  await page.click('[data-tab=correlations]');
+  console.log('Verified 18 JSROOT plots and entries, reference', meta.reference_layer,
+    'snapshot', meta.snapshot_id, 'TF', meta.timeframes, 'hits', total);
+}
+
+async function checkExisting(browser) {
+  const directory = path.join(output, 'fixture');
+  fs.mkdirSync(directory);
+  const index = path.join(directory, 'latest.json');
+  const meta = read(path.join(existing, 'latest.json'));
+  const root = path.join(directory, meta.file);
+  fs.copyFileSync(path.join(existing, meta.file), root);
+  fs.symlinkSync(path.resolve('README.md'), path.join(directory, 'snapshot_999999.root'));
+  const publish = data => {
+    fs.writeFileSync(index + '.tmp', JSON.stringify(data));
+    fs.renameSync(index + '.tmp', index);
+  };
+  await withServer(browser, directory, async (page, url) => {
+    await page.waitForSelector('#notice:not(.error):visible');
+    await page.click('#toggle');
+    assert.equal(await page.inputValue('#interval'), '2');
+    for (const resource of ['README.md', 'server.py', '%2e%2e%2fREADME.md', 'snapshot_999999.root',
+      'snapshot_000001.root.tmp', 'latest.json.tmp', 'snapshots/']) {
+      assert([403, 404].includes((await page.request.get(url + resource)).status()));
+    }
+    publish(meta);
+    assert.equal((await page.request.get(url + 'latest.json')).headers()['cache-control'], 'no-store');
+    await page.click('#refresh');
+    await verify(page, meta, 'existing');
+    const active = await page.locator('#active').elementHandle();
+    const bad = {...meta, file: 'snapshot_999998.root', snapshot_id: 999998};
+    publish(bad);
+    await page.click('#refresh');
+    await page.waitForSelector('.error:visible');
+    assert(await active.evaluate(n => n.isConnected));
+    fs.writeFileSync(path.join(directory, bad.file), 'broken');
+    await page.click('#refresh');
+    await page.waitForFunction(() => document.querySelector('#notice').textContent.includes('Invalid ROOT'));
+    assert(await active.evaluate(n => n.isConnected));
+    await page.screenshot({path: path.join(output, 'failure.png')});
+    // Simulate retention between fetching the index and fetching its target.
+    await page.route('**/' + bad.file, route => {
+      publish(meta);
+      return route.fulfill({status: 404});
+    }, {times: 1});
+    await page.click('#refresh');
+    await page.waitForSelector('#notice', {state: 'hidden'});
+    assert(await active.evaluate(n => n.isConnected));
+    console.log('Waiting, restricted paths, no-store, bad ROOT, retention retry and last-good view passed');
+  });
+}
+
+async function checkLive(browser) {
+  const run = path.join(output, 'live');
+  const directory = path.join(run, 'snapshots');
+  await withServer(browser, directory, async page => {
+    const receiver = spawn('bash', ['environment/run.sh', 'python3', '-Bu', '-m',
+      'validation.dashboard_replay', '--build', build, '--output', run, '--stepped'], {stdio: 'inherit'});
+    const ended = once(receiver, 'exit');
+    const seen = count => fs.writeFileSync(path.join(run, 'seen-' + count), '');
+    const published = async count => {
+      const index = path.join(directory, 'latest.json');
+      for (let i = 0; i < 600; ++i) {
+        if (fs.existsSync(index) && read(index).timeframes === count) return read(index);
+        if (receiver.exitCode !== null) throw Error('Early EICrecon exit');
+        await wait(100);
+      }
+      throw Error('No publication at ' + count);
+    };
+    try {
+      await page.selectOption('#interval', '1');
+      const first = await published(40);
+      await verify(page, first);
+      await page.click('#toggle');
+      seen(40);
+      const second = await published(240);
+      await wait(1450);
+      assert.equal(await page.getAttribute('#active', 'data-snapshot'), String(first.snapshot_id));
+      await page.click('#refresh');
+      await verify(page, second);
+      assert.equal(await page.textContent('#mode'), 'Paused');
+      // Delay and fail the first fetch of the final file. No second poll
+      // should begin while the first download is still pending.
+      seen(240);
+      const last = await published(480);
+      let polls = 0;
+      const countPoll = request => { if (request.url().endsWith('/latest.json')) ++polls; };
+      page.on('request', countPoll);
+      await page.route('**/' + last.file, async route => {
+        await wait(1350);
+        await route.fulfill({status: 503});
+      }, {times: 1});
+      await page.click('#toggle');
+      await page.waitForSelector('#notice.error:visible');
+      page.off('request', countPoll);
+      assert.equal(polls, 1);
+      assert.equal(await page.getAttribute('#active', 'data-snapshot'), String(second.snapshot_id));
+      console.log('No overlapping polls during a slow fetch, previous view retained on HTTP 503');
+      assert(last.snapshot_id > second.snapshot_id && second.snapshot_id > first.snapshot_id);
+      await verify(page, last, 'live');
+      assert(await page.isHidden('#notice'));
+      console.log('Automatic recovery to the new snapshot passed');
+      await page.click('#active .correlations article:first-child button');
+      await page.waitForSelector('dialog svg path');
+      await page.click('#close');
+      assert.equal(receiver.exitCode, null);
+      seen(480);
+      assert.equal((await ended)[0], 0);
+      await page.reload();
+      await verify(page, last);
+      console.log('Live automatic, pause, manual, resume, detail and cold reload after EOS passed');
+    } finally {
+      if (receiver.exitCode === null) receiver.kill();
+    }
+  });
+}
+
+(async () => {
+  const browser = await chromium.launch({channel: process.env.BROWSER_CHANNEL || 'chrome'});
+  try {
+    console.log('Browser', browser.version());
+    await checkExisting(browser);
+    await checkLive(browser);
+    assert.deepEqual(errors, []);
+    console.log('All dashboard checks passed without external HTTP requests');
+  } finally {
+    await browser.close();
+  }
+})().catch(error => { console.error(error); process.exitCode = 1; });

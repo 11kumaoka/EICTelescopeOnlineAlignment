@@ -234,3 +234,101 @@ six-layer tracking TFs. The receiver FIFO holds the full burst. Each
 configuration runs three times with monitoring and audit outputs enabled.
 Rates include sender startup, transport, reconstruction, EOS, final ROOT
 writes and receiver exit. They exclude receiver initialization.
+
+## Step 2b browser dashboard
+
+Run the following from the repository root. Prepare JSROOT once while the
+pinned EIC Docker image is available. This copies JSROOT 7.10.1 and its
+license from the image into `external/jsroot-7.10.1/`. The installer and
+server check the SHA-256 of the standalone bundle. For an offline host,
+copy that directory along with the checkout.
+
+```sh
+bash visualization/mosaix/prepare.sh
+python3 visualization/mosaix/server.py --snapshots monitoring --port 8080
+```
+
+Open [the local dashboard](http://127.0.0.1:8080/) in a modern browser.
+Use the host path corresponding to `MosaixMonitoring:snapshotDirectory`.
+For example, `/work/result/run42/monitoring` inside the container maps to
+`result/run42/monitoring` on the host. The server can start before the
+directory exists or after EICrecon exits. Stop it with Ctrl+C.
+
+Serving needs only Python 3 on Linux or macOS and the prepared bundle.
+The server binds to IPv4 loopback and accepts just the dashboard assets,
+`latest.json` and numbered ROOT snapshots. Use a dedicated directory.
+No directory listing, repository browsing, symlinked snapshot files,
+uploads or remote resources are enabled.
+
+### Using the dashboard
+
+- **Correlations** opens first. The top row compares X and the bottom
+  row compares Y. The horizontal axis uses the reference layer specified
+  in the snapshot. The vertical axis uses each other layer in turn.
+- **Hit maps** shows the six X–Y maps. Total hits sums their entries.
+- **Data quality** shows the two quality histograms. Header timeframes
+  come from `latest.json`. The histogram entries include quality categories.
+- Use the top-right icon on a plot for a larger JSROOT view. Drag to zoom
+  and use the context menu for details. The dialog holds the current
+  snapshot until closed. Pause polling to inspect plots across tabs.
+- The interval defaults to two seconds. **Refresh** works while paused.
+  **Resume** immediately checks for a new snapshot. **Retrieved** is the
+  browser's last successful snapshot acquisition time. **Captured** is
+  the writer timestamp. Both use local time. An unchanged snapshot gives
+  no indication of DAQ health.
+
+The browser fetches an uncached index and downloads each new ROOT file
+in a single GET. JSROOT reads the complete ArrayBuffer locally. This
+avoids range requests racing retention. The client checks the embedded
+metadata and each histogram's entries, then swaps all 18 staged plots and
+the header together. It schedules the next poll after completion. A
+missing ROOT file triggers one immediate index retry. Errors leave the
+previous display intact. New histogram views can be registered in
+`views` in `visualization/mosaix/dashboard.js`.
+
+### Browser regression and results
+
+The browser regression uses Node.js, Playwright and Chrome on the host,
+plus the Step 2a build in Docker. The following example starts from the
+Step 2a validation output. Use a new output directory each time.
+Install the test dependency while online if it is not already present.
+
+```sh
+npm install --prefix external/dashboard-test playwright@1.62.1
+NODE_PATH="$PWD/external/dashboard-test/node_modules" \
+  node validation/check_mosaix_dashboard.cjs \
+  "$d/snapshot-check/live-4/snapshots" "$d/build" "$d/browser-check" \
+  >"$d/browser-check.log" 2>&1
+```
+
+For a fresh standalone demonstration with a simulated board-time input,
+the following command generates the same kind of dense six-layer data.
+It requires no Node.js installation.
+
+```sh
+bash environment/run.sh python3 -B -m validation.dashboard_replay \
+  --build "$d/build" --output "$d/dashboard-demo"
+python3 visualization/mosaix/server.py --snapshots "$d/dashboard-demo/snapshots"
+```
+
+The Step 2b check used Chrome 159.0.8154.60, Playwright 1.62.1 and Node
+24.24.0. All browser requests stayed on loopback. The reference-0 MXTF
+snapshot showed 5 TFs, 16 hits and 11 entries in the timeframes histogram.
+A four-worker EICrecon replay with reference layer 2 produced these
+checkpoints before EOS.
+
+| Processed TFs | Hits | Browser check |
+| ---: | ---: | --- |
+| 40 | 2,353 | Automatic first display |
+| 240 | 14,052 | Paused display retained, manual refresh succeeded |
+| 480 | 28,143 | Resumed polling recovered after a delayed HTTP 503 |
+
+All 18 displayed entry counts matched the ROOT objects. The check also
+passed for initial waiting, restricted paths, corrupt ROOT data, a
+retention race, non-overlapping updates, plot expansion and a fresh page
+load after EOS. The existing 11 CTests, hit, parent, child, Step 1.5 and
+Step 2a regressions passed.
+
+Screenshots from Chrome show the simulated [correlations](mosaix-dashboard/live-correlations.png)
+and [hit maps](mosaix-dashboard/live-hits.png) at 480 TFs and the existing
+MXTF [data quality view](mosaix-dashboard/existing-quality.png).

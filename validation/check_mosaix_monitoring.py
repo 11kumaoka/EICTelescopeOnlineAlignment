@@ -62,7 +62,7 @@ def parameters(output, geometry, reference):
     ]
 
 
-def board_run(build, output, geometry, threads):
+def board_run(build, output, geometry, threads, *, reference=0, extra=(), send=None):
     output.mkdir()
     plugins = "log,dd4hep,evaluator,acts,algorithms_init,beam,TelescopeStreaming,MosaixSplitting,MosaixChildAudit,MosaixMonitoring"
     env = os.environ | {key: f"{build}:{os.environ.get(key, '')}"
@@ -72,16 +72,19 @@ def board_run(build, output, geometry, threads):
         ready = output / "ready.json"
         command = ["eicrecon", "-Pplugins_to_ignore=default", f"-Pplugins={plugins}",
                    f"-Pnthreads={threads}", "-Ptelescope_zmq_source:run_id=monitor-board",
-                   f"-Ptelescope_zmq_source:ready_file={ready}", *parameters(output, geometry, 0),
+                   f"-Ptelescope_zmq_source:ready_file={ready}", *parameters(output, geometry, reference), *extra,
                    f"mosaix-tf-ack:{endpoint}"]
         receiver = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
         try:
             wait_ready(ready, receiver)
-            payload = "".join(json.dumps(frame) + "\n" for frame in board_fixture()) + "EOS 3\n"
+            sender = [build / "streaming_zeromq/MosaixTimeframeSender", endpoint, "21"]
             with (output / "sender.log").open("x") as sender_log:
-                subprocess.run([build / "streaming_zeromq/MosaixTimeframeSender", endpoint, "21"],
-                               input=payload, text=True, check=True, timeout=60,
-                               stdout=sender_log, stderr=subprocess.STDOUT)
+                if send:
+                    send(sender, sender_log, receiver)
+                else:
+                    payload = "".join(json.dumps(frame) + "\n" for frame in board_fixture()) + "EOS 3\n"
+                    subprocess.run(sender, input=payload, text=True, check=True, timeout=60,
+                                   stdout=sender_log, stderr=subprocess.STDOUT)
             if receiver.wait(timeout=60):
                 raise RuntimeError(f"EICrecon failed. See {output / 'receiver.log'}")
         finally:
