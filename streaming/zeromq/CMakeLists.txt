@@ -67,3 +67,7 @@ endif()
 add_executable(MosaixTimeframeSender tools/MosaixTimeframeSender.cc)
 target_link_libraries(MosaixTimeframeSender PRIVATE
   TelescopeZmqTransport TelescopeTimeframeSerialization)
+
+add_executable(MosaixMxtfSender tools/MosaixMxtfSender.cc)
+target_link_libraries(MosaixMxtfSender PRIVATE
+  MosaixZmqTransport nlohmann_json::nlohmann_json)

@@ -12,6 +12,7 @@ import zmq
 
 from research_common import write_json
 
+from . import mxtf
 from .mxcr import FormatError, MixedStreamDecoder
 from .mxcr_filesink import MAX_CHUNK
 from .mxcr_tf import DirectTFBuilder, Policy
@@ -26,7 +27,11 @@ def stop_sender(process):
 
 
 def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Policy(),
-            idle_ms=10000):
+            idle_ms=10000, mxtf_ready=None):
+    width_ps = None
+    if mxtf_ready is not None:
+        width_ps = mxtf.receiver_width(json.loads(mxtf_ready.read_text()), downstream, run)
+    encoding = 'MXTF' if width_ps is not None else 'ETFB'
     if len(endpoints) != 6 or len(set(endpoints)) != 6 or idle_ms <= 0:
         raise ValueError('Expected six distinct receiver endpoints and a positive idle timeout')
     output.mkdir(parents=True)
@@ -58,9 +63,12 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
         def publish(now, *, eos=False):
             for parent, closed_at in builder.ready(now, eos=eos):
                 line = json.dumps(parent, separators=(',', ':')) + '\n'
+                parents.write(line)
+                if width_ps is not None:
+                    projected = mxtf.project(parent, width_ps)
+                    line = json.dumps(projected, separators=(',', ':')) + '\n'
                 process.stdin.write(line.encode())
                 process.stdin.flush()
-                parents.write(line)
                 print(json.dumps(dict(index=parent['frame']['index'],
                                       boundary_received_ns=closed_at,
                                       enqueued_ns=time.monotonic_ns())), file=latencies)
@@ -77,20 +85,27 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
                     layer = sockets[socket]
                     raw = socket.recv()
                     stream = parser[layer]
+                    had_header = stream.header is not None
                     try:
                         if raw:
                             for record in stream.feed(raw):
                                 if builder.layers[layer].timing is None:
                                     builder.header(layer, stream.header)
                                 builder.observe(layer, record, now)
-                            continue
-                        stream.finish()
+                        else:
+                            stream.finish()
                     except (FormatError, ValueError) as error:
                         fields = dict(detail=str(error))
                         if isinstance(error, FormatError):
                             fields['offset'] = error.offset
                         builder.report(layer, 'invalid_input', **fields)
                         clean = False
+                    else:
+                        if width_ps is not None and not had_header and stream.header is not None:
+                            mxtf.check_width(layer, stream.header.clock_hz,
+                                             stream.header.sync_interval_cycles, width_ps)
+                        if raw:
+                            continue
                     poller.unregister(socket)
                     sockets.pop(socket)
                 publish(now)
@@ -105,15 +120,17 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
             process.stdin.write(f'EOS {builder.count}\n'.encode())
             process.stdin.close()
             if process.wait(timeout=idle_ms / 1000):
-                raise ValueError(f'ETFB sender failed, see {output / "sender.log"}')
+                raise ValueError(f'{encoding} sender failed, see {output / "sender.log"}')
             end = time.monotonic_ns()
         finally:
             stop_sender(process)
         result = dict(frames=builder.count, counters=dict(builder.stats), clean_input=clean,
                       elapsed_s=(end - (first_rx or started)) / 1e9,
                       first_receive_ns=first_rx, transport_eos_ns=end,
-                      builder_peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
-                      etfb_sender_peak_rss_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+                      builder_peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        result[f'{encoding.lower()}_sender_peak_rss_kib'] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        if width_ps is not None:
+            result.update(payload_encoding='mxtf-flatbuffers', integration_window_ps=width_ps)
         write_json(output / 'summary.json', result)
         if not clean:
             raise ValueError(f'Invalid or incomplete MXCR input, see {output / "audit.jsonl"}')
@@ -124,7 +141,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input-config', type=Path, required=True)
     parser.add_argument('--output-dir', type=Path, required=True)
-    parser.add_argument('--etfb-sender', type=Path, required=True)
+    senders = parser.add_mutually_exclusive_group(required=True)
+    senders.add_argument('--etfb-sender', type=Path)
+    senders.add_argument('--mxtf-sender', type=Path)
+    parser.add_argument('--mxtf-ready', type=Path, help='Current EICrecon MXTF ready receipt')
     parser.add_argument('--output-endpoint', required=True)
     parser.add_argument('--run-number', type=int, default=0)
     parser.add_argument('--idle-ms', type=int, default=10000)
@@ -133,14 +153,19 @@ def main():
     parser.add_argument('--timeout-ms', type=int, default=100)
     parser.add_argument('--counter-lag-windows', type=int, default=64)
     args = parser.parse_args()
+    if bool(args.mxtf_sender) != bool(args.mxtf_ready):
+        parser.error('--mxtf-sender and --mxtf-ready must be used together')
     try:
         config = json.loads(args.input_config.read_text())
         rows = config['layers']
         if [row['layer'] for row in rows] != list(range(6)):
             raise ValueError('Expected receiver layers 0 to 5 in order')
+        if args.mxtf_sender and any(row.get('calibration_offset_ps', 0) != 0 for row in rows):
+            raise ValueError('Nonzero calibration_offset_ps unsupported in MXTF')
         result = receive([row['endpoint'] for row in rows],
                          [row['gta_to_logical_tile'] for row in rows], args.output_dir,
-                         sender=args.etfb_sender, downstream=args.output_endpoint, run=args.run_number,
+                         sender=args.etfb_sender or args.mxtf_sender, mxtf_ready=args.mxtf_ready,
+                         downstream=args.output_endpoint, run=args.run_number,
                          policy=Policy(args.wait_ms, args.progress_windows, args.timeout_ms,
                                        args.counter_lag_windows), idle_ms=args.idle_ms)
         print(json.dumps(result))

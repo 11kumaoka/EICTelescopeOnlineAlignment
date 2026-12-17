@@ -693,9 +693,7 @@ void TelescopeZmqEventSource::Open() {
                                      0));
       }
       if (!m_readyPath.empty()) {
-        writeNewJson(
-            m_readyPath,
-            withPayloadCompatibility(GetLevel() == JEventLevel::Timeslice, m_mxtf,
+        auto ready = withPayloadCompatibility(GetLevel() == JEventLevel::Timeslice, m_mxtf,
                 {{"schema", kReadySchema},
                  {"pid", ::getpid()},
                  {"run_id", *m_runId},
@@ -704,7 +702,12 @@ void TelescopeZmqEventSource::Open() {
                  {"advertised_endpoint", advertised},
                  {"poll_timeout_ms", *m_timeoutMs},
                  {"max_payload_bytes", *m_maxPayloadBytes},
-                 {"high_water_mark", *m_highWaterMark}}));
+                 {"high_water_mark", *m_highWaterMark}});
+        if (m_mxtf) {
+          ready["run_number"] = *m_runNumber;
+          ready["integration_window_ps"] = *m_windowPs;
+        }
+        writeNewJson(m_readyPath, ready);
       }
     } catch (const std::exception &error) {
       m_receiver.reset();
