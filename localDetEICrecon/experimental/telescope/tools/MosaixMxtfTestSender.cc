@@ -22,7 +22,8 @@ int main(int argc, char **argv) {
       }
       throw std::runtime_error("invalid MXTF acknowledged");
     }
-    if (argc != 2) throw std::runtime_error("expected ENDPOINT [--invalid]");
+    const bool tracking = argc == 3 && std::string_view(argv[2]) == "--tracking";
+    if (argc != 2 && !tracking) throw std::runtime_error("expected ENDPOINT [--invalid|--tracking]");
     MosaixZmqSender sender(argv[1], 73);
     MosaixTimeframe tf{0, {}};
     for (std::uint8_t layer = 0; layer < 6; ++layer)
@@ -32,6 +33,12 @@ int main(int argc, char **argv) {
     sender.send({1, {}});
     sender.send({2, {{4, 0, 12, 34, 3}, {4, 0, 12, 34, 4}}});
     sender.send({3, {{0, 11, 0, 0, 100}}});
+    if (tracking) {
+      MosaixTimeframe straight{4, {}};
+      for (std::uint8_t layer = 0; layer < 6; ++layer)
+        straight.hits.push_back({layer, 0, 120, 30, 1});
+      sender.send(straight);
+    }
     sender.endStream();
   } catch (const std::exception &e) {
     std::cerr << e.what() << '\n';

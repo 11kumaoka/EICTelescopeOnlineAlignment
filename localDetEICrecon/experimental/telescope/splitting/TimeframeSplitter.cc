@@ -9,6 +9,7 @@
 #include <podio/Frame.h>
 #include <algorithm>
 #include <cmath>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -120,7 +121,25 @@ void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
 
 TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent& child,
                                                      int child_idx) {
-  if(child_idx==0) buildPhysicsEventMap(parent);
+  if (child_idx == 0) {
+    buildPhysicsEventMap(parent);
+    if (!m_parentAudit().empty()) {
+      using Assignment = ::telescope::GeometryAlignmentService::Assignment;
+      const auto assignments = parent.Get<Assignment>(::telescope::kMosaixAlignmentAssignment, false);
+      Json record{{"run", parent.GetRunNumber()}, {"tfID", parent.GetEventNumber()},
+                  {"children", m_physicsEventMap.size()}, {"hits", m_rawTrackerHits_inCol()->size()}};
+      if (!assignments.empty()) {
+        if (assignments.size() != 1 || !assignments.front()->snapshot)
+          throw std::runtime_error("Invalid MOSAIX parent alignment for audit");
+        record["alignmentVersion"] = assignments.front()->snapshot->version;
+        record["inputSequence"] = assignments.front()->sequence;
+      }
+      std::ofstream audit;
+      audit.exceptions(std::ios::failbit | std::ios::badbit);
+      audit.open(m_parentAudit(), std::ios::app);
+      audit << record.dump() << std::endl;
+    }
+  }
   if(m_physicsEventMap.empty()) return Result::KeepChildNextParent;
   if(child_idx<0 || size_t(child_idx)>=m_physicsEventMap.size())
     throw std::runtime_error("MOSAIX track candidate index out of range");

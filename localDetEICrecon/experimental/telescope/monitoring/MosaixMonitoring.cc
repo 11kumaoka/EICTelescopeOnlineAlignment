@@ -1,0 +1,293 @@
+#include "MosaixTimeframeInfo.h"
+#include "../alignment/AlignmentContextFactory.h"
+
+#include <JANA/JApplication.h>
+#include <JANA/JEventProcessor.h>
+#include <JANA/Topology/JEventMapArrow.h>
+#include <JANA/Topology/JFoldArrow.h>
+#include <JANA/Topology/JTopologyBuilder.h>
+#include <JANA/Topology/JUnfoldArrow.h>
+#include <edm4eic/RawTrackerHitCollection.h>
+#include <edm4eic/TrackerHitCollection.h>
+#include <edm4hep/EventHeaderCollection.h>
+#include <TFile.h>
+#include <TH1D.h>
+#include <TH2D.h>
+#include <TROOT.h>
+
+#include <algorithm>
+#include <array>
+#include <boost/multiprecision/cpp_int.hpp>
+#include <cmath>
+#include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+using Info = eic::telescope::streaming::MosaixTimeframeInfo;
+using Time = boost::multiprecision::cpp_rational;
+constexpr unsigned layers = 6;
+
+struct Configuration {
+  std::string output = "monitoring.root";
+  std::string auditPath;
+  unsigned reference = 0;
+  int xBins = 240, yBins = 240;
+  double xMin = -30., xMax = 30., yMin = -30., yMax = 30.;
+};
+
+struct Interval { Time start, end; };
+
+Time rational(const Info::Tick& tick) {
+  return Time(tick.numerator) / tick.denominator;
+}
+
+std::optional<Interval> window(const Info& tf, const Info::Hit& hit) {
+  if (tf.timeBasis == Info::TimeBasis::BoardTicks) {
+    // Both endpoints are in a common board clock within a TF.
+    if (!tf.boardHz || !hit.closed || !hit.end ||
+        !hit.start.denominator || !hit.end->denominator)
+      return {};
+    Interval result{rational(hit.start), rational(*hit.end)};
+    if (result.start >= result.end) return {};
+    return result;
+  }
+  if (!hit.nominal || !hit.nominal->startSeconds.denominator ||
+      !hit.nominal->durationSeconds.denominator || !hit.nominal->durationSeconds.numerator)
+    return {};
+  const auto start = rational(hit.nominal->startSeconds);
+  return Interval{start, start + rational(hit.nominal->durationSeconds)};
+}
+
+struct Hit {
+  double x, y;
+  std::optional<Interval> time;
+};
+
+template <class Hist, class... Args>
+auto histogram(Args&&... args) {
+  // Initialize under a null ROOT directory without changing global AddDirectory state.
+  TDirectory::TContext context(nullptr);
+  auto value = std::make_unique<Hist>(std::forward<Args>(args)...);
+  value->SetDirectory(nullptr);
+  return value;
+}
+
+class MosaixMonitoring final : public JEventProcessor {
+public:
+  explicit MosaixMonitoring(Configuration config) : cfg(std::move(config)) {
+    SetLevel(JEventLevel::Timeslice);
+    SetTypeName("MosaixMonitoring");
+    if (cfg.reference >= layers || cfg.output.empty() || cfg.xBins < 1 || cfg.yBins < 1 ||
+        !std::isfinite(cfg.xMin) || !std::isfinite(cfg.xMax) || cfg.xMin >= cfg.xMax ||
+        !std::isfinite(cfg.yMin) || !std::isfinite(cfg.yMax) || cfg.yMin >= cfg.yMax)
+      throw std::invalid_argument("Invalid MosaixMonitoring axis, output or reference layer");
+    ROOT::EnableThreadSafety();
+    quality = histogram<TH1D>("timeframes", "Parent Timeslices", 4, 0., 4.);
+    const char* labels[] = {"total", "empty", "incomplete", "completeness_unknown"};
+    for (int index = 0; index < 4; ++index) quality->GetXaxis()->SetBinLabel(index + 1, labels[index]);
+    layerQuality = histogram<TH2D>("layer_quality", "Readout counts;Layer;Category", 6, 0., 6., 5, 0., 5.);
+    const char* categories[] = {"no_raw_hits", "coverage_issue", "late_hit", "incomplete_window_hit", "unknown_time_hit"};
+    for (int index = 0; index < 5; ++index)
+      layerQuality->GetYaxis()->SetBinLabel(index + 1, categories[index]);
+
+    for (unsigned layer = 0; layer < layers; ++layer) {
+      const std::string id = std::to_string(layer);
+      maps[layer] = histogram<TH2D>(("hit_xy_l" + id).c_str(), ("Layer " + id +
+          ";Monitoring X [mm];Monitoring Y [mm]").c_str(),
+          cfg.xBins, cfg.xMin, cfg.xMax, cfg.yBins, cfg.yMin, cfg.yMax);
+      if (layer == cfg.reference) continue;
+      const auto suffix = "_ref" + std::to_string(cfg.reference) + "_l" + id;
+      xx[layer] = histogram<TH2D>(("corr_x" + suffix).c_str(),
+          "Overlapping windows;Reference X [mm];Layer X [mm]",
+          cfg.xBins, cfg.xMin, cfg.xMax, cfg.xBins, cfg.xMin, cfg.xMax);
+      yy[layer] = histogram<TH2D>(("corr_y" + suffix).c_str(),
+          "Overlapping windows;Reference Y [mm];Layer Y [mm]",
+          cfg.yBins, cfg.yMin, cfg.yMax, cfg.yBins, cfg.yMin, cfg.yMax);
+    }
+  }
+
+  void Process(const std::shared_ptr<const JEvent>& event) override {
+    if (event->GetLevel() != JEventLevel::Timeslice)
+      throw std::runtime_error("MOSAIX monitoring expected a parent Timeslice");
+    const auto& header = event->GetCollection<edm4hep::EventHeader>("EventHeader")->at(0);
+    const auto* tf = event->GetSingle<Info>();
+    const auto* raw = event->GetCollection<edm4eic::RawTrackerHit>("MosaixRawHits");
+    const auto* rec = event->GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
+    const auto assignments = event->Get<telescope::GeometryAlignmentService::Assignment>(
+        telescope::kMosaixAlignmentAssignment, false);
+    if (assignments.size() > 1 || (!assignments.empty() && !assignments.front()->snapshot))
+      throw std::runtime_error("Invalid MOSAIX alignment assignment");
+    const std::optional<std::uint64_t> version = assignments.empty() ? std::nullopt :
+        std::optional<std::uint64_t>{assignments.front()->snapshot->version};
+    if (tf->index != event->GetEventNumber() || tf->index != header.getEventNumber() ||
+        event->GetRunNumber() != header.getRunNumber() || tf->hits.size() != raw->size())
+      throw std::runtime_error("MOSAIX parent identity or raw-hit metadata mismatch");
+
+    std::array<std::vector<Hit>, layers> hits;
+    std::array<std::array<unsigned, 5>, layers> counts{};
+    for (auto& layer : counts) layer[0] = 1;
+    std::vector<std::optional<Interval>> windows;
+    windows.reserve(raw->size());
+    for (const auto& meta : tf->hits) {
+      auto& count = counts.at(meta.layer);
+      count[0] = 0;
+      count[2] += meta.late;
+      const bool incomplete = tf->timeBasis == Info::TimeBasis::BoardTicks &&
+                              (!meta.closed || !meta.end);
+      count[3] += incomplete;
+      auto interval = window(*tf, meta);
+      count[4] += !interval;
+      windows.push_back(meta.late ? std::nullopt : std::move(interval));
+    }
+    for (unsigned layer = 0; layer < layers; ++layer) {
+      const auto source = "layer" + std::to_string(layer);
+      counts[layer][1] = !tf->layerIssues[layer].empty() ||
+          std::ranges::find(tf->missingWatermarks, source) != tf->missingWatermarks.end() ||
+          std::ranges::find(tf->unresolvedLayers, source) != tf->unresolvedLayers.end();
+    }
+    for (const auto hit : *rec) {
+      const auto linked = hit.getRawHit();
+      if (!linked.isAvailable()) throw std::runtime_error("MOSAIX RecHit has no RawHit relation");
+      const auto id = linked.getObjectID();
+      if (id.index < 0 || static_cast<std::size_t>(id.index) >= raw->size() ||
+          raw->at(id.index).getObjectID() != id || raw->at(id.index).getCellID() != hit.getCellID())
+        throw std::runtime_error("MOSAIX RecHit has an inconsistent RawHit relation in run " +
+            std::to_string(header.getRunNumber()) + " TF " + std::to_string(tf->index) +
+            " alignment " + (version ? std::to_string(*version) : "unassigned"));
+      const auto point = hit.getPosition();
+      if (!std::isfinite(point.y) || !std::isfinite(point.z))
+        throw std::runtime_error("MOSAIX RecHit has a non-finite transverse position");
+      hits[tf->hits[id.index].layer].push_back({point.y, point.z, windows[id.index]});
+    }
+
+    std::lock_guard lock(mutex);
+    if (!cfg.auditPath.empty()) {
+      std::ofstream audit;
+      audit.exceptions(std::ios::failbit | std::ios::badbit);
+      audit.open(cfg.auditPath, std::ios::app);
+      audit << header.getRunNumber() << ' ' << tf->index << ' '
+            << (version ? std::to_string(*version) : "unassigned") << std::endl;
+    }
+    quality->Fill(0.5);
+    if (raw->empty()) quality->Fill(1.5);
+    const bool coverageIssue = !tf->boardIssues.empty() || std::ranges::any_of(
+        counts, [](const auto& layer) { return layer[1] != 0; });
+    if (tf->timeBasis == Info::TimeBasis::BoardTicks) {
+      if (!tf->complete) quality->Fill(2.5);
+    } else if (coverageIssue) quality->Fill(2.5);
+    else quality->Fill(3.5);
+    for (unsigned layer = 0; layer < layers; ++layer) {
+      for (unsigned category = 0; category < counts[layer].size(); ++category)
+        if (counts[layer][category])
+          layerQuality->Fill(layer + .5, category + .5, counts[layer][category]);
+      for (const auto& hit : hits[layer]) maps[layer]->Fill(hit.x, hit.y);
+      if (layer != cfg.reference) correlate(layer, hits[cfg.reference], hits[layer]);
+    }
+  }
+
+  void Finish() override {
+    std::lock_guard lock(mutex);
+    TDirectory::TContext context;
+    TFile file(cfg.output.c_str(), "CREATE");
+    if (file.IsZombie()) throw std::runtime_error("Cannot create MOSAIX monitoring ROOT: " + cfg.output);
+    auto write = [](const TH1& h) {
+      if (h.Write() <= 0) throw std::runtime_error("Cannot write MOSAIX monitoring histogram");
+    };
+    write(*quality);
+    write(*layerQuality);
+    for (unsigned layer = 0; layer < layers; ++layer) {
+      write(*maps[layer]);
+      if (layer != cfg.reference) { write(*xx[layer]); write(*yy[layer]); }
+    }
+    file.Close();
+    if (file.TestBit(TFile::kWriteError)) throw std::runtime_error("MOSAIX monitoring ROOT write failed");
+  }
+
+private:
+  void correlate(unsigned layer, const std::vector<Hit>& reference, const std::vector<Hit>& other) {
+    // Visit starts in order and retain only intervals that still overlap the
+    // current start. An endpoint touching a start has no overlap.
+    std::vector<std::pair<unsigned, const Hit*>> ordered;
+    for (const auto& hit : reference) if (hit.time) ordered.emplace_back(0, &hit);
+    for (const auto& hit : other) if (hit.time) ordered.emplace_back(1, &hit);
+    std::ranges::sort(ordered, [](const auto& a, const auto& b) {
+      return a.second->time->start < b.second->time->start;
+    });
+    std::array<std::multimap<Time, const Hit*>, 2> active;
+    for (const auto& [side, hit] : ordered) {
+      auto& opposite = active[1 - side];
+      opposite.erase(opposite.begin(), opposite.upper_bound(hit->time->start));
+      for (const auto& [end, match] : opposite) {
+        const Hit& ref = side == 0 ? *hit : *match;
+        const Hit& target = side == 0 ? *match : *hit;
+        xx[layer]->Fill(ref.x, target.x);
+        yy[layer]->Fill(ref.y, target.y);
+      }
+      active[side].emplace(hit->time->end, hit);
+    }
+  }
+
+  Configuration cfg;
+  std::mutex mutex;
+  std::unique_ptr<TH1D> quality;
+  std::unique_ptr<TH2D> layerQuality;
+  std::array<std::unique_ptr<TH2D>, layers> maps, xx, yy;
+};
+// In the pinned JANA topology the Fold child port is routed to Map2 at the
+// parent level. With a Timeslice processor present, that hands it a recycled
+// PhysicsEvent instead of the released parent. Route the released parent to
+// the same processor queue as zero-child parents and recycle the child.
+void routeParentTimeslices(JTopologyBuilder& topology) {
+  JArrow* fold = nullptr;
+  JArrow* unfold = nullptr;
+  JArrow* map = nullptr;
+  for (auto* arrow : topology.arrows) {
+    if (arrow->get_name() == "TimesliceFold") fold = arrow;
+    if (arrow->get_name() == "TimesliceUnfold") unfold = arrow;
+    if (arrow->get_name() == "TimesliceMap2") map = arrow;
+  }
+  if (!fold || !unfold || !map) return;
+  const auto* parentQueue = map->get_port(JEventMapArrow::EVENT_IN).queue;
+  auto& child = fold->get_port(JFoldArrow::CHILD_OUT);
+  auto& parent = fold->get_port(JFoldArrow::PARENT_OUT);
+  if (parentQueue && child.queue == parentQueue &&
+      unfold->get_port(JUnfoldArrow::REJECTED_PARENT_OUT).queue == parentQueue &&
+      parent.pool && !parent.queue) {
+    auto* childPool = unfold->get_port(JUnfoldArrow::CHILD_IN).pool;
+    if (!childPool) throw std::runtime_error("MOSAIX monitoring cannot locate the PhysicsEvent pool");
+    parent.pool = nullptr;
+    parent.queue = child.queue;
+    child.queue = nullptr;
+    child.pool = childPool;
+  }
+}
+
+}
+
+extern "C" void InitPlugin(JApplication* app) {
+  InitJANAPlugin(app);
+  Configuration cfg;
+  app->SetDefaultParameter("MosaixMonitoring:audit", cfg.auditPath, "Optional run, TF ID and alignment log");
+  app->SetDefaultParameter("MosaixMonitoring:output", cfg.output, "New ROOT output file");
+  app->SetDefaultParameter("MosaixMonitoring:referenceLayer", cfg.reference, "Correlation reference layer (0–5)");
+  app->SetDefaultParameter("MosaixMonitoring:xBins", cfg.xBins, "Number of transverse X bins");
+  app->SetDefaultParameter("MosaixMonitoring:xMin", cfg.xMin, "Lower transverse X bound in mm");
+  app->SetDefaultParameter("MosaixMonitoring:xMax", cfg.xMax, "Upper transverse X bound in mm");
+  app->SetDefaultParameter("MosaixMonitoring:yBins", cfg.yBins, "Number of transverse Y bins");
+  app->SetDefaultParameter("MosaixMonitoring:yMin", cfg.yMin, "Lower transverse Y bound in mm");
+  app->SetDefaultParameter("MosaixMonitoring:yMax", cfg.yMax, "Upper transverse Y bound in mm");
+  app->Add(new MosaixMonitoring(std::move(cfg)));
+  auto topology = app->GetService<JTopologyBuilder>();
+  topology->set_configure_fn([previous = topology->m_configure_topology](JTopologyBuilder& builder) {
+    if (previous) previous(builder);
+    else builder.attach_level(JEventLevel::Run, nullptr, nullptr);
+    routeParentTimeslices(builder);
+  });
+}

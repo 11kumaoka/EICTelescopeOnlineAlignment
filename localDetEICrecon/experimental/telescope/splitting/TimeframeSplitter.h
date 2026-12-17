@@ -10,6 +10,7 @@
 #include <edm4hep/EventHeaderCollection.h>
 #include <cstdint>
 #include <vector>
+#include <string>
 
 namespace eicrecon::telescope::splitting {
 
@@ -28,6 +29,9 @@ struct TimeframeSplitter : public JEventUnfolder {
 
 private:
   ConfigT m_config;
+  std::string m_auditPath;
+  ParameterRef<std::string> m_parentAudit{
+      this, "parent_audit", m_auditPath, "Optional parent audit JSONL before child emission"};
   ParameterRef<double> m_timeResolution_MOSAIX{
       this, "timeResolution_MOSAIX", m_config.timeResolution_MOSAIX,
       "Fallback window width (ns) only for explicitly enabled open windows"};
