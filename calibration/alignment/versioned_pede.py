@@ -26,6 +26,28 @@ def publish_json(path, data):
     temporary.replace(path)
 
 
+def independent_solution(binary, labels, count, mosaix):
+    normal = np.zeros((len(labels), len(labels)))
+    rhs = np.zeros(len(labels))
+    observed = set()
+    decoded = 0
+    for block in records(binary):
+        decoded += 1
+        keys = {key for row in block for key in row[3]}
+        if mosaix and (len(block) != 12 or keys != set(labels)):
+            raise ValueError("Invalid MOSAIX measurement count or labels")
+        observed.update(keys)
+        info, values, _ = profile(block, labels, require_global_rank=False)
+        normal += info
+        rhs += values
+    if decoded != count or observed != set(labels) or np.linalg.matrix_rank(normal) != len(labels):
+        raise ValueError("Versioned Mille record count, label map or rank mismatch")
+    if not all(math.isfinite(x) for x in (*rhs, *normal.flat)):
+        raise ValueError("Non-finite Mille fit")
+    expected = np.linalg.solve(normal, rhs)
+    return expected, normal
+
+
 def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
     started_ns = time.time_ns()
     metadata = json.loads(receipt.read_text())
@@ -62,24 +84,7 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
     if mosaix and "fit_id" in metadata and (metadata["binary_sha256"] != before
                                              or metadata["parent_version"] != version):
         raise ValueError("MOSAIX binary or parent changed since sealing")
-    normal = np.zeros((len(labels), len(labels)))
-    rhs = np.zeros(len(labels))
-    observed = set()
-    decoded = 0
-    for block in records(binary):
-        decoded += 1
-        keys = {key for row in block for key in row[3]}
-        if mosaix and (len(block) != 12 or keys != set(labels)):
-            raise ValueError("Invalid MOSAIX measurement count or labels")
-        observed.update(keys)
-        info, values, _ = profile(block, labels, require_global_rank=False)
-        normal += info
-        rhs += values
-    if decoded != count or observed != set(labels) or np.linalg.matrix_rank(normal) != len(labels):
-        raise ValueError("Versioned Mille record count, label map or rank mismatch")
-    if not all(math.isfinite(x) for x in (*rhs, *normal.flat)):
-        raise ValueError("Non-finite Mille fit")
-    expected = np.linalg.solve(normal, rhs)
+    expected, normal = independent_solution(binary, labels, count, mosaix)
 
     try:
         fitted, status, pede_seconds = run_pede(binary, before, job, labels, build, timeout,

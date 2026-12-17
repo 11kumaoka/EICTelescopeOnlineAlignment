@@ -513,6 +513,7 @@ void TelescopeZmqEventSource::publishMosaixState(uint64_t sequence) {
   }
   m_active["version"] = m_alignmentVersion;
   m_active["pid"] = ::getpid();
+  if (!m_policyHash.empty()) m_active["quality_policy_sha256"] = m_policyHash;
   m_active["first_sequence"] = sequence;
   m_active["snapshot_sha256"] = telescope::mosaixSnapshot(m_alignmentIdentity, m_alignmentVersion, m_liveTransforms);
   replaceJson(m_mailboxPath/("v"+std::to_string(m_alignmentVersion)+".json"), m_active);
@@ -529,7 +530,7 @@ void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
     const auto candidate = nlohmann::json::parse(input);
     if (GetLevel() == JEventLevel::Timeslice) {
       m_approved = telescope::verifyMosaixApproval(candidate, m_active, m_mailboxPath,
-                                                  m_batchesPath, *m_allowWarnings);
+                                                  m_batchesPath, *m_allowWarnings, m_policyHash);
     } else if (candidate.at("schema") != "telescope-validated-alignment-v1" ||
         candidate.at("run_id") != *m_runId || candidate.at("validated") != true ||
         candidate.at("identity") != m_alignmentIdentity ||
@@ -607,6 +608,8 @@ void TelescopeZmqEventSource::Open() {
           throw JException("MOSAIX mailbox requires explicit simulation mode and versioned Mille");
         m_batchesPath = std::filesystem::absolute(params.GetParameterValue<std::string>("MosaixMille:output"));
         m_alignmentIdentity = telescope::mosaixIdentity(*GetApplication(), true);
+        if (!(*m_qualityPolicy).empty())
+          m_policyHash = telescope::alignmentFileDigest(*m_qualityPolicy);
       } else {
         m_alignmentIdentity = telescope::runAlignmentIdentity(*GetApplication());
       }

@@ -12,15 +12,18 @@ inline nlohmann::json verifyMosaixApproval(const nlohmann::json& candidate,
                                           const nlohmann::json& active,
                                           const std::filesystem::path& mailbox,
                                           const std::filesystem::path& batches,
-                                          bool allowWarnings) {
+                                          bool allowWarnings, const std::string& policyHash) {
   using Json = nlohmann::json;
   auto require = [](bool ok, const char* reason) {
     if (!ok) throw std::invalid_argument(reason);
   };
+  const bool automatic = candidate.at("status") == "quality_approved";
   require(candidate.at("schema") == "mosaix-simulation-approval-v1" &&
-          candidate.at("status") == "approved" && candidate.at("manual_approval") == true &&
-          candidate.at("holdout_validated") == false && candidate.at("applied") == false,
-          "Explicit simulation approval required");
+          candidate.at("applied") == false && candidate.at("manual_approval") == !automatic &&
+          candidate.at("holdout_validated") == automatic &&
+          candidate.value("automatic_approval", false) == automatic &&
+          (automatic ? !policyHash.empty() : candidate.at("status") == "approved"),
+          "Invalid or disabled simulation approval mode");
   for (auto key : {"run_id","run_number","identity","snapshot_sha256"})
     require(candidate.at(key) == active.at(key), "Wrong run, compact, config or snapshot");
   require(candidate.at("parent_version") == active.at("version") &&
@@ -78,17 +81,42 @@ inline nlohmann::json verifyMosaixApproval(const nlohmann::json& candidate,
                              {"translation_mm",delta},{"rotation_vector_rad",{0.,0.,0.}}});
   }
   require(candidate.at("corrections") == corrections, "Invalid MOSAIX tile mapping or displacement");
-  // Check the exact review artifact as well as the independently decoded fit.
-  const auto reviewed = job/"candidate.json";
-  require(candidate.at("candidate_sha256") == alignmentFileDigest(reviewed.string()) &&
-          candidate.at("approved_unix_ns").is_number_unsigned() &&
-          candidate.at("allow_simulation_warning").is_boolean(), "Missing review evidence");
+  require(candidate.at("approved_unix_ns").is_number_unsigned() &&
+          candidate.at("allow_simulation_warning").is_boolean(), "Missing approval evidence");
   auto original = candidate;
-  original.erase("candidate_sha256");
-  original.erase("approved_unix_ns");
-  original.update({{"status","awaiting_approval"},{"manual_approval",false},
-                   {"allow_simulation_warning",false}});
-  require(original == Json::parse(std::ifstream(reviewed)), "Approval differs from reviewed candidate");
+  if (automatic) {
+    const auto reportPath = job/"quality"/"decision.json";
+    const auto evidence = Json::parse(std::ifstream(reportPath));
+    original.erase("quality_sha256");
+    require(candidate.at("quality_sha256") == alignmentFileDigest(reportPath.string()) &&
+            evidence.at("policy_sha256") == policyHash && evidence.at("approved_candidate") == original &&
+            evidence.at("status") == "quality_approved" && evidence.at("automatic_approval") == true,
+            "Missing or changed quality decision");
+    const auto& checks = evidence.at("checks");
+    for (auto key : {"pede_exit","labels","rank","finite","independent_solution","track_count",
+                     "increment_limit","warning","active_snapshot","disjoint","common_count",
+                     "bias_gain","chi2_gain","all_tracks","acceptance","outliers","reversal",
+                     "policy","inputs_unchanged","snapshot_before_publication"})
+      require(checks.at(key) == true, "Missing or failed quality check");
+    const auto& policy = evidence.at("policy");
+    require(receipt.at("accepted_tracks") >= policy.at("min_tracks").get<unsigned>() &&
+            evidence.at("holdout").at("before").at("common").at("n") >= policy.at("min_common").get<unsigned>(),
+            "Insufficient statistics");
+    for (const auto& estimate : estimates)
+      require(std::abs(estimate.at("value").get<double>()) <= policy.at("max_increment_mm").get<double>(),
+              "Excessive automatic increment");
+    if (status == "1")
+      require(result.at("warning") == "Ended with warnings (bad measurements)" &&
+              policy.at("allowed_warning") == result.at("warning"), "Unexpected simulation warning");
+  } else {
+    const auto reviewed = job/"candidate.json";
+    require(candidate.at("candidate_sha256") == alignmentFileDigest(reviewed.string()), "Missing review evidence");
+    original.erase("candidate_sha256");
+    original.erase("approved_unix_ns");
+    original.update({{"status","awaiting_approval"},{"manual_approval",false},
+                     {"allow_simulation_warning",false}});
+    require(original == Json::parse(std::ifstream(reviewed)), "Approval differs from reviewed candidate");
+  }
   next["increment_mm"] = increments;
   next["cumulative_mm"] = cumulative;
   next["parent_snapshot_sha256"] = active.at("snapshot_sha256");

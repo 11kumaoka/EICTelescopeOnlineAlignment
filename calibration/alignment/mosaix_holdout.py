@@ -1,0 +1,166 @@
+"""Paired checks on frozen, independent six-layer simulation frames. No global fit."""
+from collections import Counter, defaultdict
+import copy
+import json
+
+import numpy as np
+
+from calibration.alignment.mosaix import geometry
+from calibration.alignment.mosaix_approval import read
+from calibration.reconstruction.mosaix import audit, reconstruct
+from research_common import digest
+
+
+def frames(path):
+    with path.open() as stream:
+        for index, line in enumerate(stream):
+            if line.strip() == f'EOS {index}' and not stream.read().strip():
+                return
+            data = json.loads(line)
+            frame = data['frame']
+            if frame['index'] != index or len(frame['layers']) != 6:
+                raise ValueError('Invalid simulation frame')
+            layers = []
+            for layer in range(6):
+                windows = frame['layers'][f'layer{layer}']['windows']
+                layers.append([(h['tile'], h['pixel_x'], h['pixel_z']) for w in windows for h in w['hits']])
+            yield data['run'], index, layers
+    raise ValueError('Missing EOS')
+
+
+def disjoint(training, holdout):
+    # Require independent run IDs and exclude any possible matching six-pixel
+    # track, including in multi-track frames and copies with renumbered TF IDs.
+    runs = set()
+    pixels = defaultdict(set)
+    for run, tf, layers in frames(training):
+        runs.add(run)
+        if all(layers):
+            for layer, hits in enumerate(layers):
+                for hit in hits:
+                    pixels[layer, hit].add(tf)
+    clean = set()
+    count = 0
+    holdout_runs = set()
+    for run, tf, layers in frames(holdout):
+        holdout_runs.add(run)
+        count += 1
+        if all(len(hits) == 1 for hits in layers):
+            clean.add(tf)
+        if all(layers):
+            matches = [set().union(*(pixels.get((i, h), ()) for h in hits)) for i, hits in enumerate(layers)]
+            if set.intersection(*matches):
+                raise ValueError('Shared six-layer hit combination')
+    if not pixels or len(runs) != 1 or len(holdout_runs) != 1 or runs & holdout_runs or not clean:
+        raise ValueError('Require separate training and holdout simulation runs')
+    return clean, dict(training_run=runs.pop(), holdout_run=holdout_runs.pop(), particles=count,
+                       training_sha256=digest(training), holdout_sha256=digest(holdout), shared_tracks=0)
+
+
+def append_move(config, moves):
+    config['updates'].append({str(layer): dict(translation_mm=moves[str(layer)],
+                                              rotation_vector_rad=[0., 0., 0.])
+                              for layer in range(1, 5)})
+
+
+def replay(folder, config, stream, n, args):
+    folder.mkdir()
+    model = geometry(config)
+    model.write_xml(folder/'reconstruction.xml', acts_metadata=True)
+    reconstruct(args.build, args.provider, folder, stream, n, 15)
+    _, stats = audit(folder, n)
+    basis = {}
+    for s in read(folder/'mille/surfaces.json'):
+        rot = model.tile_pose(s['layer'], s['tile']).rotation
+        basis[s['surface']] = s['layer'], 1000*np.asarray(rot)[1:, :2]
+    resolved, selected = [], []
+    # Per-primary contributions to the two ratios. Preserve empty frames.
+    totals = np.zeros((n, 3))
+    with (folder/'tracks.jsonl').open() as source:
+        for event in map(json.loads, source):
+            tf = event['tfID']
+            for name, target in [('resolvedTracks', resolved), ('alignmentTracks', selected)]:
+                for t in event[name]:
+                    residuals = []
+                    for state in t['states']:
+                        layer, rotation = basis[state['surface']]
+                        residuals.append((layer, rotation @ state['residualMM']))
+                    target.append((tf, t['chi2'], t['ndf'], t['outliers'], residuals))
+            totals[tf] += (len(event['resolvedTracks']), len(event['alignmentTracks']),
+                           sum(t['outliers'] for t in event['resolvedTracks']))
+    if not resolved or not selected or not np.isfinite(totals).all():
+        raise ValueError('No valid holdout sample')
+    return stats, resolved, selected, totals
+
+
+def summarize(tracks):
+    layers = [[] for _ in range(6)]
+    for _, _, _, _, hits in tracks:
+        for layer, delta in hits:
+            layers[layer].append(delta)
+    if not all(layers):
+        raise ValueError('Insufficient layer coverage')
+    means = np.array([np.mean(x, axis=0) for x in layers])
+    return dict(n=len(tracks), outliers=sum(t[3] for t in tracks),
+                chi2_ndf=sum(t[1] for t in tracks)/sum(t[2] for t in tracks),
+                mean_yz_um=means.tolist(), sigma_yz_um=[np.std(x, axis=0).tolist() for x in layers],
+                rms_yz_um=[np.sqrt(np.mean(np.square(x), axis=0)).tolist() for x in layers],
+                mean_rms_um=float(np.sqrt(np.mean(means**2))),
+                residual_rms_um=float(np.sqrt(np.mean(np.square(np.concatenate(layers))))))
+
+
+def paired(before, after, clean):
+    common = set(clean)
+    for _, _, selected, _ in (before, after):
+        common.intersection_update(i for i, n in Counter(t[0] for t in selected).items() if n == 1)
+    if len(common) < 2:
+        raise ValueError('Too few unique common tracks')
+    report, residuals, scores, ratios = {}, [], [], []
+    for name, (stats, resolved, selected, totals) in [('before', before), ('after', after)]:
+        matched = sorted((t for t in selected if t[0] in common), key=lambda t: t[0])
+        report[name] = dict(stats=stats, all=summarize(resolved), common=summarize(matched))
+        residuals.append(np.array([[dict(t[4])[i] for i in range(6)] for t in matched]).reshape(len(common), 12))
+        scores.append(np.array([t[1]/t[2] for t in matched]))
+        denom = totals[:, :1]
+        ratio = totals[:, 1:].sum(axis=0)/denom.sum()
+        ratios.append((ratio, (totals[:, 1:]-denom*ratio)/denom.mean()))
+    # Delete one matched primary at a time for the nonlinear RMS of layer means.
+    def leave_one(x):
+        return np.sqrt(np.mean(((x.sum(axis=0)-x)/(len(x)-1))**2, axis=1))
+    delta = leave_one(residuals[0])-leave_one(residuals[1])
+    chi = scores[0]-scores[1]
+    influence = ratios[1][1]-ratios[0][1]
+    x, y = (r.mean(axis=0) for r in residuals)
+    # Negative projection means the residual pattern reversed after correction.
+    projection = float(x @ y / (x @ x)) if x @ x > 0 else 0.
+    report['paired'] = dict(
+        bias_gain_um=report['before']['common']['mean_rms_um']-report['after']['common']['mean_rms_um'],
+        bias_se_um=float(np.std(delta)*np.sqrt(len(delta)-1)),
+        chi_gain=float(chi.mean()), chi_se=float(chi.std(ddof=1)/np.sqrt(len(chi))),
+        projection=projection)
+    for i, name in enumerate(('acceptance', 'outliers_per_resolved')):
+        report['paired'][name+'_change'] = float(ratios[1][0][i]-ratios[0][0][i])
+        report['paired'][name+'_se'] = float(influence[:, i].std(ddof=1)/np.sqrt(len(influence)))
+    json.dumps(report, allow_nan=False)
+    return report
+
+
+def evaluate(folder, args, active, candidate, stream, clean, n):
+    config = copy.deepcopy(read(args.base_config))
+    initial = folder/'initial.xml'
+    geometry(config).write_xml(initial, acts_metadata=True)
+    if digest(initial) != active['identity']['base_geometry_sha256']:
+        raise ValueError('Wrong reconstruction compact')
+    if active['version']:
+        append_move(config, active['cumulative_mm'])
+    fingerprint = digest(stream)
+    before = replay(folder/'before', config, stream, n, args)
+    moves = {str(i): [0., 0., 0.] for i in range(1, 5)}
+    for e in candidate['estimates']:
+        moves[str(e['layer'])]['XYZ'.index(e['axis'])] = e['value']
+    append_move(config, moves)
+    after = replay(folder/'after', config, stream, n, args)
+    for name in ('before', 'after'):
+        if read(folder/name/'replay.json')['sha256'] != fingerprint or digest(stream) != fingerprint:
+            raise ValueError('Holdout input changed')
+    return paired(before, after, clean)

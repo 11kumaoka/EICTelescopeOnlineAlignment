@@ -1,0 +1,81 @@
+"""Replay a frozen MOSAIX hit stream and verify the tracking and Mille audit journals."""
+from collections import Counter
+import json
+import subprocess
+from tempfile import TemporaryDirectory
+
+from calibration.reconstruction.operations import environment
+from geometry.mosaix import encode
+from research_common import digest, write_json
+from validation.check_direct_mxcr import wait_ready
+
+
+def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=(), live=None):
+    ready = directory/'ready.json'
+    env = environment(build)
+    env['LD_PRELOAD'] = str(provider)
+    with TemporaryDirectory() as tmp, (directory/'eicrecon.log').open('x') as log:
+        endpoint = f'ipc://{tmp}/closure'
+        # Schedule the boundary after EOS so all events have the immutable v0 geometry.
+        command = ['eicrecon', '-Pplugins_to_ignore=default', f'-Pnthreads={workers}',
+                   '-Pplugins=log,TelescopeStreaming,dd4hep,evaluator,acts,algorithms_init,beam,'
+                   'MosaixSplitting,MosaixTracking,MosaixMille',
+                   f'-Pdd4hep:xml_files={directory}/reconstruction.xml', '-Pacts:MaterialMap=',
+                   '-Pmosaix_seed_tracks=1', '-PMosaixSplitting:eventAlignment=1',
+                   f'-Ptelescope_zmq_source:alignment_first_sequence={count}',
+                   f'-Ptelescope_zmq_source:alignment_volume={encode(4, 0, 0, 0)}',
+                   '-Ptelescope_zmq_source:run_id=closure', f'-Ptelescope_zmq_source:ready_file={ready}',
+                   f'-Ptelescope_zmq_source:eos_file={directory}/eos.json',
+                   f'-Pmosaix_tracking_audit:output={directory}/tracks.jsonl',
+                   f'-PMosaixMille:output={directory}/mille',
+                   f'-PMosaixTracking:MosaixCKF:Chi2CutOff={cut}', *extra, 'mosaix-tf-ack:'+endpoint]
+        if live:
+            command = [arg for arg in command if not arg.startswith((
+                '-Ptelescope_zmq_source:alignment_volume=', '-Ptelescope_zmq_source:alignment_first_sequence=',
+                '-Ptelescope_zmq_source:run_id=closure'))]
+        sender = [str(build/'streaming_zeromq/MosaixTimeframeSender'), endpoint, '42']
+        write_json(directory/'replay.json', dict(receiver=command, sender=sender, sha256=digest(stream)))
+        with subprocess.Popen(command, env=env, cwd=directory, stdout=log, stderr=subprocess.STDOUT) as proc:
+            try:
+                wait_ready(ready, proc)
+                if live:
+                    live(proc, sender)
+                else:
+                    with stream.open('rb') as data:
+                        subprocess.run(sender, stdin=data, check=True, timeout=600)
+                if proc.wait(timeout=120):
+                    raise RuntimeError(f'EICrecon failed in {directory}')
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    eos = json.loads((directory/'eos.json').read_text())
+    if eos['data_messages_emitted'] != count or eos['eos_sequence'] != count:
+        raise ValueError('Incomplete replay')
+
+
+def audit(directory, count):
+    tracks = {}
+    decisions = Counter()
+    ckf = resolved = 0
+    for line in (directory/'tracks.jsonl').read_text().splitlines():
+        event = json.loads(line)
+        key = event['tfID'], event['eventID']
+        if key in tracks or not 0 <= key[0] < count:
+            raise ValueError('Duplicate or invalid PhysicsEvent')
+        tracks[key] = len(event['alignmentTracks'])
+        decisions.update(event['alignmentDecisions'])
+        ckf += len(event['tracks'])
+        resolved += len(event['resolvedTracks'])
+    by_record = {}
+    for line in (directory/'mille/events.jsonl').read_text().splitlines():
+        e = json.loads(line)
+        if e['version'] != 0 or e['sequence'] != e['tf'] or len(e['tracks']) != tracks.pop((e['tf'], e['event'])):
+            raise ValueError('Mille/selection mismatch')
+        for t in e['tracks']:
+            if t['record'] in by_record:
+                raise ValueError('Duplicate record')
+            by_record[t['record']] = e['tf']
+    if tracks or resolved != decisions.total() or set(by_record) != set(range(decisions['accepted'])):
+        raise ValueError('Missing selection or record')
+    return by_record, dict(particles=count, ckf=ckf, resolved=resolved, decisions=dict(decisions),
+                           acceptance=decisions['accepted']/resolved, yield_per_primary=len(by_record)/count)

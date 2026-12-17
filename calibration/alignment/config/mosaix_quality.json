@@ -1,0 +1,14 @@
+{
+  "schema": "mosaix-quality-v1",
+  "allowed_warning": null,
+  "min_tracks": 1000,
+  "max_increment_mm": 0.01,
+  "min_common": 800,
+  "min_bias_gain_um": 0.15,
+  "min_significance": 3.0,
+  "noninferiority_z": 1.96,
+  "max_acceptance_loss": 0.015,
+  "max_outlier_rate_increase": 0.02,
+  "max_residual_rms_increase_um": 0.05,
+  "max_reversal_fraction": 0.25
+}
