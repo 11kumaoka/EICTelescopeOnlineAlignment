@@ -32,7 +32,7 @@ def hit_window(layer, adjacent):
     return 2 + layer % 2 if adjacent else 2
 
 
-def write_fixture(directory, adjacent=False, *, pixel_source=pixels):
+def write_fixture(directory, adjacent=False, *, pixel_source=pixels, tile=0):
     directory.mkdir()
     sources = []
     for layer in range(6):
@@ -52,7 +52,7 @@ def write_fixture(directory, adjacent=False, *, pixel_source=pixels):
                 put(ps, TRIGGER_HEADER.pack(2, start % 65536, tf + 1, start + 1, layer * 17))
                 addresses = pixel_source(tf, layer)
                 if addresses:
-                    put(ps + 200_000_000, data_record(0, start + hit_window(layer, adjacent), tf,
+                    put(ps + 200_000_000, data_record(tile, start + hit_window(layer, adjacent), tf,
                                                      addresses, PROFILE, tag_offset=0))
             put(3_100_000_000, HEARTBEAT_HEADER.pack(3, 0, 6, start + 3))
         sources.append(dict(layer=layer, chip=name, file=path.name, index=index.name,

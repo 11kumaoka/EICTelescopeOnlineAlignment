@@ -197,6 +197,14 @@ if(TELESCOPE_BUILD_MILLE_PROBE)
   target_include_directories(NativeMilleModel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${EICRECON_INCLUDE_DIR})
   target_link_libraries(NativeMilleModel PUBLIC EICrecon::algorithms_tracking_library Acts::Core
     ${ACTS_EXAMPLES_FRAMEWORK} DD4hep::DDCore DD4hep::DDRec EDM4EIC::edm4eic)
+  if(TELESCOPE_BUILD_MOSAIX_SPLITTING)
+    add_library(MosaixMille SHARED alignment/MosaixMille.cc alignment/MilleRecordOutput.cc)
+    set_target_properties(MosaixMille PROPERTIES PREFIX "")
+    target_include_directories(MosaixMille PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/serialization/include)
+    target_compile_definitions(MosaixMille PRIVATE USE_MODERN_PODIO_GLUE=1)
+    target_link_libraries(MosaixMille PRIVATE NativeMilleModel JANA::jana2_shared_lib
+      Mille2 nlohmann_json::nlohmann_json podio::podio)
+  endif()
   add_library(TelescopeMille SHARED
     alignment/TelescopeMille.cc
     alignment/MilleRecordOutput.cc)
