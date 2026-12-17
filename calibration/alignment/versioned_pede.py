@@ -13,28 +13,49 @@ import numpy as np
 
 from calibration.alignment.mille import profile, records
 from calibration.alignment.pede import read_pede
+from calibration.alignment.mosaix import LABELS, parse_result
 from calibration.reconstruction.operations import environment
 from research_common import digest, prefix, write_json
 
 
-def solve_batch(receipt, job, labels, count, build, timeout):
+def publish_json(path, data):
+    temporary = path.with_suffix(".partial")
+    with temporary.open("x") as stream:
+        json.dump(data, stream, indent=2, allow_nan=False)
+        stream.write("\n")
+    temporary.replace(path)
+
+
+def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
     started_ns = time.time_ns()
     metadata = json.loads(receipt.read_text())
     version = metadata["version"]
     ordinal = metadata["batch_sequence"]
     stem = f"v{version}-batch-{ordinal}"
     binary = receipt.with_name(stem + ".mille.dat")
-    identities = [(e["run_number"], e["event_number"]) for e in metadata["events"]]
-    sequences = [e["input_sequence"] for e in metadata["events"]]
-    if (metadata["schema"] != "telescope-versioned-mille-batch-v1"
+    events = metadata["events"]
+    if mosaix:
+        schema = "mosaix-versioned-mille-batch-v1"
+        identities = [(e["run_number"], e["tf_id"], e["event_number"], e["track_index"]) for e in events]
+        if (metadata["batch_size"] != count or set(labels) != set(LABELS)
+                or metadata["status"] != "pending" or metadata["applied"] is not False
+                or any(e["version"] != version or e["run_number"] != metadata["run_number"]
+                       or e["record"] != i for i, e in enumerate(events))
+                or any(type(k) is not int or k < 0 for identity in identities for k in identity)):
+            raise ValueError("Invalid MOSAIX batch identity")
+    else:
+        schema = "telescope-versioned-mille-batch-v1"
+        identities = [(e["run_number"], e["event_number"]) for e in events]
+        if len({e["input_sequence"] for e in events}) != count:
+            raise ValueError("Duplicate SVT input sequence")
+    if (metadata["schema"] != schema
             or metadata["pede_eligible"] is not True
             or metadata["accepted_tracks"] != count
             or type(version) is not int or version < 0
             or type(ordinal) is not int or ordinal < 0
             or receipt.name != stem + ".complete.json"
             or binary.resolve() != Path(metadata["mille"]).resolve()
-            or len(identities) != count or len(set(identities)) != count
-            or len(set(sequences)) != count):
+            or len(identities) != count or len(set(identities)) != count):
         raise ValueError("Invalid or incomplete versioned Mille receipt")
 
     before = digest(binary)
@@ -44,7 +65,10 @@ def solve_batch(receipt, job, labels, count, build, timeout):
     decoded = 0
     for block in records(binary):
         decoded += 1
-        observed.update(key for row in block for key in row[3])
+        keys = {key for row in block for key in row[3]}
+        if mosaix and (len(block) != 12 or keys != set(labels)):
+            raise ValueError("Invalid MOSAIX measurement count or labels")
+        observed.update(keys)
         info, values, _ = profile(block, labels, require_global_rank=False)
         normal += info
         rhs += values
@@ -54,12 +78,31 @@ def solve_batch(receipt, job, labels, count, build, timeout):
         raise ValueError("Non-finite Mille fit")
     expected = np.linalg.solve(normal, rhs)
 
-    fitted, status, pede_seconds = run_pede(binary, before, job, labels, build, timeout,
-                                            {"receipt": str(receipt)})
+    try:
+        fitted, status, pede_seconds = run_pede(binary, before, job, labels, build, timeout,
+                                                {"receipt": str(receipt)})
+    finally:
+        if digest(binary) != before:
+            raise ValueError("Published Mille binary changed during Pede")
     if set(fitted) != set(labels) or not np.allclose([fitted[k] for k in labels], expected,
-                                                   rtol=1e-5, atol=2e-8):
+                                                   rtol=1e-4 if mosaix else 1e-5, atol=2e-8):
         raise ValueError("Pede differs from the batch's independent normal-equation calculation")
-    return {"status": "fitted", "parent_version": version, "batch_sequence": ordinal,
+    extra = {}
+    state = "fitted"
+    if mosaix:
+        _, errors = parse_result(job / "millepede.res")
+        if "No rank defect of the symmetric matrix" not in (job / "millepede.log").read_text():
+            raise ValueError("Pede rank check failed")
+        if not np.allclose([errors[k] for k in labels], np.sqrt(np.linalg.inv(normal).diagonal()),
+                           rtol=1e-4, atol=0):
+            raise ValueError("Unexpected MOSAIX parameter errors")
+        if status[0] == "1":
+            state = "fitted_with_warnings"
+        extra = dict(rank=len(labels), binary_sha256=before,
+                     warning=" ".join(status[1:]) if status[0] == "1" else None,
+                     estimates=[dict(label=k, layer=l, axis=a, unit="mm", value=fitted[k], error=errors[k])
+                                for k, (l, a) in LABELS.items()])
+    return {**extra, "status": state, "parent_version": version, "batch_sequence": ordinal,
             "parameters": fitted, "pede_status": status[0],
             "holdout_validated": False, "applied": False,
             "fit_started_unix_ns": started_ns, "fit_finished_unix_ns": time.time_ns(),
@@ -84,15 +127,28 @@ def run_pede(binary, before, job, labels, build, timeout, provenance):
         with subprocess.Popen(command, cwd=job, env=env, stdout=log,
                               stderr=subprocess.STDOUT) as process:
             try:
-                write_json(job / "process.json", {"worker_pid": os.getpid(), "pede_pid": process.pid})
-                pede_started = time.monotonic()
-                code = process.wait(timeout=timeout)
-                pede_seconds = time.monotonic() - pede_started
+                start_ns = last_alive = time.time_ns()
+                start = time.monotonic()
+                publish_json(job / "process.json", {"worker_pid": os.getpid(), "pede_pid": process.pid,
+                                                     "pede_started_unix_ns": start_ns})
+                while True:
+                    try:
+                        code = process.wait(timeout=min(0.01, timeout))
+                        break
+                    except subprocess.TimeoutExpired:
+                        last_alive = time.time_ns()
+                        if time.monotonic() - start >= timeout:
+                            raise subprocess.TimeoutExpired(command, timeout)
+
             finally:
                 if process.poll() is None:
                     process.kill()
                     process.wait()
-        write_json(job / "exit.json", {"exit_code": code})
+                pede_seconds = time.monotonic() - start
+                publish_json(job / "exit.json", {"exit_code": process.returncode,
+                                                  "pede_finished_unix_ns": time.time_ns(),
+                                                  "pede_alive_unix_ns": last_alive,
+                                                  "pede_seconds": pede_seconds})
         if code:
             raise subprocess.CalledProcessError(code, command)
     status = (job / "millepede.end").read_text().split()
@@ -153,14 +209,41 @@ def validate_and_publish(args, receipt, job, result, config, identities):
     return {**result, "status": "published", "published_unix_ns": time.time_ns()}
 
 
+def fit_mosaix(args, receipt, job):
+    # The immutable receipt is the pending state until a worker claims this job.
+    result = dict(status="running", applied=False, fit_started_unix_ns=time.time_ns(),
+                  pede_status=None, warning=None, estimates=[])
+    try:
+        m = json.loads(receipt.read_text())
+        result.update(run_number=m["run_number"], parent_version=m["version"],
+                      batch_sequence=m["batch_sequence"], accepted_tracks=m["accepted_tracks"])
+        publish_json(job / "result.json", result)
+        result.update(solve_batch(receipt, job, list(LABELS), args.tracks, args.build.resolve(),
+                                  args.timeout, mosaix=True))
+    except Exception as error:
+        # Isolate malformed records, failed external processes and timeouts to this job.
+        result.update(status="failed", error=f"{type(error).__name__}: {error}")
+    for name in ("process.json", "exit.json"):
+        if (job / name).exists():
+            result.update(json.loads((job / name).read_text()))
+    end = job / "millepede.end"
+    if end.exists() and (fields := end.read_text().split()):
+        result["pede_status"] = fields[0]
+        result["pede_message"] = " ".join(fields[1:])
+    result["fit_finished_unix_ns"] = time.time_ns()
+    publish_json(job / "result.json", result)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batches", required=True, type=Path)
     parser.add_argument("--jobs", required=True, type=Path)
     parser.add_argument("--build", required=True, type=Path)
-    parser.add_argument("--config", required=True, type=Path)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--config", type=Path)
+    mode.add_argument("--mosaix", action="store_true", help="Fit MOSAIX batches without publication")
     parser.add_argument("--tracks", default=1000, type=int)
-    parser.add_argument("--timeout", default=300, type=int)
+    parser.add_argument("--timeout", default=300, type=float)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--mailbox", type=Path)
     parser.add_argument("--holdout", type=Path)
@@ -172,6 +255,8 @@ def main():
         parser.error("Validation requires --mailbox, --holdout and --geometry")
     if not 0. < args.relaxation <= 1.:
         parser.error("--relaxation must be greater than zero and at most one")
+    if args.mosaix and args.mailbox:
+        parser.error("MOSAIX fitting does not accept a publication mailbox")
     identities = None
     if args.mailbox:
         from calibration.alignment.svt_holdout import holdout_identities
@@ -179,30 +264,40 @@ def main():
         args.holdout = args.holdout.resolve()
         args.geometry = args.geometry.resolve()
         identities = holdout_identities(args.holdout)
-    config_bytes = args.config.read_bytes()
-    import hashlib
-    config_sha = hashlib.sha256(config_bytes).hexdigest()
-    config = json.loads(config_bytes)
-    labels = [item["label"] for item in config["parameters"]]
+    if args.mosaix:
+        labels = list(LABELS)
+    else:
+        config_bytes = args.config.read_bytes()
+        import hashlib
+        config_sha = hashlib.sha256(config_bytes).hexdigest()
+        config = json.loads(config_bytes)
+        labels = [item["label"] for item in config["parameters"]]
     if (not labels or any(type(label) is not int or label <= 0 for label in labels)
-            or len(labels) != len(set(labels)) or min(args.tracks, args.timeout) <= 0):
+            or len(labels) != len(set(labels)) or not math.isfinite(args.timeout)
+            or min(args.tracks, args.timeout) <= 0):
         parser.error("Unique positive labels, batch size and timeout are required")
     jobs = args.jobs.resolve()
     jobs.mkdir(parents=True, exist_ok=True)
+    claimed = set()
     while True:
         batches = args.batches.resolve()
         if batches.is_dir():
             with os.scandir(batches) as entries:
                 for entry in entries:
-                    if not entry.name.endswith(".complete.json") or not entry.is_file():
+                    if entry.name in claimed or not entry.name.endswith(".complete.json") or not entry.is_file():
                         continue
                     job = jobs / entry.name.removesuffix(".complete.json")
+                    if args.mosaix:
+                        claimed.add(entry.name)
                     try:
                         job.mkdir()
                     except FileExistsError:
                         continue
+                    receipt = Path(entry.path)
+                    if args.mosaix:
+                        fit_mosaix(args, receipt, job)
+                        continue
                     try:
-                        receipt = Path(entry.path)
                         metadata = json.loads(receipt.read_text()) if args.mailbox else None
                         if args.mailbox and obsolete(metadata, args.mailbox):
                             result = {"status": "stale", "applied": False}
@@ -223,7 +318,7 @@ def main():
                     write_json(job / "result.json", result)
         if args.once:
             return
-        time.sleep(0.25)
+        time.sleep(0.025 if args.mosaix else 0.25)
 
 
 if __name__ == "__main__":

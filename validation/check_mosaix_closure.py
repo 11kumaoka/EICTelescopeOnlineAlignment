@@ -66,14 +66,14 @@ def reconstruction_geometry(offsets, output):
     reco.write_xml(output, acts_metadata=True)
 
 
-def reconstruct(build, provider, directory, stream, count, cut):
+def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=()):
     ready = directory/'ready.json'
     env = environment(build)
     env['LD_PRELOAD'] = str(provider)
     with TemporaryDirectory() as tmp, (directory/'eicrecon.log').open('x') as log:
         endpoint = f'ipc://{tmp}/closure'
         # Schedule the boundary after EOS so all events have the immutable v0 geometry.
-        command = ['eicrecon', '-Pplugins_to_ignore=default', '-Pnthreads=4',
+        command = ['eicrecon', '-Pplugins_to_ignore=default', f'-Pnthreads={workers}',
                    '-Pplugins=log,TelescopeStreaming,dd4hep,evaluator,acts,algorithms_init,beam,'
                    'MosaixSplitting,MosaixTracking,MosaixMille',
                    f'-Pdd4hep:xml_files={directory}/reconstruction.xml', '-Pacts:MaterialMap=',
@@ -84,7 +84,7 @@ def reconstruct(build, provider, directory, stream, count, cut):
                    f'-Ptelescope_zmq_source:eos_file={directory}/eos.json',
                    f'-Pmosaix_tracking_audit:output={directory}/tracks.jsonl',
                    f'-PMosaixMille:output={directory}/mille',
-                   f'-PMosaixTracking:MosaixCKF:Chi2CutOff={cut}', 'mosaix-tf-ack:'+endpoint]
+                   f'-PMosaixTracking:MosaixCKF:Chi2CutOff={cut}', *extra, 'mosaix-tf-ack:'+endpoint]
         sender = [str(build/'streaming_zeromq/MosaixTimeframeSender'), endpoint, '42']
         write_json(directory/'replay.json', dict(receiver=command, sender=sender, sha256=digest(stream)))
         with subprocess.Popen(command, env=env, cwd=directory, stdout=log, stderr=subprocess.STDOUT) as proc:

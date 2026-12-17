@@ -215,6 +215,10 @@ if(TELESCOPE_BUILD_MILLE_PROBE)
     add_subdirectory(
       ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/mille
       ${CMAKE_CURRENT_BINARY_DIR}/streaming_mille)
+    if(TARGET MosaixMille)
+      target_compile_definitions(MosaixMille PRIVATE TELESCOPE_MILLE_ZMQ=1)
+      target_link_libraries(MosaixMille PRIVATE TelescopeMilleStreaming)
+    endif()
     target_compile_definitions(TelescopeMille PRIVATE TELESCOPE_MILLE_ZMQ=1)
     find_package(OpenSSL REQUIRED)
     target_link_libraries(TelescopeMille PRIVATE TelescopeMilleStreaming OpenSSL::Crypto)

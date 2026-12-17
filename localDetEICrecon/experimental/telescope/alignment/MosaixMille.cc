@@ -1,6 +1,9 @@
 // Six-plane MOSAIX alignment, one official double precision record per selected track.
 #include "AlignmentContextFactory.h"
-#include "MilleRecordOutput.h"
+#include "VersionedMille.h"
+#include "../splitting/MosaixAlignmentSelection.h"
+#include <chrono>
+#include <optional>
 #include "NativeMilleModel.h"
 #include "MosaixCellID.h"
 
@@ -53,7 +56,19 @@ struct Sensor {
   std::vector<int> labels;
 };
 
+auto nowNs() {
+  using namespace std::chrono;
+  return duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+}
+
 struct Batch {
+#ifdef TELESCOPE_MILLE_ZMQ
+  versioned::VersionBatch current;
+  uint64_t resolved = 0;
+  std::map<std::string, uint64_t> rejected{{"outlier",0}, {"invalidState",0},
+                                           {"measurementCount",0}, {"duplicateLayer",0}};
+  int64_t lastUpdate = 0;
+#endif
   std::unique_ptr<MilleRecordOutput> writer;
   uint64_t count = 0;
 };
@@ -67,6 +82,34 @@ struct Row {
 class MosaixMilleProcessor final : public JEventProcessor {
   std::filesystem::path directory;
   bool diagnostics;
+  size_t batchSize;
+  std::optional<uint64_t> run;
+#ifdef TELESCOPE_MILLE_ZMQ
+  void seal(Alignment::Version version, Batch& state) {
+    auto& current = state.current;
+    bool full = current.events.size() == batchSize;
+    versioned::publish(current, batchSize, {{"schema","mosaix-versioned-mille-batch-v1"},
+        {"version",version},{"run_number",*run},{"batch_size",batchSize},
+        {"status",full ? "pending" : "incomplete"},{"applied",false},{"sealed_unix_ns",nowNs()}});
+    if (full) {
+      current.events.clear();
+      ++current.ordinal;
+      state.lastUpdate = 0;
+    }
+  }
+
+  void monitor(Alignment::Version version, Batch& state, bool eos) {
+    auto stamp = nowNs();
+    if (!eos && stamp-state.lastUpdate < 50000000) return;
+    state.lastUpdate = stamp;
+    auto n = state.current.events.size();
+    versioned::replaceJson(directory / ("v"+std::to_string(version)+".stats.json"),
+        {{"run_number",*run},{"version",version},{"resolved_tracks",state.resolved},
+         {"accepted_tracks",state.count},{"acceptance",state.resolved ? double(state.count)/state.resolved : 0.},
+         {"rejected",state.rejected},{"batch_sequence",state.current.ordinal},{"batch_tracks",n},
+         {"batch_size",batchSize},{"remaining_tracks",batchSize-n},{"eos",eos},{"updated_unix_ns",stamp}});
+  }
+#endif
   std::mutex mutex;
   std::map<uint64_t, Sensor> sensors;
   std::map<Alignment::Version, Batch> batches;
@@ -178,18 +221,39 @@ class MosaixMilleProcessor final : public JEventProcessor {
           {"prediction", matrix(eq.prediction)}, {"local", matrix(eq.local)}, {"global", matrix(eq.global)}});
     }
     auto& batch = batches[context.version];
-    if (!batch.writer)
-      batch.writer = makeFileMilleRecordOutput((directory / ("v" + std::to_string(context.version) + ".bin")).string());
-    auto& record = batch.writer->beginRecord(metadata);
+    auto* output = &batch.writer;
+#ifdef TELESCOPE_MILLE_ZMQ
+    auto& current = batch.current;
+    if (batchSize) {
+      auto snapshot = *gctx.maybeGet<Alignment::SnapshotPtr>();
+      if (!current.writer) {
+        current.snapshot = snapshot;
+        current.stem = (directory / ("v"+std::to_string(context.version)+"-batch-"+
+                                     std::to_string(current.ordinal))).string();
+        versioned::reserve(current.stem+".partial.dat");
+        current.writer = makeFileMilleRecordOutput(current.stem+".partial.dat");
+      } else if (current.snapshot.lock() != snapshot) {
+        throw std::runtime_error("Conflicting MOSAIX alignment snapshots");
+      }
+      output = &current.writer;
+    }
+#endif
+    if (!*output)
+      *output = makeFileMilleRecordOutput((directory / ("v" + std::to_string(context.version) + ".bin")).string());
+    auto& record = (*output)->beginRecord(metadata);
     const std::vector<unsigned> indices{1,2,3,4};
     for (const auto& row : rows)
       record.addData(row.residual, 1., indices, row.local, row.labels, row.global);
-    batch.writer->commitRecord(rows.size());
+    (*output)->commitRecord(rows.size());
     report["record"] = batch.count++;
   }
 
 public:
-  MosaixMilleProcessor(std::string path, bool audit) : directory(path), diagnostics(audit) {
+  MosaixMilleProcessor(std::string path, bool audit, size_t size)
+      : directory(std::filesystem::absolute(path)), diagnostics(audit), batchSize(size) {
+#ifndef TELESCOPE_MILLE_ZMQ
+    if (batchSize) throw std::runtime_error("Batch mode requires TELESCOPE_BUILD_ZMQ_TRANSPORT");
+#endif
     SetLevel(JEventLevel::PhysicsEvent);
     if (path.empty() || !std::filesystem::create_directory(directory))
       throw std::runtime_error("MosaixMille:output must name a new directory");
@@ -216,7 +280,27 @@ public:
     const MilleRecordMetadata metadata{static_cast<uint64_t>(event->GetRunNumber()), event->GetEventNumber()};
     Json entry = {{"run", metadata.runNumber}, {"tf", meta.at("tfID")}, {"event", meta.at("eventID")},
                   {"sequence", context->sequence}, {"version", context->version}, {"tracks", Json::array()}};
+    const auto* decisions = event->GetSingle<MosaixAlignmentDecisions>("MosaixAlignmentDecisions");
     std::lock_guard lock(mutex);
+#ifdef TELESCOPE_MILLE_ZMQ
+    auto& state = batches[context->version];
+    auto before = state.count;
+    size_t accepted = 0;
+    if (batchSize) {
+      if (!run) run = metadata.runNumber;
+      if (*run != metadata.runNumber) throw std::runtime_error("Use a new batch directory per run");
+      for (auto decision : decisions->values) {
+        ++state.resolved;
+        switch (decision) {
+          case AlignmentDecision::Accepted: ++accepted; break;
+          case AlignmentDecision::MeasurementCount: ++state.rejected["measurementCount"]; break;
+          case AlignmentDecision::Outlier: ++state.rejected["outlier"]; break;
+          case AlignmentDecision::InvalidState: ++state.rejected["invalidState"]; break;
+          case AlignmentDecision::DuplicateLayer: ++state.rejected["duplicateLayer"]; break;
+        }
+      }
+    }
+#endif
     if (sensors.empty()) initializeSensors(*geometry);
     for (const auto& [id, transform] : (*snapshot)->correction)
       if (!sensors.at(id).surface->localToGlobalTransform(context->geometry).isApprox(transform))
@@ -224,13 +308,40 @@ public:
     for (const auto track : container) {
       Json report = {{"track", track.index()}};
       writeTrack(track, *measurements, *geometry, *context, metadata, report);
+#ifdef TELESCOPE_MILLE_ZMQ
+      if (batchSize) {
+        auto& current = state.current;
+        report["batch_sequence"] = current.ordinal;
+        report["batch_record"] = current.events.size();
+        report["committed_unix_ns"] = nowNs();
+        current.events.push_back({{"run_number",metadata.runNumber},{"tf_id",entry["tf"]},
+            {"event_number",entry["event"]},{"track_index",track.index()},
+            {"version",context->version},{"input_sequence",context->sequence},
+            {"record",current.events.size()},{"committed_unix_ns",report["committed_unix_ns"]}});
+        if (current.events.size() == batchSize) seal(context->version, state);
+      }
+#endif
       entry["tracks"].push_back(std::move(report));
     }
+#ifdef TELESCOPE_MILLE_ZMQ
+    if (batchSize) {
+      if (state.count-before != accepted) throw std::runtime_error("MOSAIX selection count mismatch");
+      monitor(context->version, state, false);
+    }
+#endif
     journal << entry.dump() << '\n';
   }
 
   void Finish() override {
-    for (auto& [version, batch] : batches) batch.writer->finish();
+    for (auto& [version, batch] : batches) {
+      if (batch.writer) batch.writer->finish();
+#ifdef TELESCOPE_MILLE_ZMQ
+      if (batchSize) {
+        if (batch.current.writer) seal(version, batch);
+        monitor(version, batch, true);
+      }
+#endif
+    }
     journal.close();
   }
 };
@@ -243,5 +354,10 @@ extern "C" void InitPlugin(JApplication* app) {
   bool diagnostics = false;
   app->SetDefaultParameter("MosaixMille:output", path, "New directory for versioned MOSAIX Mille files");
   app->SetDefaultParameter("MosaixMille:diagnostics", diagnostics, "Include native equations in events.jsonl");
-  app->Add(new eicrecon::telescope::MosaixMilleProcessor(path, diagnostics));
+  bool versioned = false;
+  int size = 1000;
+  app->SetDefaultParameter("MosaixMille:versioned", versioned, "Seal batches while streaming");
+  app->SetDefaultParameter("MosaixMille:acceptedTracksPerBatch", size, "Selected tracks per sealed file");
+  if (size <= 0) throw std::runtime_error("Expected a positive MOSAIX batch size");
+  app->Add(new eicrecon::telescope::MosaixMilleProcessor(path, diagnostics, versioned ? size : 0));
 }

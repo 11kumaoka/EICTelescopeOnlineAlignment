@@ -36,7 +36,7 @@ def fixture(root, tile, path):
     return shots
 
 
-def replay(root, build, provider, workers, tile, multi, boundary, audit=False):
+def replay(root, build, provider, workers, tile, multi, boundary, audit=False, extra=()):
     out = root / ('selection' if audit else f'workers-{workers}')
     env = {'LD_LIBRARY_PATH': f'{prefix()}/lib:{build}:{os.getenv("LD_LIBRARY_PATH", "")}',
            'LD_PRELOAD': str(provider)}
@@ -55,7 +55,7 @@ def replay(root, build, provider, workers, tile, multi, boundary, audit=False):
         params.append('-PMosaixTracking:MosaixAmbiguitySolver:maximumSharedHits=7')
     run(root / 'export', out, build, threads=workers, audit_parent=False,
         extra_plugins=plugins,
-        extra_parameters=params, eicrecon_env=env)
+        extra_parameters=[*params, *extra], eicrecon_env=env)
     if audit:
         return {(e['tfID'], e['eventID']): e for e in map(json.loads, (out/'tracks.jsonl').read_text().splitlines())}
     return out / 'mille'
