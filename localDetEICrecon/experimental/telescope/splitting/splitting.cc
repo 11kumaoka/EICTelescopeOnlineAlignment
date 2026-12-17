@@ -4,7 +4,7 @@
 #include "../alignment/AlignmentContextFactory.h"
 #include <JANA/JApplication.h>
 #include <JANA/JFactoryGenerator.h>
-#include <algorithms/tracking/TrackerHitReconstruction.h>
+#include "MosaixHitReconstruction.h"
 #include <algorithms/tracking/ActsGeometryProvider.h>
 #include <DD4hep/VolumeManager.h>
 #include <extensions/jana/JOmniFactory.h>
@@ -16,13 +16,19 @@
 #include <mutex>
 
 namespace {
-using Algorithm = eicrecon::TrackerHitReconstruction;
+namespace mosaix = eicrecon::telescope::splitting;
+using Algorithm = mosaix::MosaixHitReconstruction;
 using AlignmentAssignment = telescope::GeometryAlignmentService::Assignment;
 class MosaixHitReconstructionFactory
-    : public JOmniFactory<MosaixHitReconstructionFactory, eicrecon::TrackerHitReconstructionConfig> {
+    : public JOmniFactory<MosaixHitReconstructionFactory, mosaix::MosaixHitReconstructionConfig> {
   PodioInput<edm4eic::RawTrackerHit> m_rawTrackerHits_inCol{this};
-  Input<AlignmentAssignment, true> m_alignment{this};
   PodioOutput<edm4eic::TrackerHit> m_trackerHits_outCol{this};
+  // MOSAIX extension: consume exact readout windows and publish all members
+  // from this factory so no downstream clustering stage is needed.
+  // Keep the untagged input in the middle. JANA drops trailing empty tags.
+  Input<Algorithm::Info, true> m_timeframe{this};
+  Input<AlignmentAssignment, true> m_alignment{this};
+  Output<mosaix::MosaixClusterLinks> m_links{this};
   Service<DD4hep_service> m_geoSvc{this};
   Service<AlgorithmsInit_service> m_algorithmsInit{this};
   std::unique_ptr<Algorithm> m_algorithm;
@@ -37,12 +43,24 @@ public:
     m_algorithm->init();
   }
 
+  void reconstruct(edm4eic::TrackerHitCollection* output) {
+    // MOSAIX extension: keep the unmodified SVT path when disabled.
+    if (!config().enableClustering) {
+      m_algorithm->TrackerHitReconstruction::process({m_rawTrackerHits_inCol()}, {output});
+      return;
+    }
+    if (m_timeframe().size() != 1) throw std::runtime_error("Expected MOSAIX window metadata");
+    auto links = std::make_unique<mosaix::MosaixClusterLinks>();
+    m_algorithm->process({m_rawTrackerHits_inCol()}, {output}, *m_timeframe().front(), *links);
+    m_links().push_back(links.release());
+  }
+
   void Process(int32_t, uint64_t) {
     // The pinned DD4hep converter uses the shared TGeo navigator during
     // position lookup. Concurrent Timeslices must keep that lookup intact.
     std::lock_guard lock(s_geometryMutex);
     if (m_alignment().empty()) {
-      m_algorithm->process({m_rawTrackerHits_inCol()}, {m_trackerHits_outCol().get()});
+      reconstruct(m_trackerHits_outCol().get());
       return;
     }
     if (m_alignment().size() != 1) throw std::runtime_error("Expected one MOSAIX alignment assignment");
@@ -52,7 +70,7 @@ public:
     const auto& nominalContext = provider->getActsGeometryContext();
     const auto converter = algorithms::GeoSvc::instance().cellIDPositionConverter();
     edm4eic::TrackerHitCollection nominal;
-    m_algorithm->process({m_rawTrackerHits_inCol()}, {&nominal});
+    reconstruct(&nominal);
     for (const auto hit : nominal) {
       const auto* volume = converter->findContext(hit.getCellID());
       if (!volume) throw std::runtime_error("MOSAIX hit has no DD4hep volume");
@@ -86,7 +104,13 @@ public:
     factory->SetLevel(JEventLevel::Timeslice);
     factory->config().timeResolution = 50000.f;
     factory->PreInit("MosaixHitReconstruction",
-                     {"MosaixRawHits", telescope::kMosaixAlignmentAssignment}, {"MosaixRecHits"});
+                     {"MosaixRawHits", "", telescope::kMosaixAlignmentAssignment},
+                     {"MosaixRecHits", mosaix::clusterTag});
+    // MOSAIX extension: the Timeslice generator must register this switch
+    // before JANA checks for unused parameters. Factory Init runs later.
+    m_app->SetDefaultParameter(factory->GetPrefix() + ":enableClustering",
+        factory->config().enableClustering,
+        "Merge eight-connected pixels in the same MOSAIX sensor and window");
     factorySet->Add(factory.release());
   }
 

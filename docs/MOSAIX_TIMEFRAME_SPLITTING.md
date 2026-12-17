@@ -55,8 +55,8 @@ Trigger ID pair and exact rational start and duration preserved in the child.
 The MXTF conversion supplies a third explicit `tf_relative_window` time
 basis: its nominal start is the synchronized TF-relative window multiplied by
 the configured integration width. Child metadata does not claim an absolute
-window, board time, packet sequence or Trigger ID for this basis. An MXTF
-Timeslice source is not yet implemented.
+window, board time, packet sequence or Trigger ID for this basis. Use the
+`mosaix-mxtf-ack:` source for these Timeslices.
 `MosaixMxtfUnfolderTest` feeds converted MXTF and synthetic RecHits to the
 actual JANA splitter, including an empty TF and relative windows 1 and 2,
 and verifies the child associations, times and missing absolute provenance.
@@ -77,6 +77,59 @@ The beam axis in the development geometry is global X (six layer positions
 250,300,...,500 mm), so spatial residual is transverse in Y/Z. Pixel CellIDs
 are not used as an identifier across windows; the parent collection index
 and the raw relation distinguish repeated pixels.
+
+## Optional MOSAIX pixel clustering
+
+Pass `-PMosaixSplitting:MosaixHitReconstruction:enableClustering=1` to
+EICrecon. The default value 0 dispatches directly to the installed SVT
+`TrackerHitReconstruction::process`. Both paths work with
+`-PMosaixSplitting:reconstructOnly=1` or with the Unfolder enabled.
+
+The existing Timeslice factory in `splitting.cc` follows the SVT
+`TrackerHitReconstruction_factory.h` lifecycle. Its local config extends
+`TrackerHitReconstructionConfig`. The upstream process method is final.
+`MosaixHitReconstruction.h/.cc` overload it with the TF metadata and
+membership table, reusing the installed pixel conversion internally.
+Only the resulting RecHits are published. No additional factory runs.
+
+Within one TF the algorithm keys pixels by layer, tile and exact readout
+window. It uses nominal window numbers and rational start/duration for
+direct MXCR and MXTF, and the original rational tick bounds for board
+data. Late and ordinary data remain separate to preserve exclusion policy.
+A packet sequence or a clipped RawHit timestamp cannot identify a window.
+Following LGADHitClustering, union-find connects neighbors transitively.
+Eight-connected pixels include corner contacts. Repeated samples of a
+pixel retain all indices and contribute one center to the unweighted
+mean. DD4hep provides the global centers. The existing alignment transform
+applies once to the centroid on the common sensor.
+
+The first input in each component supplies the CellID, standard RawHit
+relation, time, energy field and single-pixel covariance. Charge has no
+role in membership or position. The energy field is not a cluster charge
+estimate. Cluster-size dependent resolution requires separate calibration.
+The representative CellID identifies a real pixel and its surface. Use
+the RecHit position for the centroid.
+
+The parent JANA object `MosaixClusterLinks` with tag `MosaixClusterLinks`
+maps each RecHit index to a vector of parent RawHit indices in input
+order. This table is transient. In each child's PODIO `MosaixPhysicsEvent`,
+`hits[i].parentRawHitIndices` identifies all constituents and
+`hits[i].firstChildRawHitIndex` starts the corresponding contiguous range
+of cloned child RawHits of the same length. The singular indices and
+relations still point to the first member. Hit monitoring counts
+reconstructed clusters and checks raw data quality on the original inputs.
+
+Run the integration test after building the MOSAIX plugins, both audit
+plugins, monitoring and both senders. Set `provider` to the aligned ACTS
+library path inside the container as for the tracking regression.
+Append `--measured path/to/frames.jsonl` to verify the four-layer Step 3
+sample against an independent flood fill and the Python pixel geometry.
+
+```sh
+r=$(mktemp -d result/clustering.XXXXXX)
+bash environment/run.sh python3 -Bu -m validation.check_mosaix_clustering \
+  --build build/mosaix_step62 --aligned-provider "$provider" --output "$r/check"
+```
 
 ## Algorithm
 
@@ -105,8 +158,8 @@ and the raw relation distinguish repeated pixels.
 
 This is preliminary greedy event identification, not full pattern
 recognition. Nearby/crossing tracks, pixel clusters, noise, inter-TF
-boundary events and high occupancy need quantitative validation. No
-clustering is performed yet. Timing resolution is not hardcoded to 50 us:
+boundary events and high occupancy need quantitative validation. Pixel
+clustering is optional and disabled by default. Timing resolution is not hardcoded to 50 us:
 the measured window interval (e.g., 25 or 50 us) is used. By default late hits and incomplete board-time windows are excluded. Closed
 windows from a partial TF and direct MXCR hits with a valid nominal window
 remain usable. Direct MXCR keeps the original unconfirmed completion flag. If incomplete windows are explicitly enabled, open

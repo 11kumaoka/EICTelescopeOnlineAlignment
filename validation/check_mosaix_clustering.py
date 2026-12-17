@@ -1,0 +1,195 @@
+"""Exercise the parent MOSAIX factory, Unfolder and aligned ACTS with real MXTF transport."""
+import argparse
+import json
+import math
+import os
+import subprocess
+from pathlib import Path
+
+from geometry.mosaix import Geometry, encode
+from validation.check_mosaix_monitoring import board_fixture, board_run
+from validation.check_mosaix_monitoring_tracking import records, replay, run_mxtf
+from validation.check_mosaix_track_monitoring import send_frames
+from validation.monitor_measured_mxtf import inspect, require
+
+SWITCH = '-PMosaixSplitting:MosaixHitReconstruction:enableClustering='
+
+
+def sender(frames):
+    def send(command, receiver):
+        send_frames(command, receiver, frames, None)
+    return send
+
+
+def check_pixels(build, root, geometry, enabled):
+    # The last two windows both overflow the RawTrackerHit picosecond field.
+    a = [0, 0, 10, 20, 1]
+    b = [0, 0, 11, 20, 1]
+    c = [0, 0, 12, 21, 1]
+    cases = [
+        ([], []), ([a], [[0]]), ([a, b], [[0, 1]]),
+        ([a, c, b, a], [[0, 1, 2, 3]]),
+        ([a, c], [[0], [1]]), ([a, b[:-1]+[2]], [[0], [1]]),
+        ([a, [1, *b[1:]]], [[0], [1]]), ([a, [0, 1, *b[2:]]], [[0], [1]]),
+        ([a[:-1]+[50], b[:-1]+[51]], [[0], [1]]),
+        ([[0, 0, 0, 0, 1], [0, 0, 155, 443, 1], [0, 0, 1, 0, 1]], [[0, 2], [1]]),
+    ]
+    check_parents(build, root, geometry, enabled, cases, f'pixels-{enabled}', 1)
+
+
+def flood_fill(hits):
+    # Independent reference for the measured sample. Compare coordinates
+    # directly without using the C++ address lookup or union-find.
+    remaining = set(range(len(hits)))
+    groups = []
+    while remaining:
+        todo = [min(remaining)]
+        remaining.remove(todo[0])
+        group = []
+        while todo:
+            i = todo.pop()
+            group.append(i)
+            layer, tile, x, y, window = hits[i]
+            for j in list(remaining):
+                other, sensor, col, row, w = hits[j]
+                if ((layer, tile, window) == (other, sensor, w)
+                        and max(abs(x-col), abs(y-row)) <= 1):
+                    remaining.remove(j)
+                    todo.append(j)
+        groups.append(sorted(group))
+    return groups
+
+
+def check_parents(build, root, geometry, enabled, cases, name, workers, frames=None):
+    if frames is None:
+        frames = [dict(timeframe_id=i, hits=hits) for i, (hits, _) in enumerate(cases)]
+    out = root / name
+    plugins = ['dd4hep', 'evaluator', 'acts', 'algorithms_init', 'beam', 'MosaixSplitting', 'MosaixParentAudit']
+    params = ['-PMosaixSplitting:reconstructOnly=1', f'-Pdd4hep:xml_files={root}/geometry.xml',
+              '-Pacts:MaterialMap=', SWITCH + str(enabled), '-Pmosaix_audit:check_rec_hits=1',
+              f'-Pmosaix_audit:output={out}/events.jsonl']
+    env = {key: f"{build}:{os.getenv(key, '')}" for key in ('LD_LIBRARY_PATH', 'JANA_PLUGIN_PATH')}
+    run_mxtf(build, out, workers, plugins, params, env, send=sender(frames))
+    rows = sorted(map(json.loads, (out / 'events.jsonl').read_text().splitlines()))
+    for i, ((hits, groups), row) in enumerate(zip(cases, rows, strict=True)):
+        result = row[-1]
+        require(row[0] == i and len(row[4]) == len(hits), row)
+        if not enabled:
+            require(result == {'rec_hits': len(hits)}, row)
+            continue
+        require(result['rec_hits'] == len(groups), row)
+        for group, rec in zip(groups, result['clusters'], strict=True):
+            require(rec['members'] == group, rec)
+            pixels = {tuple(hits[j][:4]) for j in group}
+            points = [geometry.pixel_global(*p) for p in pixels]
+            mean = [sum(axis)/len(points) for axis in zip(*points)]
+            require(all(abs(a-b) < 1e-5 for a, b in zip(mean, rec['position'], strict=True)), (mean, rec))
+            require(rec['timeError'] == 50000 and
+                    math.isclose(rec['time'], row[4][group[0]][2]/1000, rel_tol=1e-6), rec)
+    print(f'{name}: {len(rows)} TF, {sum(len(row[4]) for row in rows)} RawHits, '
+          f'{sum(row[-1]["rec_hits"] for row in rows)} RecHits verified')
+
+
+def check_board(build, root, geometry):
+    # ETFB carries charge and per-pixel packet sequence. Neither determines
+    # the centroid or window identity. A late member must remain excludable.
+    frames = list(board_fixture())
+    for layer in frames[1]['frame']['layers'].values():
+        pixels = layer['windows'][0]['hits']
+        pixels.append(dict(pixels[0], sequence=1, pixel_x=121, signal=99))
+    late = frames[2]['frame']['layers']['layer1']['windows'][-1]
+    late['hits'].append(dict(late['late_hits'][0], sequence=4, pixel_x=121))
+
+    def send(command, log, receiver):
+        payload = ''.join(json.dumps(f) + '\n' for f in frames) + 'EOS 3\n'
+        subprocess.run(command, input=payload, text=True, stdout=log, stderr=subprocess.STDOUT,
+                       timeout=60, check=True)
+
+    out = root / 'board'
+    board_run(build, out, root / 'geometry.xml', 1, extra=[SWITCH+'1'], send=send)
+    child, = records(out, 'children')
+    require(len(child['rawHits']) == 12 and len(child['recHits']) == 6, child)
+    for info, rec in zip(child['hits'], child['recHits'], strict=True):
+        layer = info['layer']
+        points = [geometry.pixel_global(layer, 0, x, 30) for x in (120, 121)]
+        require(all(abs(sum(axis)/2 - coord) < 1e-5
+                    for axis, coord in zip(zip(*points), rec['positionMM'], strict=True)), rec)
+    import ROOT
+    with ROOT.TFile.Open(str(out / 'monitoring.root')) as source:
+        require(source.Get('hit_xy_l1').GetEntries() == 6, 'Board window or late hit merged')
+    print('ETFB: 1:99 charge, same-window centroid, late and incomplete hits verified')
+
+
+def check_tracking(build, root, provider, workers, enabled):
+    # Symmetric neighbors have the same centroid as a single central pixel.
+    # Interleave layers so parent membership is non-contiguous.
+    offsets = (-1, 0, 1) if enabled else (0,)
+    hits = [[l, 0, 120+dx, 30, 1] for dx in offsets for l in range(6)]
+    frames = [dict(timeframe_id=i, hits=hits if i in (0, 2) else []) for i in range(3)]
+    folder = root / f'tracking-{enabled}-{workers}'
+    folder.mkdir()
+    (folder / 'geometry.xml').symlink_to(root / 'geometry.xml')
+    out = replay(build, provider, folder, 'mxtf', workers, True,
+                 extra=[SWITCH + str(enabled)], send=sender(frames))
+    parents = records(out, 'parents')
+    children = records(out, 'children')
+    tracks = records(out, 'tracks')
+    require([p['children'] for p in parents] == [1, 0, 1], parents)
+    require([c['tfID'] for c in children] == [0, 2], children)
+    for child, fit in zip(children, tracks, strict=True):
+        tf = child['tfID']
+        require(child['alignmentVersion'] == parents[tf]['alignmentVersion'] == tf//2, child)
+        require(len(child['rawHits']) == len(hits) and len(child['recHits']) == 6, child)
+        for j, info in enumerate(child['hits']):
+            layer = info['layer']
+            require(info['nominalWindow']['relativeWindow'] == 1, info)
+            if enabled:
+                require(info['parentRawHitIndices'] == [layer, layer+6, layer+12] and
+                        info['firstChildRawHitIndex'] == 3*j, info)
+                require([h[0] for h in child['rawHits'][3*j:3*j+3]] ==
+                        [encode(layer, 0, 120+dx, 30) for dx in offsets], child)
+        require(len(child['seedPaths']) == 1 and fit['tfID'] == tf and fit['measurements'] == 6
+                and len(fit['tracks']) == len(fit['resolvedTracks']) == 1
+                and math.isfinite(fit['resolvedTracks'][0]['chi2']), fit)
+        child.pop('physicsEventNumber')
+    print(f'ACTS enableClustering={enabled} workers={workers}: 2 children, 2 seeds, 2 resolved tracks')
+    return children, tracks
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for name in ('build', 'aligned-provider', 'output'):
+        parser.add_argument('--' + name, type=Path, required=True)
+    parser.add_argument('--measured', type=Path, help='Optional Step 3 measured frames.jsonl')
+    args = parser.parse_args()
+    root = args.output.resolve()
+    root.mkdir()
+    geometry = Geometry()
+    geometry.write_xml(root / 'geometry.xml', acts_metadata=True)
+    build, provider = args.build.resolve(), args.aligned_provider.resolve(strict=True)
+    for enabled in (0, 1):
+        check_pixels(build, root, geometry, enabled)
+    if args.measured:
+        frames, _ = inspect(args.measured.read_bytes())
+        cases = [(f['hits'], flood_fill(f['hits'])) for f in frames]
+        check_parents(build, root, geometry, 1, cases, 'measured', 4, frames)
+    check_board(build, root, geometry)
+    base, _ = check_tracking(build, root, provider, 1, 0)
+    clustered = check_tracking(build, root, provider, 1, 1)
+    require(clustered == check_tracking(build, root, provider, 4, 1), 'Worker-dependent reconstruction')
+    for ref, actual in zip(base, clustered[0], strict=True):
+        shifted = actual['alignmentVersion'] == 1
+        for meta, rec in zip(actual['hits'], actual['recHits'], strict=True):
+            layer = meta['layer']
+            pos = list(geometry.pixel_global(layer, 0, 120, 30))
+            if shifted and layer == 4:
+                pos[1] += 0.005
+            require(all(abs(x-y) < 1e-5 for x, y in zip(pos, rec['positionMM'], strict=True)), rec)
+        for a, b in zip(ref['recHits'], actual['recHits'], strict=True):
+            require(all(abs(x-y) < 1e-5 for x, y in zip(a['positionMM'], b['positionMM'], strict=True))
+                    and a['timeNS'] == b['timeNS'] and a['timeErrorNS'] == b['timeErrorNS'], (a, b))
+    print('Aligned centroids match central pixels. Clustered 1/4-worker results agree.')
+
+
+if __name__ == '__main__':
+    main()

@@ -1,4 +1,5 @@
 // Opt-in PhysicsEvent sink for validating the MOSAIX unfolder independently of tracking.
+#include "../splitting/MosaixClusterLinks.h"
 #include <JANA/JApplication.h>
 #include <JANA/JEvent.h>
 #include <JANA/JEventProcessor.h>
@@ -35,7 +36,7 @@ public:
     const auto* header=event->GetCollection<edm4hep::EventHeader>("EventHeader");
     auto metadata=nlohmann::json::parse(frame->getParameter<std::string>("MosaixPhysicsEvent").value());
     const auto& hits=metadata.at("hits");
-    if(raw->size()!=rec->size() || rec->size()!=hits.size() || header->size()!=1 ||
+    if(rec->size()!=hits.size() || header->size()!=1 ||
        header->at(0).getEventNumber()!=event->GetEventNumber() ||
        header->at(0).getRunNumber()!=static_cast<uint32_t>(event->GetRunNumber()) ||
        metadata.at("physicsEventNumber").get<uint64_t>()!=event->GetEventNumber() ||
@@ -44,7 +45,12 @@ public:
     const auto& parent = event->GetParent(JEventLevel::Timeslice);
     const auto* parentRaw = parent.GetCollection<edm4eic::RawTrackerHit>("MosaixRawHits");
     const auto* parentRec = parent.GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
-    if (parentRaw->size() != parentRec->size())
+    // MOSAIX extension: verify every copied RawHit against the parent
+    // cluster table rather than assuming equal RawHit and RecHit indices.
+    using namespace eicrecon::telescope::splitting;
+    const auto tables = parent.Get<MosaixClusterLinks>(clusterTag, false);
+    const auto* links = tables.empty() ? nullptr : tables.front();
+    if (tables.size() > 1 || (links ? links->members.size() : parentRaw->size()) != parentRec->size())
       throw std::runtime_error("MOSAIX parent RawHit/RecHit count mismatch");
     auto rawRecords = nlohmann::json::array();
     std::set<unsigned> layers,commonLayers;
@@ -52,7 +58,8 @@ public:
     auto records=nlohmann::json::array();
     for(size_t i=0;i<rec->size();++i) {
       const auto hit=rec->at(i);
-      const auto source = raw->at(i);
+      const auto first = rawRecords.size();
+      const auto source = raw->at(first);
       const auto original = parentRaw->at(hits.at(i).at("parentRawHitIndex").get<size_t>());
       const auto reconstructed = parentRec->at(hits.at(i).at("parentRecHitIndex").get<size_t>());
       if (original.getCellID() != source.getCellID() || original.getCharge() != source.getCharge() ||
@@ -60,11 +67,27 @@ public:
           reconstructed.getRawHit().getObjectID() != original.getObjectID() ||
           reconstructed.getPosition() != hit.getPosition())
         throw std::runtime_error("MOSAIX parent/child hit mismatch");
-      rawRecords.push_back({source.getCellID(), source.getCharge(), source.getTimeStamp()});
+      if (links) {
+        const auto& members = links->members.at(hits.at(i).at("parentRecHitIndex").get<size_t>());
+        if (hits.at(i).at("parentRawHitIndices") != members ||
+            hits.at(i).at("firstChildRawHitIndex") != first ||
+            hits.at(i).at("parentRawHitIndex") != members.at(0))
+          throw std::runtime_error("MOSAIX child cluster indices mismatch");
+        for (auto index : members) {
+          const auto src = parentRaw->at(index);
+          const auto dst = raw->at(rawRecords.size());
+          if (src.getCellID() != dst.getCellID() || src.getCharge() != dst.getCharge() ||
+              src.getTimeStamp() != dst.getTimeStamp())
+            throw std::runtime_error("MOSAIX child cluster member mismatch");
+          rawRecords.push_back({dst.getCellID(), dst.getCharge(), dst.getTimeStamp()});
+        }
+      } else {
+        rawRecords.push_back({source.getCellID(), source.getCharge(), source.getTimeStamp()});
+      }
       const auto relation=hit.getRawHit();
       if(!relation.isAvailable() ||
-         relation.getObjectID().collectionID!=raw->at(i).getObjectID().collectionID ||
-         relation.getObjectID().index!=raw->at(i).getObjectID().index)
+         relation.getObjectID().collectionID!=source.getObjectID().collectionID ||
+         relation.getObjectID().index!=source.getObjectID().index)
         throw std::runtime_error("MOSAIX child raw-hit relation mismatch");
       layers.insert(hits.at(i).at("layer").get<unsigned>());
       if(common.count(hits.at(i).at("parentRecHitIndex").get<size_t>()))
@@ -73,6 +96,7 @@ public:
       records.push_back({{"cellID",hit.getCellID()},{"positionMM",{p.x,p.y,p.z}},
                          {"timeNS",hit.getTime()},{"timeErrorNS",hit.getTimeError()}});
     }
+    if (rawRecords.size() != raw->size()) throw std::runtime_error("Unlinked MOSAIX child RawHit");
     if(layers.size()<3 || commonLayers.size()<3 || layers.size()!=metadata.at("nLayers").get<size_t>())
       throw std::runtime_error("MOSAIX child has fewer than 3 required distinct layers");
     metadata["rawHits"]=std::move(rawRecords);

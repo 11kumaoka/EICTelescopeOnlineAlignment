@@ -94,6 +94,12 @@ void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
 
   std::vector<TrackCandidateFinder::Hit> hits;
   hits.reserve(recs->size());
+  // MOSAIX extension: use the representative for time selection and keep
+  // every constituent for the child. Legacy producers have no link table.
+  const auto links = parent.Get<MosaixClusterLinks>(clusterTag, false);
+  m_links = links.empty() ? nullptr : links.front();
+  if (links.size() > 1 || (m_links && m_links->members.size() != recs->size()))
+    throw std::runtime_error("MOSAIX cluster relation count mismatch");
   m_rawHitIndices.clear();
   m_rawHitIndices.reserve(recs->size());
   auto cfg=m_config;
@@ -106,6 +112,8 @@ void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
   for(size_t i=0;i<recs->size();++i) {
     const auto rec=recs->at(i);
     const auto idx=rawIndex(rec,*raws);
+    if (m_links && (m_links->members[i].empty() || m_links->members[i].front() != idx))
+      throw std::runtime_error("MOSAIX cluster representative mismatch");
     m_rawHitIndices.push_back(idx);
     const auto& window=tf->hits.at(idx);
     if(window.late && !m_includeLateHits()) continue;
@@ -170,6 +178,7 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
       paths->forward.push_back(childHitIndex);
     if (std::binary_search(candidate.backwardHitIds.begin(), candidate.backwardHitIds.end(), hitId))
       paths->backward.push_back(childHitIndex);
+    const auto firstRaw = m_rawTrackerHits_outCol()->size();
     auto raw=m_rawTrackerHits_inCol()->at(rawId).clone();
     m_rawTrackerHits_outCol()->push_back(raw);
     auto rec=m_trackerHits_inCol()->at(hitId).clone();
@@ -184,6 +193,15 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
       {"windowStart",window.nominal ? Json(nullptr) : rational(window.start)},
       {"windowEnd",window.end ? rational(*window.end) : Json(nullptr)},
       {"closed",window.closed},{"late",window.late}});
+    // MOSAIX extension: persist both sides of the many-to-one mapping.
+    // Child RawHits are contiguous per cluster, in parent input order.
+    if (m_links) {
+      const auto& members = m_links->members.at(hitId);
+      for (size_t i = 1; i < members.size(); ++i)
+        m_rawTrackerHits_outCol()->push_back(m_rawTrackerHits_inCol()->at(members[i]).clone());
+      hitMetadata.back()["parentRawHitIndices"] = members;
+      hitMetadata.back()["firstChildRawHitIndex"] = firstRaw;
+    }
     if (window.nominal) {
       const auto& nominal = *window.nominal;
       hitMetadata.back()["nominalWindow"] = {

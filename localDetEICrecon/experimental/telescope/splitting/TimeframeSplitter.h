@@ -1,6 +1,7 @@
 #pragma once
 
 #include "TrackCandidateFinder.h"
+#include "MosaixClusterLinks.h"
 
 #include <JANA/Components/JComponent.h>
 #include <JANA/Components/JPodioOutput.h>
@@ -61,6 +62,7 @@ private:
 
   TrackCandidateFinder::PhysicsEventMap m_physicsEventMap;
   std::vector<size_t> m_rawHitIndices;
+  const MosaixClusterLinks* m_links = nullptr; // Owned by the current parent.
   uint64_t m_NewEventCount = 0;
 
   void buildPhysicsEventMap(const JEvent& parent);

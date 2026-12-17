@@ -44,7 +44,8 @@ option(TELESCOPE_BUILD_MOSAIX_SPLITTING
 if(TELESCOPE_BUILD_MOSAIX_SPLITTING)
   find_package(podio CONFIG REQUIRED)
   find_package(EDM4HEP CONFIG REQUIRED)
-  add_library(MosaixSplitting SHARED splitting/splitting.cc splitting/TimeframeSplitter.cc)
+  add_library(MosaixSplitting SHARED splitting/splitting.cc splitting/TimeframeSplitter.cc
+    splitting/MosaixHitReconstruction.cc)
   set_target_properties(MosaixSplitting PROPERTIES PREFIX "")
   target_include_directories(MosaixSplitting PRIVATE ${EICRECON_INCLUDE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/serialization/include)

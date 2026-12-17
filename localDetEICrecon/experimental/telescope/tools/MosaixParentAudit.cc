@@ -1,5 +1,6 @@
 // Optional Timeslice-only validation sink. No unfolding or hit selection.
 #include "MosaixTimeframeInfo.h"
+#include "../splitting/MosaixClusterLinks.h"
 #include "../alignment/AlignmentContextFactory.h"
 #include <chrono>
 #include <cmath>
@@ -81,18 +82,41 @@ public:
     }
     if (checkRecHits) {
       const auto* rec = event->GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
-      if (rec->size() != hits->size())
+      // MOSAIX extension: verify a complete partition, including duplicate
+      // pixels, while preserving the original one-to-one audit when disabled.
+      using namespace eicrecon::telescope::splitting;
+      const auto tables = event->Get<MosaixClusterLinks>(clusterTag, false);
+      const auto* links = tables.empty() ? nullptr : tables.front();
+      std::vector<bool> seen(hits->size());
+      auto clusters = nlohmann::json::array();
+      if (tables.size() > 1 || rec->size() != (links ? links->members.size() : hits->size()))
         throw std::runtime_error("MOSAIX RecHit count mismatch");
       for (size_t i = 0; i < rec->size(); ++i) {
         const auto hit = rec->at(i);
         const auto raw = hit.getRawHit();
         const auto pos = hit.getPosition();
-        if (!raw.isAvailable() || raw.getObjectID() != hits->at(i).getObjectID() ||
+        size_t first = i;
+        if (links) {
+          const auto& members = links->members.at(i);
+          first = members.at(0);
+          for (auto idx : members) {
+            if (seen.at(idx)) throw std::runtime_error("Duplicate MOSAIX cluster member");
+            seen[idx] = true;
+          }
+          clusters.push_back({{"members", members}, {"position", {pos.x, pos.y, pos.z}},
+                              {"time", hit.getTime()}, {"timeError", hit.getTimeError()}});
+        }
+        if (!raw.isAvailable() || raw.getObjectID() != hits->at(first).getObjectID() ||
             hit.getCellID() != raw.getCellID() || !std::isfinite(pos.x) ||
             !std::isfinite(pos.y) || !std::isfinite(pos.z))
           throw std::runtime_error("Invalid MOSAIX RecHit position or RawHit relation");
       }
       record.push_back({{"rec_hits", rec->size()}});
+      if (links) {
+        for (bool found : seen)
+          if (!found) throw std::runtime_error("Missing MOSAIX cluster member");
+        record.back()["clusters"] = std::move(clusters);
+      }
     }
     std::lock_guard<std::mutex> lock(mutex);
     output << record.dump() << std::endl;
