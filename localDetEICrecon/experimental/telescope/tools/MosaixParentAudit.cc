@@ -1,5 +1,6 @@
 // Optional Timeslice-only validation sink. No unfolding or hit selection.
 #include "MosaixTimeframeInfo.h"
+#include <chrono>
 #include <mutex>
 #include <JANA/JApplication.h>
 #include <JANA/JEvent.h>
@@ -13,12 +14,16 @@
 
 namespace {
 class MosaixParentAudit final : public JEventProcessor {
-  std::ofstream output;
+  std::ofstream output, timing;
 public:
-  explicit MosaixParentAudit(const std::string& path) {
+  MosaixParentAudit(const std::string& path, const std::string& timingPath) {
     SetLevel(JEventLevel::Timeslice);
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output.open(path, std::ios::out | std::ios::app);
+    if (!timingPath.empty()) {
+      timing.exceptions(std::ios::failbit | std::ios::badbit);
+      timing.open(timingPath, std::ios::out | std::ios::app);
+    }
   }
   void Process(const std::shared_ptr<const JEvent>& event) override {
     const auto* frame = event->GetSingle<podio::Frame>();
@@ -30,6 +35,16 @@ public:
         event->GetEventNumber() != header.getEventNumber() ||
         event->GetRunNumber() != header.getRunNumber())
       throw std::runtime_error("unexpected parent identity");
+    const auto arrived = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    if (parent->triggerIds) {
+      if (header.getTimeStamp() != 0 || parent->boardHz != 0)
+        throw std::runtime_error("direct MXCR parent has a board timestamp");
+      for (const auto& hit : parent->hits)
+        if (!hit.nominal || !hit.nominal->startSeconds.denominator ||
+            !hit.nominal->durationSeconds.numerator)
+          throw std::runtime_error("direct MXCR hit lost nominal timing");
+    }
     auto values = nlohmann::json::array();
     for (const auto hit : *hits)
       values.push_back({hit.getCellID(), hit.getCharge(), hit.getTimeStamp()});
@@ -38,6 +53,8 @@ public:
         header.getTimeStamp(), header.getWeight(), values, metadata});
     std::lock_guard<std::mutex> lock(mutex);
     output << record.dump() << std::endl;
+    if (timing.is_open())
+      timing << header.getEventNumber() << ' ' << arrived << '\n';
   }
 private:
   std::mutex mutex;
@@ -46,8 +63,9 @@ private:
 
 extern "C" void InitPlugin(JApplication* app) {
   InitJANAPlugin(app);
-  std::string path;
+  std::string path, timing;
   app->SetDefaultParameter("mosaix_audit:output", path, "Parent JEvent validation JSONL");
   if (path.empty()) throw std::runtime_error("set mosaix_audit:output");
-  app->Add(new MosaixParentAudit(path));
+  app->SetDefaultParameter("mosaix_audit:timing_output", timing, "Optional monotonic receive times");
+  app->Add(new MosaixParentAudit(path, timing));
 }

@@ -93,11 +93,52 @@ void checkParent() {
   throw std::runtime_error("metadata/collection disagreement accepted");
 }
 
+void checkDirectMxcrParent() {
+  using namespace eic::telescope::streaming;
+  using Json = nlohmann::json;
+  Json layers = Json::object();
+  for (int i = 0; i < 6; ++i)
+    layers["layer" + std::to_string(i)] = {
+      {"clock_hz", 40000000}, {"sync_interval_cycles", 2000}, {"window_begin", 65535},
+      {"window_end", 65537}, {"first_trigger_window", 65534}, {"issues", Json::array()},
+      {"windows", Json::array()}};
+  const Json hit = {{"source_id", "layer1"}, {"sequence", 42}, {"tile", 11}, {"pixel_x", 155},
+                    {"pixel_z", 443}, {"signal", 1}};
+  auto& windows = layers["layer1"]["windows"];
+  windows.push_back({{"absolute_window", 65536}, {"relative_window", 2},
+                     {"nominal_start_seconds", {4000, 40000000}},
+                     {"hits", Json::array()}, {"late_hits", Json::array({hit})}});
+  Json doc = {{"schema", "mosaix-parent-mxcr-v1"}, {"time_basis", "nominal_window"}, {"run", 42},
+              {"frame", {{"index", 0}, {"trigger_ids", {8, 9}}, {"layers", layers},
+                         {"publication", {{"reason", "grace"}, {"pending_layers", Json::array()}}},
+                         {"occupancy", "nonempty"}, {"has_late_data", true}}}};
+  const auto wire = serializeMosaixTimeframe(doc.dump());
+  const auto decoded = deserializeTimeframe(wire.bytes);
+  const auto& hits = decoded.frame.get<edm4eic::RawTrackerHitCollection>("MosaixRawHits");
+  const auto& headers = decoded.frame.get<edm4hep::EventHeaderCollection>("EventHeader");
+  const auto& info = decoded.parent.value();
+  const auto& nominal = info.hits.at(0).nominal.value();
+  if (hits.size() != 1 || hits[0].getTimeStamp() != 50000000 || headers[0].getTimeStamp() != 0 ||
+      info.boardHz || info.triggerIds.value() != std::array<std::uint64_t, 2>{8, 9} ||
+      !info.hits.at(0).late || nominal.absoluteWindow != 65536 || nominal.relativeWindow != 2 ||
+      nominal.startSeconds.numerator != 4000 || nominal.durationSeconds.numerator != 2000 ||
+      nominal.startSeconds.denominator != 40000000)
+    throw std::runtime_error("direct MXCR coordinates lost on round trip");
+  doc["frame"]["layers"]["layer1"]["windows"][0]["relative_window"] = 1;
+  try {
+    (void)serializeMosaixTimeframe(doc.dump());
+  } catch (const std::runtime_error&) {
+    return;
+  }
+  throw std::runtime_error("inconsistent direct MXCR nominal window accepted");
+}
+
 } // namespace
 
 int main() {
   try {
     checkParent();
+    checkDirectMxcrParent();
     auto source = fixture();
     const auto expectedOrder = source.getAvailableCollections();
     auto serialized = eic::telescope::streaming::serializeTimeframe(

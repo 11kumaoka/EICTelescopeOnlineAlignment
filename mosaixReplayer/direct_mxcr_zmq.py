@@ -1,0 +1,152 @@
+"""Receive six MXCR byte streams and publish one parent Timeslice per established TF."""
+
+import argparse
+from contextlib import ExitStack
+import json
+from pathlib import Path
+import resource
+import subprocess
+import time
+
+import zmq
+
+from research_common import write_json
+
+from .mxcr import FormatError, MixedStreamDecoder
+from .mxcr_filesink import MAX_CHUNK
+from .mxcr_tf import DirectTFBuilder, Policy
+
+
+def stop_sender(process):
+    if process.poll() is None:
+        process.kill()
+        process.wait()
+    if not process.stdin.closed:
+        process.stdin.close()
+
+
+def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Policy(),
+            idle_ms=10000):
+    if len(endpoints) != 6 or len(set(endpoints)) != 6 or idle_ms <= 0:
+        raise ValueError('Expected six distinct receiver endpoints and a positive idle timeout')
+    output.mkdir(parents=True)
+    with zmq.Context() as zmq_context, ExitStack() as stack:
+        audit = stack.enter_context((output / 'audit.jsonl').open('x'))
+        parents = stack.enter_context((output / 'parents.jsonl').open('x'))
+        latencies = stack.enter_context((output / 'latencies.jsonl').open('x'))
+        builder = DirectTFBuilder(policy, mappings, lambda row: print(json.dumps(row), file=audit), run=run)
+        parser = [MixedStreamDecoder() for _ in endpoints]
+        sender_log = stack.enter_context((output / 'sender.log').open('x'))
+        process = subprocess.Popen([str(sender), downstream, str(run)], stdin=subprocess.PIPE,
+                                   stdout=sender_log, stderr=subprocess.STDOUT)
+        stack.callback(stop_sender, process)
+        sockets = {}
+        poller = zmq.Poller()
+        for layer, endpoint in enumerate(endpoints):
+            socket = stack.enter_context(zmq_context.socket(zmq.PULL))
+            socket.rcvhwm = 32
+            socket.maxmsgsize = MAX_CHUNK
+            socket.linger = 0
+            socket.bind(endpoint)
+            sockets[socket] = layer
+            poller.register(socket, zmq.POLLIN)
+        write_json(output / 'ready.json', dict(endpoints=endpoints))
+        started = last = time.monotonic_ns()
+        first_rx = None
+        clean = True
+
+        def publish(now, *, eos=False):
+            for parent, closed_at in builder.ready(now, eos=eos):
+                line = json.dumps(parent, separators=(',', ':')) + '\n'
+                process.stdin.write(line.encode())
+                process.stdin.flush()
+                parents.write(line)
+                print(json.dumps(dict(index=parent['frame']['index'],
+                                      boundary_received_ns=closed_at,
+                                      enqueued_ns=time.monotonic_ns())), file=latencies)
+
+        try:
+            while sockets:
+                events = poller.poll(1)
+                now = time.monotonic_ns()
+                if events:
+                    last = now
+                    if first_rx is None:
+                        first_rx = now
+                for socket, _ in events:
+                    layer = sockets[socket]
+                    raw = socket.recv()
+                    stream = parser[layer]
+                    try:
+                        if raw:
+                            for record in stream.feed(raw):
+                                if builder.layers[layer].timing is None:
+                                    builder.header(layer, stream.header)
+                                builder.observe(layer, record, now)
+                            continue
+                        stream.finish()
+                    except (FormatError, ValueError) as error:
+                        fields = dict(detail=str(error))
+                        if isinstance(error, FormatError):
+                            fields['offset'] = error.offset
+                        builder.report(layer, 'invalid_input', **fields)
+                        clean = False
+                    poller.unregister(socket)
+                    sockets.pop(socket)
+                publish(now)
+                if now - last >= idle_ms * 1_000_000:
+                    for layer in sockets.values():
+                        builder.report(layer, 'invalid_input', detail='missing stream end before idle timeout')
+                    clean = False
+                    break
+            builder.finish_inputs()
+            publish(time.monotonic_ns(), eos=True)
+            builder.finish()
+            process.stdin.write(f'EOS {builder.count}\n'.encode())
+            process.stdin.close()
+            if process.wait(timeout=idle_ms / 1000):
+                raise ValueError(f'ETFB sender failed, see {output / "sender.log"}')
+            end = time.monotonic_ns()
+        finally:
+            stop_sender(process)
+        result = dict(frames=builder.count, counters=dict(builder.stats), clean_input=clean,
+                      elapsed_s=(end - (first_rx or started)) / 1e9,
+                      first_receive_ns=first_rx, transport_eos_ns=end,
+                      builder_peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+                      etfb_sender_peak_rss_kib=resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)
+        write_json(output / 'summary.json', result)
+        if not clean:
+            raise ValueError(f'Invalid or incomplete MXCR input, see {output / "audit.jsonl"}')
+        return result
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--input-config', type=Path, required=True)
+    parser.add_argument('--output-dir', type=Path, required=True)
+    parser.add_argument('--etfb-sender', type=Path, required=True)
+    parser.add_argument('--output-endpoint', required=True)
+    parser.add_argument('--run-number', type=int, default=0)
+    parser.add_argument('--idle-ms', type=int, default=10000)
+    parser.add_argument('--wait-ms', type=int, default=4)
+    parser.add_argument('--progress-windows', type=int, default=2)
+    parser.add_argument('--timeout-ms', type=int, default=100)
+    parser.add_argument('--counter-lag-windows', type=int, default=64)
+    args = parser.parse_args()
+    try:
+        config = json.loads(args.input_config.read_text())
+        rows = config['layers']
+        if [row['layer'] for row in rows] != list(range(6)):
+            raise ValueError('Expected receiver layers 0 to 5 in order')
+        result = receive([row['endpoint'] for row in rows],
+                         [row['gta_to_logical_tile'] for row in rows], args.output_dir,
+                         sender=args.etfb_sender, downstream=args.output_endpoint, run=args.run_number,
+                         policy=Policy(args.wait_ms, args.progress_windows, args.timeout_ms,
+                                       args.counter_lag_windows), idle_ms=args.idle_ms)
+        print(json.dumps(result))
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError, zmq.ZMQError) as error:
+        parser.exit(1, f'{error}\n')
+
+
+if __name__ == '__main__':
+    main()

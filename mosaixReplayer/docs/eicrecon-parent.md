@@ -8,6 +8,9 @@ sequence continuity only. They do not populate the parent or
 influence occupancy. No event finding, particle separation, thresholding,
 clustering or hit selection runs in this path.
 
+For the separate six-input path that uses common MXCR Trigger IDs and nominal
+Window times, see [direct MXCR TF Builder](direct-mxcr-tf.md).
+
 ## Build and verify
 
 Use the repository root in the pinned EIC environment. From the host,

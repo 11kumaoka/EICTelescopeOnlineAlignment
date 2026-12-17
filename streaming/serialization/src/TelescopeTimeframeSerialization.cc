@@ -292,8 +292,99 @@ std::int32_t relativePs(const Json& start, std::uint64_t first, std::uint64_t la
   return ps > INT32_MAX ? INT32_MIN : static_cast<std::int32_t>(ps);
 }
 
+void addMosaixHit(edm4eic::RawTrackerHitCollection& hits, const Json& row,
+                  const std::string& source, std::uint64_t layer, std::int32_t time) {
+  if (row.at("source_id") != source) fail("wrong hit layer");
+  // geometry/mosaix/cellid.py, logical tile IDs are zero-based.
+  const auto cell = 201ULL | (1ULL << 17) | (layer << 11) |
+      ((natural(row.at("tile"), 11) + 1) << 23) |
+      (natural(row.at("pixel_x"), 155) << 32) | (natural(row.at("pixel_z"), 443) << 40);
+  auto hit = hits.create();
+  hit.setCellID(cell);
+  hit.setCharge(natural(row.at("signal"), INT32_MAX));
+  hit.setTimeStamp(time);
+}
+
+podio::Frame projectDirectMxcr(const Json& doc, MosaixTimeframeInfo& info) {
+  if (doc.at("time_basis") != "nominal_window") fail("invalid direct MXCR time basis");
+  const auto& tf = doc.at("frame");
+  info.index = natural(tf.at("index"));
+  const auto& ids = tf.at("trigger_ids");
+  if (!ids.is_array() || ids.size() != 2) fail("invalid direct MXCR Trigger pair");
+  const auto firstId = natural(ids.at(0), UINT32_MAX);
+  const auto nextId = natural(ids.at(1), UINT32_MAX);
+  if (nextId != firstId + 1) fail("nonconsecutive direct MXCR Trigger pair");
+  info.triggerIds = {firstId, nextId};
+  const auto& publish = tf.at("publication");
+  info.publication = publish.at("reason").get<std::string>();
+  publish.at("pending_layers").get_to(info.unresolvedLayers);
+  if ((info.publication != "grace" && info.publication != "timeout" && info.publication != "eos") ||
+      (info.publication == "grace" && !info.unresolvedLayers.empty()))
+    fail("invalid direct MXCR publication");
+  const auto& layers = tf.at("layers");
+  if (!layers.is_object() || layers.size() != 6) fail("invalid direct MXCR layers");
+
+  podio::Frame frame;
+  edm4hep::EventHeaderCollection headers;
+  auto header = headers.create();
+  header.setEventNumber(info.index);
+  header.setRunNumber(natural(doc.at("run"), UINT32_MAX));
+  header.setTimeStamp(0);
+  header.setWeight(1.);
+  frame.put(std::move(headers), "EventHeader");
+  edm4eic::RawTrackerHitCollection hits;
+  bool late = false;
+  for (unsigned layer = 0; layer < 6; ++layer) {
+    const auto source = "layer" + std::to_string(layer);
+    const auto& data = layers.at(source);
+    data.at("issues").get_to(info.layerIssues[layer]);
+    const auto begin = natural(data.at("window_begin"));
+    const auto end = natural(data.at("window_end"));
+    const auto origin = natural(data.at("first_trigger_window"));
+    const auto cycles = natural(data.at("sync_interval_cycles"), UINT32_MAX);
+    const auto hz = natural(data.at("clock_hz"), UINT32_MAX);
+    if (!cycles || !hz || end < begin || begin < origin || !data.at("windows").is_array())
+      fail("invalid direct MXCR window range");
+    auto previous = begin;
+    for (const auto& window : data.at("windows")) {
+      const auto absolute = natural(window.at("absolute_window"));
+      const auto relative = natural(window.at("relative_window"));
+      if (absolute < previous || absolute >= end || relative != absolute - origin ||
+          Wide(relative) * cycles > UINT64_MAX)
+        fail("invalid direct MXCR window coordinate");
+      previous = absolute + 1;
+      const MosaixTimeframeInfo::NominalWindow nominal{
+          absolute, relative, {relative * cycles, hz}, {cycles, hz}};
+      const auto& start = window.at("nominal_start_seconds");
+      if (!start.is_array() || start.size() != 2 || natural(start.at(0)) != nominal.startSeconds.numerator ||
+          natural(start.at(1)) != hz)
+        fail("inconsistent direct MXCR nominal time");
+      const Wide ps = Wide(absolute - begin) * cycles * 1000000000000ULL / hz;
+      const auto time = ps > INT32_MAX ? INT32_MIN : static_cast<std::int32_t>(ps);
+      for (const auto field : {"hits", "late_hits"}) {
+        const auto& rows = window.at(field);
+        if (!rows.is_array()) fail("invalid direct MXCR hits");
+        for (const auto& row : rows) {
+          addMosaixHit(hits, row, source, layer, time);
+          const bool delayed = std::string_view(field) == "late_hits";
+          info.hits.push_back({layer, natural(row.at("sequence")), {0, 1}, std::nullopt,
+                               false, delayed, nominal});
+          late |= delayed;
+        }
+      }
+    }
+  }
+  const auto& occupancy = tf.at("occupancy");
+  if (tf.at("has_late_data") != late ||
+      (hits.size() ? occupancy != "nonempty" : (occupancy != "empty" && occupancy != "unknown")))
+    fail("inconsistent direct MXCR summary");
+  frame.put(std::move(hits), "MosaixRawHits");
+  return frame;
+}
+
 podio::Frame project(std::string_view input, MosaixTimeframeInfo& info) {
   const auto doc = Json::parse(input);
+  if (doc.at("schema") == "mosaix-parent-mxcr-v1") return projectDirectMxcr(doc, info);
   if (doc.at("schema") != "mosaix-parent-tf-v1") fail("unknown MOSAIX TF schema");
   const auto hz = natural(doc.at("board_hz"));
   const auto& tf = doc.at("frame");
@@ -357,18 +448,10 @@ podio::Frame project(std::string_view input, MosaixTimeframeInfo& info) {
         const auto& rows = window.at(field);
         if (!rows.is_array()) fail("invalid window hits");
         for (const auto& row : rows) {
-          if (row.at("source_id") != source) fail("wrong hit layer");
-          // geometry/mosaix/cellid.py, logical tile IDs are zero-based.
-          const auto cell = 201ULL | (1ULL << 17) | (layer << 11) |
-              ((natural(row.at("tile"), 11) + 1) << 23) |
-              (natural(row.at("pixel_x"), 155) << 32) | (natural(row.at("pixel_z"), 443) << 40);
-          auto hit = hits.create();
-          hit.setCellID(cell);
-          hit.setCharge(natural(row.at("signal"), INT32_MAX));
-          hit.setTimeStamp(time);
+          addMosaixHit(hits, row, source, layer, time);
           const bool delayed = std::string_view(field) == "late_hits";
           info.hits.push_back({static_cast<unsigned>(layer), natural(row.at("sequence")),
-                               lower, upper, closed, delayed});
+                               lower, upper, closed, delayed, std::nullopt});
           late |= delayed;
         }
       }
