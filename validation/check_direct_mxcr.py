@@ -242,7 +242,8 @@ def endpoints():
         return [f'tcp://127.0.0.1:{s.getsockname()[1]}' for s in sockets]
 
 
-def run(export, output, build, *, speed=1, chunk_size=65536):
+def run(export, output, build, *, speed=1, chunk_size=65536, threads=1,
+        extra_plugins=(), extra_parameters=(), audit_parent=True, eicrecon_env=None, on_ready=None):
     output = output.resolve()
     output.mkdir()
     build = build.resolve()
@@ -264,22 +265,30 @@ def run(export, output, build, *, speed=1, chunk_size=65536):
         env = os.environ | {'JANA_PLUGIN_PATH': f'{build}:{os.environ.get("JANA_PLUGIN_PATH", "")}'}
         processes = []
 
-        def launch(command, name):
+        def launch(command, name, process_env=env):
             log = stack.enter_context((output / f'{name}.log').open('x'))
-            process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT)
+            process = subprocess.Popen(command, env=process_env, stdout=log, stderr=subprocess.STDOUT)
             processes.append(process)
             return process
 
         try:
+            parent_plugins = ('MosaixParentAudit',) if audit_parent else ()
+            parent_parameters = [
+                f'-Pmosaix_audit:output={output / "events.jsonl"}',
+                f'-Pmosaix_audit:timing_output={output / "event-times.txt"}',
+            ] if audit_parent else []
+            plugins = ','.join(('log', 'TelescopeStreaming', *parent_plugins, *extra_plugins))
             eicrecon = launch(['eicrecon', '-Pplugins_to_ignore=default',
-                               '-Pplugins=log,TelescopeStreaming,MosaixParentAudit', '-Pnthreads=1',
-                               f'-Pmosaix_audit:output={output / "events.jsonl"}',
-                               f'-Pmosaix_audit:timing_output={output / "event-times.txt"}',
+                               f'-Pplugins={plugins}', f'-Pnthreads={threads}',
+                               *extra_parameters,
+                               *parent_parameters,
                                '-Ptelescope_zmq_source:run_id=direct-mxcr',
                                f'-Ptelescope_zmq_source:ready_file={output / "ready.json"}',
                                f'-Ptelescope_zmq_source:eos_file={output / "eos.json"}',
-                               f'mosaix-tf-ack:{downstream}'], 'eicrecon')
+                               f'mosaix-tf-ack:{downstream}'], 'eicrecon', env | (eicrecon_env or {}))
             wait_ready(output / 'ready.json', eicrecon)
+            if on_ready:
+                on_ready()
             builder = launch([sys.executable, '-B', '-m', 'mosaixReplayer.direct_mxcr_zmq',
                               '--input-config', str(input_config), '--output-dir', str(builder_log),
                               '--etfb-sender', str(build / 'streaming_zeromq/MosaixTimeframeSender'),
@@ -307,9 +316,13 @@ def run(export, output, build, *, speed=1, chunk_size=65536):
                     process.kill()
                     process.wait()
 
-    count, hits = verify_parents(builder_log / 'parents.jsonl', output / 'events.jsonl', sources)
     summary = json.loads((builder_log / 'summary.json').read_text())
     eos = json.loads((output / 'eos.json').read_text())
+    if not audit_parent:
+        if eos['data_messages_emitted'] != summary['frames']:
+            raise ValueError('Wrong EICrecon EOS count')
+        return summary | {'seconds_through_eicrecon_exit': (exit_ns - summary['first_receive_ns']) / 1e9}
+    count, hits = verify_parents(builder_log / 'parents.jsonl', output / 'events.jsonl', sources)
     if eos['data_messages_emitted'] != count or count != summary['frames']:
         raise ValueError('Wrong EICrecon EOS count')
     event_times = dict(tuple(map(int, line.split())) for line in (output / 'event-times.txt').read_text().splitlines())

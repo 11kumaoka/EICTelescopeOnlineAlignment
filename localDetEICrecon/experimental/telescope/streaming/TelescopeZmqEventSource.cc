@@ -1,4 +1,5 @@
 #include "../alignment/RunAlignmentIdentity.h"
+#include "../alignment/AlignmentContextFactory.h"
 #include "TelescopeZmqEventSource.h"
 
 #include "TelescopeTimeframeSerialization.h"
@@ -45,6 +46,7 @@
 namespace {
 
 constexpr std::string_view kParentPrefix = "mosaix-tf-ack:";
+constexpr unsigned kMosaixSystem = 201; // Development MOSAIX compact's system ID.
 constexpr std::string_view kResourcePrefix = "telescope-zmq:";
 constexpr std::string_view kAcknowledgedResourcePrefix = "telescope-zmq-ack:";
 constexpr char kReadySchema[] = "telescope-zmq-source-ready-v1";
@@ -504,6 +506,8 @@ void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
     std::set<std::uint64_t> seen;
     for (const auto& correction : corrections) {
       const auto volume = correction.at("volume_id").get<std::uint64_t>();
+      if (GetLevel() == JEventLevel::Timeslice && (volume & 255U) != kMosaixSystem)
+        throw std::invalid_argument("Candidate correction is outside MOSAIX");
       const auto shift = correction.at("translation_mm").get<std::array<double,3>>();
       const auto rotation = correction.at("rotation_vector_rad").get<std::array<double,3>>();
       const Eigen::Map<const Acts::Vector3> t(shift.data()), r(rotation.data());
@@ -536,21 +540,24 @@ void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
 
 void TelescopeZmqEventSource::Open() {
   if (*m_alignmentVolume || !(*m_alignmentPlan).empty() || !(*m_alignmentMailbox).empty()) {
-    if (GetLevel() == JEventLevel::Timeslice)
-      throw JException("SVT alignment requires an event-level source");
+    const bool mosaix = GetLevel() == JEventLevel::Timeslice;
+    const auto alignmentParameter = mosaix ? "MosaixSplitting:eventAlignment"
+                                          : "TelescopeTracking:eventAlignment";
     bool eventAlignment = false;
-    GetApplication()->SetDefaultParameter("TelescopeTracking:eventAlignment", eventAlignment);
+    GetApplication()->SetDefaultParameter(alignmentParameter, eventAlignment);
     if (!eventAlignment) {
-      throw JException("SVT alignment requires TelescopeTracking:eventAlignment=true");
+      throw JException("Alignment requires %s=true", alignmentParameter);
     }
     if (m_alignment || !std::isfinite(*m_alignmentY) ||
-        (*m_alignmentVolume && (!(*m_alignmentPlan).empty() || (*m_alignmentVolume & 255U) != 31U))) {
-      throw JException("Invalid SVT alignment configuration");
+        (*m_alignmentVolume && (!(*m_alignmentPlan).empty() ||
+                                (*m_alignmentVolume & 255U) != (mosaix ? kMosaixSystem : 31U)))) {
+      throw JException("Invalid alignment configuration");
     }
     if (!(*m_alignmentMailbox).empty()) {
       if (*m_alignmentVolume || !(*m_alignmentPlan).empty() || (*m_runId).empty())
         throw JException("Alignment mailbox requires a run ID and no startup correction plan");
-      m_alignmentIdentity = telescope::runAlignmentIdentity(*GetApplication());
+      m_alignmentIdentity = telescope::runAlignmentIdentity(
+          *GetApplication(), mosaix ? "MosaixSplitting:alignmentConfig" : "TelescopeMille:config");
       m_mailboxPath = std::filesystem::absolute(*m_alignmentMailbox);
       if (!std::filesystem::create_directory(m_mailboxPath))
         throw JException("Alignment mailbox must be a new directory");
@@ -561,6 +568,7 @@ void TelescopeZmqEventSource::Open() {
     auto addUpdate = [&](std::uint64_t sequence, std::uint64_t volume,
                          const Acts::Vector3& translation, const Acts::Vector3& rotation) {
       if ((!m_alignmentUpdates.empty() && sequence <= m_alignmentUpdates.back().firstSequence) ||
+          (mosaix && (volume & 255U) != kMosaixSystem) ||
           !translation.allFinite() || !rotation.allFinite() || !std::isfinite(rotation.norm())) {
         throw JException("Invalid alignment update");
       }
@@ -788,7 +796,8 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
           std::move(*decoded.parent));
       event.Insert(info.get());
       info.release();
-    } else {
+    }
+    if (m_alignment) {
       std::optional<AlignmentUpdate> due;
       auto version = m_alignmentVersion;
       while (!m_alignmentUpdates.empty() &&
@@ -804,19 +813,17 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
         }
         m_alignmentVersion = version;
       }
-      if (m_alignment) {
-        const auto priorVersion=m_alignmentVersion;
-        pollValidatedAlignment(received.sequence);
-        auto assignment = std::make_unique<telescope::GeometryAlignmentService::Assignment>(
-            m_alignment->accept(received.sequence));
-        event.Insert(assignment.get());
-        assignment.release();
-        if (!m_mailboxPath.empty() && priorVersion!=m_alignmentVersion) {
-          replaceJson(m_mailboxPath/"active.json", {{"run_id",*m_runId},
-            {"version",m_alignmentVersion},{"first_sequence",received.sequence},
-            {"identity",m_alignmentIdentity},{"applied_unix_ns",std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::system_clock::now().time_since_epoch()).count()}});
-        }
+      const auto priorVersion=m_alignmentVersion;
+      pollValidatedAlignment(received.sequence);
+      auto assignment = std::make_unique<telescope::GeometryAlignmentService::Assignment>(
+          m_alignment->accept(received.sequence));
+      event.Insert(assignment.get(), parent ? telescope::kMosaixAlignmentAssignment : "");
+      assignment.release();
+      if (!m_mailboxPath.empty() && priorVersion!=m_alignmentVersion) {
+        replaceJson(m_mailboxPath/"active.json", {{"run_id",*m_runId},
+          {"version",m_alignmentVersion},{"first_sequence",received.sequence},
+          {"identity",m_alignmentIdentity},{"applied_unix_ns",std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count()}});
       }
     }
     ++m_dataMessagesEmitted;

@@ -59,11 +59,11 @@ private:
       "Sender-visible endpoint recorded separately from the bind endpoint"};
 
   Parameter<std::uint64_t> m_alignmentVolume{
-      this, "alignment_volume", 0, "SVT sensor volume for the known correction"};
+      this, "alignment_volume", 0, "Sensor volume for the known correction"};
   Parameter<std::uint64_t> m_alignmentBoundary{
       this, "alignment_first_sequence", 0, "First DATA sequence using the known correction"};
   Parameter<double> m_alignmentY{
-      this, "alignment_global_y_mm", 0., "Known SVT Global Y translation in mm"};
+      this, "alignment_global_y_mm", 0., "Known sensor Global Y translation in mm"};
   Parameter<std::string> m_alignmentPlan{
       this, "alignment_plan", "", "JSON array of ordered rigid sensor corrections"};
   Parameter<std::string> m_alignmentMailbox{
