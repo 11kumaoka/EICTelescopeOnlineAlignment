@@ -72,7 +72,8 @@ int main() {
     std::vector<Hit> h{hit(0,0,0),hit(1,1,0),hit(2,1,0.4),hit(3,2,0.8),
       hit(4,3,1.2),hit(5,4,1.6),hit(6,5,2.)};
     auto r=Finder::find(h,c);
-    check(!r.empty() && r[0].hitIds.size()==7 && r[0].commonHitIds.size()==5,"alternative retention");
+    check(r.size()==1 && r[0].hitIds.size()==7 && r[0].commonHitIds.size()==5,
+          "retain alternatives and suppress wholly contained candidates");
     pass("forward/backward alternatives retained");
   }
   {

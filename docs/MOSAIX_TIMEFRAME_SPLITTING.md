@@ -2,8 +2,8 @@
 
 ## Scope and style
 
-Base: integrated MOSAIX beamtest commit `2244627`. Development branch:
-`feature/mosaix-event-unfolder`.
+The bundle was based on `2244627`. The development branch
+`feature/mosaix-event-unfolder` also integrates beamtest `6964a01`.
 
 The directory `localDetEICrecon/experimental/telescope/splitting/` follows
 the user's EICrecon `src/global/splitting/` style (local
@@ -48,9 +48,11 @@ Timeslice parent (TelescopeStreaming)
 Empty/no-candidate parents yield no child. The parent's TF identity is
 never replaced by a guessed event time. The child's `EventHeader` timestamp
 retains the TF start; the candidate has interval metadata, not a precise
-particle time. The child RecHit time is the window start relative to the TF
-in ns, and timeError is the width of the readout interval (a conservative
-window span; not a measured Gaussian timing uncertainty). Exact start and
+particle time. The child RecHit time is the start of the observed integration window in ns.
+The board-time path uses the TF start as origin. Direct MXCR uses the nominal
+window coordinate relative to the first shared Trigger ID, with the original
+Trigger ID pair and exact rational start and duration preserved in the child.
+The child RecHit timeError is the window width. Exact start and
 end are preserved in metadata. No external trigger information is fabricated.
 
 Standard TrackerHitReconstruction uses the raw hit CellID and DD4hep to
@@ -87,8 +89,8 @@ and the raw relation distinguish repeated pixels.
    in the same layer. Common core spatial residual and time neighborhood
    must pass. Score by number of common hits, number of covered layers,
    total directional span, straight-line core residual; deterministic ties.
-6. Suppress pairs with reused directional paths or >=3 identical common
-   core hits in distinct layers. Allow shared 1–2 hits across otherwise
+6. Suppress pairs with reused directional paths, a hit set contained in a
+   selected candidate, or >=3 identical common core hits in distinct layers. Allow shared 1–2 hits across otherwise
    ambiguous candidates; do not interpret this as proof of particle identity.
 7. Emit one PhysicsEvent per candidate. Parent raw-hit indices and
    per-hit interval provenance remain accessible.
@@ -97,9 +99,9 @@ This is preliminary greedy event identification, not full pattern
 recognition. Nearby/crossing tracks, pixel clusters, noise, inter-TF
 boundary events and high occupancy need quantitative validation. No
 clustering is performed yet. Timing resolution is not hardcoded to 50 us:
-the measured window interval (e.g., 25 or 50 us) is used. By default late
-hits and incomplete windows are excluded; closed windows from a partial
-TF remain usable. If incomplete windows are explicitly enabled, open
+the measured window interval (e.g., 25 or 50 us) is used. By default late hits and incomplete board-time windows are excluded. Closed
+windows from a partial TF and direct MXCR hits with a valid nominal window
+remain usable. Direct MXCR keeps the original unconfirmed completion flag. If incomplete windows are explicitly enabled, open
 intervals with unknown end use the configured fallback and retain null
 end in provenance.
 
@@ -147,12 +149,12 @@ time-separated tracks, neighboring windows, 25 us actual window width,
 no chaining through time, alternate-layer hit retention, plus empty and
 malformed input checks.
 
-### Pending EIC container integration test
+### Fixed EIC container integration
 
-The plugin is opt-in (default OFF), so ordinary SVT/parent-stream builds
-remain unaffected. The current execution environment cannot connect to
-Docker, so the following has NOT been executed or verified. The plugin
-may require API compatibility adjustments against the pinned EIC image.
+The plugin is opt-in at build time (default OFF). The pinned image uses
+JANA 2026.2.0 and EICrecon `195966d4`. The MOSAIX factory explicitly
+registers at Timeslice level and serializes the DD4hep position conversion
+across parent factories. The child event processors can run in parallel.
 
 ```bash
 bash environment/run.sh bash -ec '
@@ -168,18 +170,27 @@ ctest --test-dir build/mosaix-splitting -R MosaixTrackCandidateFinderTest --outp
 '
 ```
 
-For the end-to-end check, use the six-layer simulation export and parent
-receiver procedure in [MOSAIX_BEAMTEST_REPLAYER.md](MOSAIX_BEAMTEST_REPLAYER.md)
-in a **new output directory**, selecting the geometry XML for the MOSAIX six
-planes. Use `build/mosaix-splitting` in place of `build/tf`, and load
-`log,TelescopeStreaming,MosaixSplitting,MosaixChildAudit` (no general EIC
-splitter or SVT tracking plugins). Supply
-`-Pmosaix_child_audit:output=<new-run-directory>/children.jsonl` instead of
-the parent audit parameter. Check the JSONL for correct parent and child
-IDs and raw relations, one candidate per expected track, and no children
-from empty TFs. Only after this passes should the child stream be connected
-to ACTS. Existing `TelescopeSeed` is SVT-specific and requires five hits;
-MOSAIX needs an explicitly separate seed implementation and well-defined
-three-hit acceptance policy, including whether the CKF's current
-four-measurement minimum should change. Existing tracking and alignment
-are not modified in this checkpoint.
+Run the deterministic six-file fixture in the same fixed environment:
+
+```bash
+r=$(mktemp -d result/mosaix-splitting.XXXXXX)
+bash environment/run.sh python3 -B -m validation.check_mosaix_children \
+  --build build/mosaix-splitting --output "$r/check"
+```
+
+Include `MosaixParentAudit` in the build above. The fixture runs the direct
+MXCR Replayer, TF Builder and acknowledged ETFB sender. It audits parents
+in a dedicated EICrecon pass, then audits the child flow at one and four
+threads. On the pinned JANA version the standalone parent audit is kept out
+of the folding topology. The child checks cover zero children from an empty
+TF, one from a single track, two from a two-track TF, a three-layer track
+and both alternatives in one layer. The checks also cover header IDs,
+child RawHit relations, parent raw indices, global coordinates and exact
+window metadata. The stable identity is `(run, tfID, eventID)`.
+`physicsEventNumber` is unique within the process and follows JANA's parent
+dispatch order.
+
+The standalone C++ test, 84 MOSAIX Replayer tests, 27 Timeframe tests and
+the existing sidecar replay to JANA Timeslice passed in the pinned runtime.
+Track candidates require at least three layers. The existing ACTS CKF
+minimum of four measurements is an independent track acceptance cut.

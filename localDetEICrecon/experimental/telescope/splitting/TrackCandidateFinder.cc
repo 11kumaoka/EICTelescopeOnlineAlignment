@@ -171,8 +171,10 @@ TrackCandidateFinder::PhysicsEventMap TrackCandidateFinder::find(const std::vect
     // Do not silently resolve ambiguity between tracks sharing only 1-2 layers.
     bool duplicate=false;
     for(const auto& prev:result) {
-      // One directional path cannot be paired into two published events.
-      if(c.forwardHitIds==prev.forwardHitIds || c.backwardHitIds==prev.backwardHitIds) {
+      // A directional path can only be published once. A wholly contained
+      // pair adds no hits, even when its shorter paths have a different core.
+      if(c.forwardHitIds==prev.forwardHitIds || c.backwardHitIds==prev.backwardHitIds ||
+         std::includes(prev.hitIds.begin(),prev.hitIds.end(),c.hitIds.begin(),c.hitIds.end())) {
         duplicate=true; break;
       }
       std::set<size_t> commonLayers;

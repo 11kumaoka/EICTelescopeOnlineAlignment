@@ -15,6 +15,15 @@ namespace {
 using Info = eic::telescope::streaming::MosaixTimeframeInfo;
 using Json = nlohmann::json;
 
+Json rational(const Info::Tick& value) {
+  return Json::array({value.numerator, value.denominator});
+}
+
+double nominalNs(const Info::Tick& seconds) {
+  if (!seconds.denominator) throw std::runtime_error("invalid MOSAIX nominal time");
+  return static_cast<long double>(seconds.numerator) * 1.e9L / seconds.denominator;
+}
+
 double relativeNs(const Info::Tick& tick,const Info& tf) {
   if(!tick.denominator || !tf.boardHz)
     throw std::runtime_error("invalid MOSAIX clock");
@@ -23,6 +32,19 @@ double relativeNs(const Info::Tick& tick,const Info& tf) {
   if(Wide(tick.numerator)<base) throw std::runtime_error("window precedes parent");
   return static_cast<long double>(Wide(tick.numerator)-base)*1.e9L/
          (static_cast<long double>(tf.boardHz)*tick.denominator);
+}
+
+struct WindowTime {
+  double start;
+  double width;
+};
+
+WindowTime windowTime(const Info::Hit& window, const Info& tf, double fallback) {
+  if (window.nominal) {
+    return {nominalNs(window.nominal->startSeconds), nominalNs(window.nominal->durationSeconds)};
+  }
+  const auto start = relativeNs(window.start, tf);
+  return {start, window.end ? relativeNs(*window.end, tf) - start : fallback};
 }
 size_t rawIndex(const edm4eic::TrackerHit& hit,const edm4eic::RawTrackerHitCollection& raws) {
   const auto raw=hit.getRawHit();
@@ -68,11 +90,11 @@ void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
     m_rawHitIndices.push_back(idx);
     const auto& window=tf->hits.at(idx);
     if(window.late && !m_includeLateHits()) continue;
-    if((!window.closed || !window.end) && !m_includeIncompleteWindows()) continue;
-    const auto start=relativeNs(window.start,*tf);
-    const auto end=window.end ? relativeNs(*window.end,*tf) : start+cfg.timeResolution_MOSAIX;
+    if(!window.nominal && (!window.closed || !window.end) && !m_includeIncompleteWindows())
+      continue;
+    const auto time = windowTime(window, *tf, cfg.timeResolution_MOSAIX);
     const auto p=rec.getPosition();
-    hits.push_back({i,window.layer,p.x,p.y,p.z,start,end});
+    hits.push_back({i,window.layer,p.x,p.y,p.z,time.start,time.start+time.width});
   }
   m_physicsEventMap=TrackCandidateFinder::find(hits,cfg);
 }
@@ -108,29 +130,45 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
     auto rec=m_trackerHits_inCol()->at(hitId).clone();
     rec.setRawHit(raw);
     // Timestamp is the lower bound, not window midpoint or actual hit time.
-    const auto start=relativeNs(window.start,*tf);
-    rec.setTime(static_cast<float>(start));
-    rec.setTimeError(static_cast<float>(window.end ? relativeNs(*window.end,*tf)-start
-                                                   : m_timeResolution_MOSAIX()));
+    const auto time = windowTime(window, *tf, m_timeResolution_MOSAIX());
+    rec.setTime(static_cast<float>(time.start));
+    rec.setTimeError(static_cast<float>(time.width));
     m_trackerHits_outCol()->push_back(rec);
     hitMetadata.push_back({{"parentRecHitIndex",hitId},{"parentRawHitIndex",rawId},
       {"layer",window.layer},{"sequence",window.sequence},
-      {"windowStart",Json::array({window.start.numerator,window.start.denominator})},
-      {"windowEnd",window.end ? Json::array({window.end->numerator,window.end->denominator}) : Json(nullptr)},
+      {"windowStart",window.nominal ? Json(nullptr) : rational(window.start)},
+      {"windowEnd",window.end ? rational(*window.end) : Json(nullptr)},
       {"closed",window.closed},{"late",window.late}});
+    if (window.nominal) {
+      const auto& nominal = *window.nominal;
+      hitMetadata.back()["nominalWindow"] = {
+        {"absoluteWindow", nominal.absoluteWindow}, {"relativeWindow", nominal.relativeWindow},
+        {"startSeconds", rational(nominal.startSeconds)},
+        {"durationSeconds", rational(nominal.durationSeconds)}
+      };
+    }
   }
 
   // Preserve original TF identity and exact board-clock bounds in child PODIO.
   // Existing collectors can persist the Frame without a new EDM data model.
   auto frame=std::make_unique<podio::Frame>();
-  frame->putParameter("MosaixPhysicsEvent",Json{
+  Json metadata{
     {"schema","mosaix-physics-event-v1"},{"tfID",tf->index},{"eventID",child_idx},
     {"run",header->at(0).getRunNumber()},{"physicsEventNumber",child.GetEventNumber()},
-    {"boardHz",tf->boardHz},{"tfStart",tf->start},{"tfEnd",tf->end},{"tfComplete",tf->complete},
+    {"timeBasis",tf->triggerIds ? "nominal_window" : "board_ticks"},
+    {"tfComplete",tf->complete},
     {"forwardHitIds",candidate.forwardHitIds},{"backwardHitIds",candidate.backwardHitIds},
     {"commonHitIds",candidate.commonHitIds},{"nLayers",candidate.nLayers},
     {"residualMM",candidate.residual},{"hits",std::move(hitMetadata)}
-  }.dump());
+  };
+  if (tf->triggerIds) {
+    metadata["triggerIds"] = *tf->triggerIds;
+  } else {
+    metadata["boardHz"] = tf->boardHz;
+    metadata["tfStart"] = tf->start;
+    metadata["tfEnd"] = tf->end;
+  }
+  frame->putParameter("MosaixPhysicsEvent", metadata.dump());
   child.Insert(frame.get());
   frame.release();
 
