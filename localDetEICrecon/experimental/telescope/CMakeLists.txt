@@ -76,12 +76,14 @@ option(TELESCOPE_BUILD_MOSAIX_MONITORING "Build the MOSAIX parent Timeslice moni
 if(TELESCOPE_BUILD_MOSAIX_MONITORING)
   find_package(ROOT CONFIG REQUIRED COMPONENTS Hist RIO)
   find_package(EDM4HEP CONFIG REQUIRED)
-  add_library(MosaixMonitoring SHARED monitoring/MosaixMonitoring.cc)
+  find_package(Threads REQUIRED)
+  add_library(MosaixMonitoring SHARED monitoring/MosaixMonitoring.cc monitoring/SnapshotWriter.cc)
   set_target_properties(MosaixMonitoring PROPERTIES PREFIX "")
   target_include_directories(MosaixMonitoring PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/serialization/include)
   target_compile_definitions(MosaixMonitoring PRIVATE USE_MODERN_PODIO_GLUE=1)
   target_link_libraries(MosaixMonitoring PRIVATE ROOT::Hist ROOT::RIO
+    Threads::Threads nlohmann_json::nlohmann_json
     JANA::jana2_shared_lib EDM4EIC::edm4eic EDM4HEP::edm4hep Acts::Core Acts::PluginDD4hep)
 endif()
 

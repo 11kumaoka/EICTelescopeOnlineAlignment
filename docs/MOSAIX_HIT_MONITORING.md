@@ -140,3 +140,97 @@ adding a Timeslice processor to the off case. The on case independently
 records run, TF and version in `monitored.txt` via `MosaixMonitoring:audit`.
 The check requires exact parent and child lists, source EOS and successful
 process exits within the replay timeouts.
+
+## Step 2a live ROOT snapshots
+
+Load `MosaixMonitoring` as above. Add these arguments before the input URI
+to enable snapshots. The same parameters work with ETFB and MXTF.
+
+```sh
+-PMosaixMonitoring:snapshotEnabled=1 \
+-PMosaixMonitoring:snapshotIntervalSeconds=2 \
+-PMosaixMonitoring:snapshotDirectory=monitoring \
+-PMosaixMonitoring:snapshotRetentionSeconds=60
+```
+
+| MosaixMonitoring parameter | Default | Meaning |
+| --- | --- | --- |
+| `snapshotEnabled` | false | Start one dedicated writer per processor |
+| `snapshotIntervalSeconds` | 2 | Wait between writes, from 0.001 to 86400 seconds |
+| `snapshotDirectory` | `monitoring` | Directory for one active writer, relative to EICrecon's working directory or absolute |
+| `snapshotRetentionSeconds` | 60 | Positive grace period after a snapshot is superseded |
+
+Use a directory on a filesystem supporting hard links and atomic rename.
+The writer clones the 18 detached histograms and copies counters under the
+fill mutex at a TF boundary. Serialization, close, publication and cleanup
+run outside that mutex. There is no request queue. A slow write delays the
+next capture. Unchanged counts skip publication. At EOS the processor wakes
+the writer, flushes any remaining changes and joins it before writing the
+usual histogram-only `monitoring.root` at `MosaixMonitoring:output`.
+A run with no processed TFs writes only the final histogram file.
+
+### Reading a snapshot
+
+Read `latest.json` and open its `file` relative to the snapshot directory.
+The example runs inside the EIC environment while the receiver is running
+or after it exits.
+
+```sh
+bash environment/run.sh python3 -c '
+import json, pathlib, ROOT
+directory = pathlib.Path("monitoring")
+info = json.loads((directory / "latest.json").read_text())
+with ROOT.TFile.Open(str(directory / info["file"])) as source:
+    print(info["snapshot_id"], info["timeframes"], source.Get("hit_xy_l0").GetEntries())
+'
+```
+
+Each `snapshot_000001.root`-style file also carries the same JSON as a
+`TObjString` named `snapshot_metadata`. It records the numeric `snapshot_id`,
+filename, capture time `captured_unix_ms` (UTC Unix milliseconds), source
+`run_id`, TF counts by EventHeader run number in `run_numbers`, total
+`timeframes`, `reference_layer`, TF counts by alignment version in
+`alignment_versions` and ROOT GetEntries values in `entries`. The key
+`"unassigned"` distinguishes a missing alignment from `"0"`. The run ID
+comes from `telescope_zmq_source:run_id`. With no configured ID the writer
+uses the single run number as a string, or an empty string for mixed runs.
+The histogram named `timeframes` also counts quality categories, so use its
+first bin or the JSON total for the number of processed parents.
+
+The writer checks ROOT writes and close before linking the temporary file
+to a new immutable name. It then atomically renames a closed temporary JSON
+file over `latest.json`. A failed write leaves the previous index in place,
+logs an error and allows the next capture to retry. IDs can have gaps.
+The writer resumes above the highest existing snapshot ID. It only removes
+its own superseded files at periodic wakeups or shutdown after the grace
+period. Files still within that period at shutdown stay on disk. If a reader
+delays opening a file past the grace period, reread the index and retry.
+Use a separate directory per run to avoid seeing a previous run's index
+before the first capture.
+
+### Validation
+
+Use the fixed build and aligned provider described above. Choose a fresh
+output path. Omit `--benchmark 5000` to skip the optional timing runs.
+
+```sh
+bash environment/run.sh python3 -Bu -m validation.check_mosaix_snapshots \
+  --build "$d/build" --aligned-provider "$provider" \
+  --output "$d/snapshot-check" --benchmark 5000
+```
+
+The test pauses the MXTF fixture sender after 1, 3 and 5 TFs before EOS.
+It reads snapshots in a separate process from EICrecon, checks metadata
+and entries, reopens previous ROOT files during updates and verifies
+retention and immutability. With 1 and 4 workers it compares the final
+bins with the snapshot-disabled plugin and compares ACTS output with
+monitoring off and on. A four-worker ETFB replay checks the final snapshot
+and compares reconstruction with monitoring off. Additional runs cover
+missing alignment, directory reuse, EOS before the first timer tick and
+failure of the index rename.
+
+Timing runs use 4 workers, 4 initial TFs and the requested number of
+six-layer tracking TFs. The receiver FIFO holds the full burst. Each
+configuration runs three times with monitoring and audit outputs enabled.
+Rates include sender startup, transport, reconstruction, EOS, final ROOT
+writes and receiver exit. They exclude receiver initialization.

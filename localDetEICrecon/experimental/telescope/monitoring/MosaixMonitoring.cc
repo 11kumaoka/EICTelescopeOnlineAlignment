@@ -1,4 +1,5 @@
 #include "MosaixTimeframeInfo.h"
+#include "SnapshotWriter.h"
 #include "../alignment/AlignmentContextFactory.h"
 
 #include <JANA/JApplication.h>
@@ -37,6 +38,7 @@ constexpr unsigned layers = 6;
 struct Configuration {
   std::string output = "monitoring.root";
   std::string auditPath;
+  mosaix::monitoring::SnapshotConfig snapshots;
   unsigned reference = 0;
   int xBins = 240, yBins = 240;
   double xMin = -30., xMax = 30., yMin = -30., yMax = 30.;
@@ -113,6 +115,15 @@ public:
     }
   }
 
+  void Init() override {
+    if (!cfg.snapshots.enabled) return;
+    auto* params = GetApplication()->GetJParameterManager();
+    if (params->Exists("telescope_zmq_source:run_id"))
+      cfg.snapshots.runId = params->GetParameterValue<std::string>("telescope_zmq_source:run_id");
+    writer = mosaix::monitoring::startWriter(cfg.snapshots, cfg.reference,
+        [this](std::uint64_t previous) { return capture(previous); });
+  }
+
   void Process(const std::shared_ptr<const JEvent>& event) override {
     if (event->GetLevel() != JEventLevel::Timeslice)
       throw std::runtime_error("MOSAIX monitoring expected a parent Timeslice");
@@ -175,6 +186,11 @@ public:
       audit << header.getRunNumber() << ' ' << tf->index << ' '
             << (version ? std::to_string(*version) : "unassigned") << std::endl;
     }
+    if (cfg.snapshots.enabled) {
+      ++totals.timeframes;
+      ++totals.versions[version ? std::to_string(*version) : "unassigned"];
+      ++totals.runs[header.getRunNumber()];
+    }
     quality->Fill(0.5);
     if (raw->empty()) quality->Fill(1.5);
     const bool coverageIssue = !tf->boardIssues.empty() || std::ranges::any_of(
@@ -193,24 +209,50 @@ public:
   }
 
   void Finish() override {
-    std::lock_guard lock(mutex);
+    if (writer.joinable()) {
+      writer.request_stop();
+      writer.join();
+    }
     TDirectory::TContext context;
     TFile file(cfg.output.c_str(), "CREATE");
     if (file.IsZombie()) throw std::runtime_error("Cannot create MOSAIX monitoring ROOT: " + cfg.output);
     auto write = [](const TH1& h) {
       if (h.Write() <= 0) throw std::runtime_error("Cannot write MOSAIX monitoring histogram");
     };
-    write(*quality);
-    write(*layerQuality);
-    for (unsigned layer = 0; layer < layers; ++layer) {
-      write(*maps[layer]);
-      if (layer != cfg.reference) { write(*xx[layer]); write(*yy[layer]); }
-    }
+    visitHistograms(write);
     file.Close();
     if (file.TestBit(TFile::kWriteError)) throw std::runtime_error("MOSAIX monitoring ROOT write failed");
   }
 
 private:
+  template <typename Visitor>
+  void visitHistograms(Visitor visit) const {
+    visit(*quality);
+    visit(*layerQuality);
+    for (unsigned layer = 0; layer < layers; ++layer) {
+      visit(*maps[layer]);
+      if (layer != cfg.reference) { visit(*xx[layer]); visit(*yy[layer]); }
+    }
+  }
+
+  mosaix::monitoring::Snapshot capture(std::uint64_t previous) {
+    mosaix::monitoring::Snapshot copy;
+    TDirectory::TContext context(nullptr);
+    std::lock_guard lock(mutex);
+    if (totals.timeframes == previous) return copy;
+    copy.captured = std::chrono::system_clock::now();
+    copy.timeframes = totals.timeframes;
+    copy.versions = totals.versions;
+    copy.runs = totals.runs;
+    visitHistograms([&](const TH1& hist) {
+      std::unique_ptr<TH1> clone(static_cast<TH1*>(hist.Clone()));
+      if (!clone) throw std::runtime_error("Failed to clone MOSAIX histogram");
+      clone->SetDirectory(nullptr);
+      copy.histograms.push_back(std::move(clone));
+    });
+    return copy;
+  }
+
   void correlate(unsigned layer, const std::vector<Hit>& reference, const std::vector<Hit>& other) {
     // Visit starts in order and retain only intervals that still overlap the
     // current start. An endpoint touching a start has no overlap.
@@ -239,6 +281,9 @@ private:
   std::unique_ptr<TH1D> quality;
   std::unique_ptr<TH2D> layerQuality;
   std::array<std::unique_ptr<TH2D>, layers> maps, xx, yy;
+  mosaix::monitoring::Snapshot totals;
+  // Destroy first, so the capture callback cannot outlive any of its inputs.
+  std::jthread writer;
 };
 // In the pinned JANA topology the Fold child port is routed to Map2 at the
 // parent level. With a Timeslice processor present, that hands it a recycled
@@ -283,6 +328,13 @@ extern "C" void InitPlugin(JApplication* app) {
   app->SetDefaultParameter("MosaixMonitoring:yBins", cfg.yBins, "Number of transverse Y bins");
   app->SetDefaultParameter("MosaixMonitoring:yMin", cfg.yMin, "Lower transverse Y bound in mm");
   app->SetDefaultParameter("MosaixMonitoring:yMax", cfg.yMax, "Upper transverse Y bound in mm");
+  app->SetDefaultParameter("MosaixMonitoring:snapshotEnabled", cfg.snapshots.enabled, "Publish ROOT snapshots");
+  app->SetDefaultParameter("MosaixMonitoring:snapshotIntervalSeconds", cfg.snapshots.intervalSeconds,
+                           "Delay between snapshot writes in seconds");
+  app->SetDefaultParameter("MosaixMonitoring:snapshotDirectory", cfg.snapshots.directory,
+                           "Dedicated directory for ROOT snapshots and latest.json");
+  app->SetDefaultParameter("MosaixMonitoring:snapshotRetentionSeconds", cfg.snapshots.retentionSeconds,
+                           "Keep superseded snapshots for at least this many seconds");
   app->Add(new MosaixMonitoring(std::move(cfg)));
   auto topology = app->GetService<JTopologyBuilder>();
   topology->set_configure_fn([previous = topology->m_configure_topology](JTopologyBuilder& builder) {

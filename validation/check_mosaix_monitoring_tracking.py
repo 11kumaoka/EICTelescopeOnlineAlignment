@@ -14,7 +14,7 @@ from validation.check_mosaix_children import pixels, verify_tracking, write_fixt
 from validation.check_mosaix_monitoring import compare_bins, read_root
 
 
-def run_mxtf(build, output, workers, plugins, params, env):
+def run_mxtf(build, output, workers, plugins, params, env, *, send=None):
     output.mkdir()
     ready = output / "ready.json"
     command = ["eicrecon", "-Pplugins_to_ignore=default",
@@ -28,8 +28,11 @@ def run_mxtf(build, output, workers, plugins, params, env):
         try:
             wait_ready(ready, receiver)
             endpoint = json.loads(ready.read_text())["bound_endpoint"]
-            subprocess.run([build / "MosaixMxtfTestSender", endpoint, "--tracking"],
-                           check=True, timeout=30)
+            command = [build / "MosaixMxtfTestSender", endpoint]
+            if send is None:
+                subprocess.run([*command, "--tracking"], check=True, timeout=30)
+            else:
+                send(command, receiver)
             if receiver.wait(timeout=60):
                 raise RuntimeError(f"EICrecon failed in {output}")
         finally:
@@ -37,26 +40,28 @@ def run_mxtf(build, output, workers, plugins, params, env):
                 receiver.kill()
 
 
-def replay(build, provider, root, kind, workers, monitor):
+def replay(build, provider, root, kind, workers, monitor, *, extra=(), send=None, aligned=True):
     out = root / f"{kind}-{workers}-{'on' if monitor else 'off'}"
     plugins = ["dd4hep", "evaluator", "acts", "algorithms_init", "beam", "MosaixSplitting",
                "MosaixChildAudit", "MosaixTracking"]
     env = {key: f"{build}:{os.getenv(key, '')}" for key in ("LD_LIBRARY_PATH", "JANA_PLUGIN_PATH")}
-    env["LD_PRELOAD"] = str(provider)
+    if aligned:
+        env["LD_PRELOAD"] = str(provider)
     params = [f"-Pdd4hep:xml_files={root}/geometry.xml", "-Pacts:MaterialMap=",
               "-Pmosaix_seed_tracks=1", "-Pmosaix_child_audit:check_seeds=1",
               f"-PMosaixTimeframeSplitter:parent_audit={out}/parents.jsonl",
               f"-Pmosaix_child_audit:output={out}/children.jsonl",
-              f"-Pmosaix_tracking_audit:output={out}/tracks.jsonl",
-              "-PMosaixSplitting:eventAlignment=1", "-Ptelescope_zmq_source:alignment_first_sequence=2",
-              f"-Ptelescope_zmq_source:alignment_volume={encode(4, 0, 0, 0)}",
-              "-Ptelescope_zmq_source:alignment_global_y_mm=0.005"]
+              f"-Pmosaix_tracking_audit:output={out}/tracks.jsonl", *extra]
+    if aligned:
+        params += ["-PMosaixSplitting:eventAlignment=1", "-Ptelescope_zmq_source:alignment_first_sequence=2",
+                   f"-Ptelescope_zmq_source:alignment_volume={encode(4, 0, 0, 0)}",
+                   "-Ptelescope_zmq_source:alignment_global_y_mm=0.005"]
     if monitor:
         plugins.append("MosaixMonitoring")
         params += [f"-PMosaixMonitoring:output={out}/monitoring.root",
                    f"-PMosaixMonitoring:audit={out}/monitored.txt"]
     if kind == "mxtf":
-        run_mxtf(build, out, workers, plugins, params, env)
+        run_mxtf(build, out, workers, plugins, params, env, send=send)
     else:
         run(root / "export", out, build, threads=workers, audit_parent=False,
             extra_plugins=plugins, extra_parameters=params, eicrecon_env=env)
