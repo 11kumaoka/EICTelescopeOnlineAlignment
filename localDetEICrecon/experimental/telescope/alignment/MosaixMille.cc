@@ -1,6 +1,9 @@
 // Six-plane MOSAIX alignment, one official double precision record per selected track.
 #include "AlignmentContextFactory.h"
 #include "VersionedMille.h"
+#ifdef TELESCOPE_MILLE_ZMQ
+#include "MosaixIdentity.h"
+#endif
 #include "../splitting/MosaixAlignmentSelection.h"
 #include <chrono>
 #include <optional>
@@ -64,6 +67,7 @@ auto nowNs() {
 struct Batch {
 #ifdef TELESCOPE_MILLE_ZMQ
   versioned::VersionBatch current;
+  std::string snapshotHash;
   uint64_t resolved = 0;
   std::map<std::string, uint64_t> rejected{{"outlier",0}, {"invalidState",0},
                                            {"measurementCount",0}, {"duplicateLayer",0}};
@@ -85,11 +89,16 @@ class MosaixMilleProcessor final : public JEventProcessor {
   size_t batchSize;
   std::optional<uint64_t> run;
 #ifdef TELESCOPE_MILLE_ZMQ
+  Json identity;
+  std::string runId;
+
   void seal(Alignment::Version version, Batch& state) {
     auto& current = state.current;
     bool full = current.events.size() == batchSize;
     versioned::publish(current, batchSize, {{"schema","mosaix-versioned-mille-batch-v1"},
-        {"version",version},{"run_number",*run},{"batch_size",batchSize},
+        {"identity",identity},{"snapshot_sha256",state.snapshotHash},{"run_id",runId},
+        {"fit_id",::telescope::mosaixDigest(Json::array({runId,*run,state.snapshotHash,current.ordinal}))},
+        {"parent_version",version},{"version",version},{"run_number",*run},{"batch_size",batchSize},
         {"status",full ? "pending" : "incomplete"},{"applied",false},{"sealed_unix_ns",nowNs()}});
     if (full) {
       current.events.clear();
@@ -302,6 +311,23 @@ public:
     }
 #endif
     if (sensors.empty()) initializeSensors(*geometry);
+#ifdef TELESCOPE_MILLE_ZMQ
+    if (batchSize && state.snapshotHash.empty()) {
+      if (identity.is_null()) {
+        identity = ::telescope::mosaixIdentity(*GetApplication(), false);
+        runId = GetApplication()->GetJParameterManager()->GetParameterValue<std::string>("telescope_zmq_source:run_id");
+      }
+      state.snapshotHash = ::telescope::mosaixSnapshot(identity, context->version, (*snapshot)->correction);
+      Json positions = Json::array();
+      for (const auto& [volume, sensor] : sensors) {
+        const auto center = sensor.surface->center(context->geometry);
+        positions.push_back({{"volume",volume},{"layer",sensor.layer},{"tile",sensor.tile},
+                             {"center_mm",{center.x(),center.y(),center.z()}}});
+      }
+      versioned::replaceJson(directory / ("v"+std::to_string(context->version)+".surfaces.json"),
+                             {{"snapshot_sha256",state.snapshotHash},{"positions",positions}});
+    }
+#endif
     for (const auto& [id, transform] : (*snapshot)->correction)
       if (!sensors.at(id).surface->localToGlobalTransform(context->geometry).isApprox(transform))
         throw std::runtime_error("MOSAIX surface does not apply the assigned correction");

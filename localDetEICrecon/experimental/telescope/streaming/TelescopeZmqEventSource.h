@@ -73,7 +73,12 @@ private:
       this, "alignment_plan", "", "JSON array of ordered rigid sensor corrections"};
   Parameter<std::string> m_alignmentMailbox{
       this, "alignment_mailbox", "", "New run-specific directory for validated alignment candidates"};
-  std::filesystem::path m_mailboxPath;
+  Parameter<bool> m_simulation{this, "mosaix_simulation", false, "Enable manually approved MOSAIX simulation updates"};
+  Parameter<bool> m_allowWarnings{this, "allow_simulation_warning", false, "Permit explicitly approved Pede status 1 in simulation"};
+  std::filesystem::path m_mailboxPath, m_batchesPath;
+  nlohmann::json m_active, m_approved;
+  uint64_t m_rejections = 0;
+  void publishMosaixState(uint64_t sequence);
   nlohmann::json m_alignmentIdentity;
   telescope::SensorTransforms m_liveTransforms;
   void pollValidatedAlignment(std::uint64_t sequence);

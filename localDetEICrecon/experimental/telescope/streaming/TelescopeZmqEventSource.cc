@@ -1,4 +1,4 @@
-#include "../alignment/RunAlignmentIdentity.h"
+#include "../alignment/MosaixApproval.h"
 #include "../alignment/AlignmentContextFactory.h"
 #include "TelescopeZmqEventSource.h"
 
@@ -503,6 +503,22 @@ TelescopeZmqEventSource::TelescopeZmqEventSource(
 
 TelescopeZmqEventSource::~TelescopeZmqEventSource() = default;
 
+void TelescopeZmqEventSource::publishMosaixState(uint64_t sequence) {
+  if (m_alignmentVersion) {
+    m_active = std::move(m_approved);
+    m_active["status"] = "applied";
+    m_active["applied"] = true;
+    m_active["applied_unix_ns"] = std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+  }
+  m_active["version"] = m_alignmentVersion;
+  m_active["pid"] = ::getpid();
+  m_active["first_sequence"] = sequence;
+  m_active["snapshot_sha256"] = telescope::mosaixSnapshot(m_alignmentIdentity, m_alignmentVersion, m_liveTransforms);
+  replaceJson(m_mailboxPath/("v"+std::to_string(m_alignmentVersion)+".json"), m_active);
+  replaceJson(m_mailboxPath/"active.json", m_active);
+}
+
 void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
   if (m_mailboxPath.empty()) return;
   const auto candidatePath = m_mailboxPath / ("parent-" + std::to_string(m_alignmentVersion) + ".json");
@@ -511,7 +527,10 @@ void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
   auto transforms = m_liveTransforms;
   try {
     const auto candidate = nlohmann::json::parse(input);
-    if (candidate.at("schema") != "telescope-validated-alignment-v1" ||
+    if (GetLevel() == JEventLevel::Timeslice) {
+      m_approved = telescope::verifyMosaixApproval(candidate, m_active, m_mailboxPath,
+                                                  m_batchesPath, *m_allowWarnings);
+    } else if (candidate.at("schema") != "telescope-validated-alignment-v1" ||
         candidate.at("run_id") != *m_runId || candidate.at("validated") != true ||
         candidate.at("identity") != m_alignmentIdentity ||
         !candidate.at("parent_version").is_number_unsigned() ||
@@ -543,6 +562,14 @@ void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
         throw std::invalid_argument("Non-finite candidate transform");
     }
   } catch (const std::exception& error) {
+    if (GetLevel() == JEventLevel::Timeslice) {
+      auto path = m_mailboxPath/("rejection-"+std::to_string(m_rejections++));
+      std::filesystem::rename(candidatePath, path.string()+".input");
+      replaceJson(path.string()+".json", {{"status","rejected"},{"version",m_alignmentVersion},
+                  {"sequence",sequence},{"reason",error.what()},{"applied",false}});
+      LOG_WARN(GetLogger()) << "Rejected MOSAIX candidate: " << error.what() << LOG_END;
+      return;
+    }
     const auto rejected = candidatePath.string() + ".rejected";
     std::filesystem::create_hard_link(candidatePath, rejected);
     std::filesystem::remove(candidatePath);
@@ -574,12 +601,19 @@ void TelescopeZmqEventSource::Open() {
     if (!(*m_alignmentMailbox).empty()) {
       if (*m_alignmentVolume || !(*m_alignmentPlan).empty() || (*m_runId).empty())
         throw JException("Alignment mailbox requires a run ID and no startup correction plan");
-      m_alignmentIdentity = telescope::runAlignmentIdentity(
-          *GetApplication(), mosaix ? "MosaixSplitting:alignmentConfig" : "TelescopeMille:config");
+      if (mosaix) {
+        auto& params = *GetApplication()->GetJParameterManager();
+        if (!*m_simulation || !params.GetParameterValue<bool>("MosaixMille:versioned"))
+          throw JException("MOSAIX mailbox requires explicit simulation mode and versioned Mille");
+        m_batchesPath = std::filesystem::absolute(params.GetParameterValue<std::string>("MosaixMille:output"));
+        m_alignmentIdentity = telescope::mosaixIdentity(*GetApplication(), true);
+      } else {
+        m_alignmentIdentity = telescope::runAlignmentIdentity(*GetApplication());
+      }
       m_mailboxPath = std::filesystem::absolute(*m_alignmentMailbox);
       if (!std::filesystem::create_directory(m_mailboxPath))
         throw JException("Alignment mailbox must be a new directory");
-      replaceJson(m_mailboxPath/"active.json", {{"run_id",*m_runId},{"version",0},{"identity",m_alignmentIdentity}});
+      if (!mosaix) replaceJson(m_mailboxPath/"active.json", {{"run_id",*m_runId},{"version",0},{"identity",m_alignmentIdentity}});
     }
     const auto geometry = algorithms::ActsSvc::instance().acts_geometry_provider();
     telescope::SensorTransforms transforms;
@@ -756,6 +790,10 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
           std::to_string(item->message.sequence) + ", emitted=" +
           std::to_string(m_dataMessagesEmitted));
     }
+    if (!m_mailboxPath.empty() && !m_active.is_null()) {
+      m_active["eos"] = true;
+      replaceJson(m_mailboxPath/"active.json", m_active);
+    }
     if (!m_progressPath.empty() || !m_eosPath.empty()) {
       const auto advertised = (*m_advertisedEndpoint).empty()
                                   ? m_receiver->boundEndpoint()
@@ -844,12 +882,25 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
         m_alignmentVersion = version;
       }
       const auto priorVersion=m_alignmentVersion;
+      if (parent && !m_mailboxPath.empty()) {
+        if (m_active.is_null()) {
+          m_active = {{"run_id",*m_runId},{"run_number",event.GetRunNumber()},
+                      {"identity",m_alignmentIdentity},{"eos",false},{"cumulative_mm",nlohmann::json::object()}};
+          for (int layer=0; layer<6; ++layer)
+            m_active["cumulative_mm"][std::to_string(layer)] = {0.,0.,0.};
+          publishMosaixState(received.sequence);
+        } else if (m_active.at("run_number") != event.GetRunNumber()) {
+          throw JException("MOSAIX mailbox cannot span multiple runs");
+        }
+      }
       pollValidatedAlignment(received.sequence);
       auto assignment = std::make_unique<telescope::GeometryAlignmentService::Assignment>(
           m_alignment->accept(received.sequence));
       event.Insert(assignment.get(), parent ? telescope::kMosaixAlignmentAssignment : "");
       assignment.release();
-      if (!m_mailboxPath.empty() && priorVersion!=m_alignmentVersion) {
+      if (parent && !m_mailboxPath.empty() && priorVersion != m_alignmentVersion) {
+        publishMosaixState(received.sequence);
+      } else if (!m_mailboxPath.empty() && priorVersion!=m_alignmentVersion) {
         replaceJson(m_mailboxPath/"active.json", {{"run_id",*m_runId},
           {"version",m_alignmentVersion},{"first_sequence",received.sequence},
           {"identity",m_alignmentIdentity},{"applied_unix_ns",std::chrono::duration_cast<std::chrono::nanoseconds>(

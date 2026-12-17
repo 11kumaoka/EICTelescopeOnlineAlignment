@@ -7,6 +7,7 @@
 #include <nlohmann/json.hpp>
 #ifdef TELESCOPE_MILLE_ZMQ
 #include "MilleCollector.h"
+#include "RunAlignmentIdentity.h"
 #include "AlignmentContextFactory.h"
 #endif
 
@@ -54,6 +55,9 @@ inline void replaceJson(const std::filesystem::path& path, const nlohmann::json&
     metadata.update({{"batch_sequence",batch.ordinal},{"pede_eligible",complete},
                      {"accepted_tracks",batch.events.size()},{"mille",binary},
                      {"model_sha256",TELESCOPE_MILLE_MODEL_SHA},{"events",batch.events}});
+    if (metadata.contains("snapshot_sha256")) {
+      metadata["binary_sha256"] = ::telescope::alignmentFileDigest(binary);
+    }
     save(pendingReceipt, metadata);
     std::filesystem::create_hard_link(pendingReceipt,receipt);
     std::filesystem::remove(pendingReceipt);

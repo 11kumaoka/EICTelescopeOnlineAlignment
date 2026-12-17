@@ -7,6 +7,7 @@
 #include <algorithms/tracking/TrackerHitReconstruction.h>
 #include <algorithms/tracking/ActsGeometryProvider.h>
 #include <DD4hep/VolumeManager.h>
+#include <Evaluator/DD4hepUnits.h>
 #include <extensions/jana/JOmniFactory.h>
 #include <extensions/jana/JOmniFactoryGeneratorT.h>
 #include <services/algorithms_init/AlgorithmsInit_service.h>
@@ -59,8 +60,9 @@ public:
       auto output = hit.clone();
       if (assignment.snapshot->correction.contains(volume->identifier)) {
         const auto* surface = provider->surfaceMap().at(volume->identifier);
-        const auto p = hit.getPosition();
-        const Acts::Vector3 point(p.x, p.y, p.z);
+        // Preserve DD4hep precision until the final EDM float conversion.
+        const auto p = converter->position(hit.getCellID());
+        const Acts::Vector3 point(p.x()/dd4hep::mm, p.y()/dd4hep::mm, p.z()/dd4hep::mm);
         const Acts::Vector3 aligned = surface->localToGlobalTransform(alignedContext) *
                                      (surface->localToGlobalTransform(nominalContext).inverse() * point);
         output.setPosition({static_cast<float>(aligned.x()), static_cast<float>(aligned.y()),

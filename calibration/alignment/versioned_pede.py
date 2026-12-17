@@ -59,6 +59,9 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
         raise ValueError("Invalid or incomplete versioned Mille receipt")
 
     before = digest(binary)
+    if mosaix and "fit_id" in metadata and (metadata["binary_sha256"] != before
+                                             or metadata["parent_version"] != version):
+        raise ValueError("MOSAIX binary or parent changed since sealing")
     normal = np.zeros((len(labels), len(labels)))
     rhs = np.zeros(len(labels))
     observed = set()
@@ -217,9 +220,13 @@ def fit_mosaix(args, receipt, job):
         m = json.loads(receipt.read_text())
         result.update(run_number=m["run_number"], parent_version=m["version"],
                       batch_sequence=m["batch_sequence"], accepted_tracks=m["accepted_tracks"])
+        if "fit_id" in m:
+            result.update({k: m[k] for k in ("identity", "run_id", "snapshot_sha256", "fit_id", "binary_sha256")})
+            result["receipt_sha256"] = digest(receipt)
         publish_json(job / "result.json", result)
         result.update(solve_batch(receipt, job, list(LABELS), args.tracks, args.build.resolve(),
                                   args.timeout, mosaix=True))
+        result["res_sha256"] = digest(job/"millepede.res")
     except Exception as error:
         # Isolate malformed records, failed external processes and timeouts to this job.
         result.update(status="failed", error=f"{type(error).__name__}: {error}")

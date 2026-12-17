@@ -66,7 +66,7 @@ def reconstruction_geometry(offsets, output):
     reco.write_xml(output, acts_metadata=True)
 
 
-def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=()):
+def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=(), live=None):
     ready = directory/'ready.json'
     env = environment(build)
     env['LD_PRELOAD'] = str(provider)
@@ -85,13 +85,20 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
                    f'-Pmosaix_tracking_audit:output={directory}/tracks.jsonl',
                    f'-PMosaixMille:output={directory}/mille',
                    f'-PMosaixTracking:MosaixCKF:Chi2CutOff={cut}', *extra, 'mosaix-tf-ack:'+endpoint]
+        if live:
+            command = [arg for arg in command if not arg.startswith((
+                '-Ptelescope_zmq_source:alignment_volume=', '-Ptelescope_zmq_source:alignment_first_sequence=',
+                '-Ptelescope_zmq_source:run_id=closure'))]
         sender = [str(build/'streaming_zeromq/MosaixTimeframeSender'), endpoint, '42']
         write_json(directory/'replay.json', dict(receiver=command, sender=sender, sha256=digest(stream)))
         with subprocess.Popen(command, env=env, cwd=directory, stdout=log, stderr=subprocess.STDOUT) as proc:
             try:
                 wait_ready(ready, proc)
-                with stream.open('rb') as data:
-                    subprocess.run(sender, stdin=data, check=True, timeout=600)
+                if live:
+                    live(proc, sender)
+                else:
+                    with stream.open('rb') as data:
+                        subprocess.run(sender, stdin=data, check=True, timeout=600)
                 if proc.wait(timeout=120):
                     raise RuntimeError(f'EICrecon failed in {directory}')
             finally:
