@@ -6,6 +6,7 @@
 #include <JANA/JApplication.h>
 #include <JANA/JEventProcessor.h>
 #include <extensions/jana/JOmniFactoryGeneratorT.h>
+#include <factories/tracking/AmbiguitySolver_factory.h>
 #include <nlohmann/json.hpp>
 #include <podio/Frame.h>
 #include <fstream>
@@ -15,6 +16,22 @@ namespace {
 class MosaixTrackAudit final : public JEventProcessor {
   std::ofstream m_output;
   std::mutex m_mutex;
+
+  static nlohmann::json tracks(const JEvent& event, const std::string& statesTag,
+                               const std::string& tracksTag) {
+    const auto* states = event.GetSingle<Acts::ConstVectorMultiTrajectory>(statesTag);
+    const auto* tracks = event.GetSingle<Acts::ConstVectorTrackContainer>(tracksTag);
+    ActsExamples::ConstTrackContainer container(
+        std::make_shared<Acts::ConstVectorTrackContainer>(*tracks),
+        std::make_shared<Acts::ConstVectorMultiTrajectory>(*states));
+    auto records = nlohmann::json::array();
+    const Acts::ProxyAccessorBase<unsigned int, true> seedNumber("seed");
+    for (const auto track : container) {
+      records.push_back({{"measurements", track.nMeasurements()}, {"seed", seedNumber(track)},
+                         {"outliers", track.nOutliers()}, {"chi2", track.chi2()}});
+    }
+    return records;
+  }
 
 public:
   explicit MosaixTrackAudit(const std::string& path) {
@@ -29,22 +46,13 @@ public:
         frame->getParameter<std::string>("MosaixPhysicsEvent").value());
     const auto* measurements = event->GetCollection<edm4eic::Measurement2D>("MosaixMeasurements");
     const auto* hits = event->GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
-    const auto* states = event->GetSingle<Acts::ConstVectorMultiTrajectory>("MosaixActsStates");
-    const auto* tracks = event->GetSingle<Acts::ConstVectorTrackContainer>("MosaixActsTracks");
-    ActsExamples::ConstTrackContainer container(
-        std::make_shared<Acts::ConstVectorTrackContainer>(*tracks),
-        std::make_shared<Acts::ConstVectorMultiTrajectory>(*states));
     if (measurements->size() != hits->size())
       throw std::runtime_error("MOSAIX ACTS measurement conversion lost a hit");
-    auto accepted = nlohmann::json::array();
-    const Acts::ProxyAccessorBase<unsigned int, true> seedNumber("seed");
-    for (const auto track : container) {
-      accepted.push_back({{"measurements", track.nMeasurements()}, {"seed", seedNumber(track)},
-                          {"outliers", track.nOutliers()}, {"chi2", track.chi2()}});
-    }
     const nlohmann::json record = {
         {"tfID", metadata.at("tfID")}, {"eventID", metadata.at("eventID")},
-        {"measurements", measurements->size()}, {"tracks", std::move(accepted)}};
+        {"measurements", measurements->size()},
+        {"tracks", tracks(*event, "MosaixActsStates", "MosaixActsTracks")},
+        {"resolvedTracks", tracks(*event, "MosaixResolvedActsStates", "MosaixResolvedActsTracks")}};
     std::lock_guard lock(m_mutex);
     m_output << record.dump() << std::endl;
   }
@@ -61,6 +69,10 @@ extern "C" void InitPlugin(JApplication* app) {
   app->Add(new JOmniFactoryGeneratorT<CKFTracking_factory>(
       "MosaixCKF", {"MosaixSeeds", "MosaixMeasurements", "TelescopeAlignment"},
       {"MosaixActsStates", "MosaixActsTracks"}, {.electronHypothesis=true}, app));
+  app->Add(new JOmniFactoryGeneratorT<eicrecon::AmbiguitySolver_factory>(
+      "MosaixAmbiguitySolver", {"MosaixActsStates", "MosaixActsTracks"},
+      {"MosaixResolvedActsStates", "MosaixResolvedActsTracks"},
+      {.maximum_shared_hits=2, .n_measurements_min=4}, app));
   std::string auditPath;
   app->SetDefaultParameter("mosaix_tracking_audit:output", auditPath, "Optional ACTS tracking audit JSONL");
   if (!auditPath.empty()) app->Add(new MosaixTrackAudit(auditPath));

@@ -106,16 +106,21 @@ def verify_tracking(output, children):
     for record, child in zip(records, children, strict=True):
         tf = child['tfID']
         tracks = record['tracks']
+        resolved = record['resolvedTracks']
         if ((record['tfID'], record['eventID']) != (tf, child['eventID'])
                 or record['measurements'] != len(child['hits'])):
             raise ValueError('ACTS inputs differ from child RecHits')
         if tf == 3:
-            if tracks:
+            if tracks or resolved:
                 raise ValueError('Three-layer candidate passed the four-measurement CKF cut')
             continue
         if not tracks or any(not 4 <= track['measurements'] <= 6 for track in tracks):
             raise ValueError(f'Unexpected accepted ACTS measurements: {record}')
-    return sum(len(record['tracks']) for record in records)
+        if len(resolved) != 1 or resolved[0] not in tracks:
+            raise ValueError(f'Unexpected ambiguity resolution: {record}')
+        if tf == 4 and (len(tracks) != 2 or resolved[0]['chi2'] != min(t['chi2'] for t in tracks)):
+            raise ValueError(f'Duplicate fit was not resolved in favor of lower chi²: {record}')
+    return sum(len(record['resolvedTracks']) for record in records)
 
 
 def main():
@@ -162,7 +167,7 @@ def main():
         print(f'{threads} threads: verified {len(children)} PhysicsEvents and '
               f'{sum(len(child["seedPaths"]) for child in children)} seeds')
         if args.acts:
-            print(f'{threads} threads: verified {verify_tracking(target, children)} ACTS tracks')
+            print(f'{threads} threads: verified {verify_tracking(target, children)} resolved ACTS tracks')
 
 
 if __name__ == '__main__':

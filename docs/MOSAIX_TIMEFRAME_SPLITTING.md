@@ -226,3 +226,14 @@ at both thread counts. All five had six measurements. The three-layer
 child still had a seed but yielded zero tracks under the CKF minimum of
 four measurements. The child containing two directional alternatives
 yielded two accepted tracks before ambiguity resolution.
+
+### Ambiguity resolution
+
+`MosaixTracking` passes the CKF results through EICrecon's ACTS ambiguity
+solver, with a maximum of two shared measurements and the same minimum of
+four measurements. The resolved collections are `MosaixResolvedActsStates`
+and `MosaixResolvedActsTracks`. Raw CKF results and child candidate hits
+remain available. The fixed fixture resolved five CKF tracks to four at
+both thread counts. For the child with two fits, the lower-χ² fit survived.
+The solver operates within a child; overlaps across PhysicsEvents and
+across TF boundaries still require a study.
