@@ -1,6 +1,6 @@
-# TF Builder for six direct MXCR streams
+# TF Builder for direct MXCR streams
 
-The direct path accepts six MXCRAW01 v2 byte streams on separate ZeroMQ PULL
+The direct path accepts by default six MXCRAW01 v2 byte streams on separate ZeroMQ PULL
 endpoints. Each configured input has a layer number and a GTA-to-logical-tile
 permutation. The Step 3 Decoder validates the header, records and in-scope DATA
 checksums, including records that span messages. One connection per layer
@@ -8,6 +8,14 @@ preserves that source's byte order. The finite Replayer run adds an empty
 ZeroMQ message at the end of each stream when invoked with `--end-marker`.
 That message is transport framing outside MXCR. The builder receives no
 Sidecar, sender index, truth information or physical event identifier.
+
+For sparse MXTF runs set `"active_layers": [0, 1, 2, 4]` in the input
+configuration and provide only those four entries in `layers`, in that
+order. Omission retains the six-layer requirement. Only participating
+planes establish boundaries, coverage and progress. Their physical IDs
+survive projection and the mask is included even when no plane has hits.
+The legacy ETFB output still requires six layers. See the
+[measured profile and comparison](mxcr-193254.md).
 
 ## Observations and synchronization
 
@@ -59,7 +67,7 @@ For each consecutive common pair N and N+1, a layer owns
 `[window(N), window(N+1))`. Each layer can have a different range and
 Window count. A Trigger at the next boundary starts the next TF. A layer
 whose boundary does not advance contributes an empty range and an issue.
-If all six ranges have zero width, the pair is recorded in the audit and
+If all active ranges have zero width, the pair is recorded in the audit and
 no JEvent is emitted. A gap in common IDs leaves the corresponding
 intervals unassigned. The audit retains individual observed IDs and
 their per-layer windows. Data before the first common Trigger and data in
@@ -180,7 +188,7 @@ GTA mapping. Pixel X and Z become column and row. Each window contributes
 has an empty vector. Publication decisions stay in DirectTFBuilder.
 
 For every TF compute the minimum of `window_begin - first_trigger_window`
-over all six layers, including layers without hits. Subtract this single
+over all active layers, including layers without hits. Subtract this single
 origin from every hit's `relative_window`. For example, starts 5 through 10
 and hits at relative windows 7 through 12 give MXTF windows 2 through 7.
 With a 50 µs width, the first and last nominal times are 100 and 350 µs.
