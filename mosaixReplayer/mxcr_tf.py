@@ -100,19 +100,29 @@ class _Layer:
     frontier: int = -1
     next_hit_id: int = 0
     issues: set = field(default_factory=set)
+    enabled_tiles: frozenset = frozenset(range(12))
     gtas: tuple = tuple(range(12))
 
 
+def layer_ids(values):
+    ids = tuple(values)
+    if (not ids or any(type(i) is not int or not 0 <= i < 6 for i in ids)
+            or ids != tuple(sorted(set(ids)))):
+        raise ValueError('Expected distinct active layers in increasing order within 0..5')
+    return ids
+
+
 class DirectTFBuilder:
-    def __init__(self, policy, mappings, audit, run=0):
+    def __init__(self, policy, mappings, audit, run=0, *, active_layers=range(6)):
         if type(run) is not int or not 0 <= run < 2**32:
             raise ValueError('run must be uint32')
-        if len(mappings) != 6 or any(sorted(row) != list(range(12)) or
+        self.active = layer_ids(active_layers)
+        if len(mappings) != len(self.active) or any(sorted(row) != list(range(12)) or
                                     any(type(value) is not int for value in row) for row in mappings):
-            raise ValueError('Expected a GTA-to-logical-tile permutation for each of six layers')
+            raise ValueError('Expected a GTA-to-logical-tile permutation for each active layer')
         self.policy, self.audit, self.run = policy, audit, run
-        self.layers = [_Layer(WindowResolver(policy, self._reporter(i)), gtas=tuple(mapping))
-                       for i, mapping in enumerate(mappings)]
+        self.layers = {i: _Layer(WindowResolver(policy, self._reporter(i)), gtas=tuple(mapping))
+                       for i, mapping in zip(self.active, mappings)}
         self.markers = {}
         self.marker_ids = []
         self.boundaries = deque()
@@ -135,7 +145,12 @@ class DirectTFBuilder:
         hz, cycles = header.clock_hz, header.sync_interval_cycles
         if hz is None or cycles is None or max(hz, cycles) >= 2**32:
             raise ValueError(f'Layer {layer}: missing or unrepresentable MXCR acquisition timing')
-        self.layers[layer].timing = hz, cycles
+        state = self.layers[layer]
+        state.timing = hz, cycles
+        if header.configured_tiles is not None:
+            state.enabled_tiles = frozenset(state.gtas[gta] for gta in header.configured_tiles)
+            if not state.enabled_tiles:
+                raise ValueError(f'Layer {layer}: no configured tiles')
 
     def _prefix_anchor(self, layer, record, previous):
         state = self.layers[layer]
@@ -193,28 +208,28 @@ class DirectTFBuilder:
         state.latest_id = record.trigger_id
         if record.trigger_id not in self.markers:
             if len(self.markers) >= self.policy.max_buffered:
-                raise ValueError('Too many Trigger IDs awaiting six-layer synchronization')
+                raise ValueError('Too many Trigger IDs awaiting layer synchronization')
             self.markers[record.trigger_id] = {}
             heappush(self.marker_ids, record.trigger_id)
         self.markers[record.trigger_id][layer] = record.local_absolute_window
         self._synchronize(now)
 
     def _synchronize(self, now):
-        limit = min(state.latest_id for state in self.layers)
+        limit = min(state.latest_id for state in self.layers.values())
         while self.marker_ids and self.marker_ids[0] <= limit:
             trigger_id = heappop(self.marker_ids)
             observations = self.markers.pop(trigger_id)
             self.audit(dict(kind='trigger', trigger_id=trigger_id, windows=observations))
-            if len(observations) < 6:
+            if len(observations) < len(self.active):
                 self.stats['trigger_id_missing'] += 1
                 self.audit(dict(kind='trigger_id_missing', trigger_id=trigger_id,
-                                layers=sorted(set(range(6)) - observations.keys())))
+                                layers=sorted(set(self.active) - observations.keys())))
                 continue
-            windows = tuple(observations[i] for i in range(6))
+            windows = tuple(observations[i] for i in self.active)
             previous = self.previous
             self.previous = (trigger_id, windows)
             if previous is None:
-                for state, start in zip(self.layers, windows):
+                for state, start in zip(self.layers.values(), windows):
                     state.window_shift = start
                 continue
             first, begins = previous
@@ -267,7 +282,7 @@ class DirectTFBuilder:
 
     def _pending(self, ends):
         pending = []
-        for i, (layer, end) in enumerate(zip(self.layers, ends)):
+        for (i, layer), end in zip(self.layers.items(), ends):
             if layer.resolver.anchor < end + self.policy.progress_windows:
                 pending.append(f'layer{i}')
                 continue
@@ -298,7 +313,7 @@ class DirectTFBuilder:
     def _frame(self, first, begins, ends, reason, pending):
         layers = {}
         any_hits, any_late, all_explicit = False, False, True
-        for i, (state, begin, end) in enumerate(zip(self.layers, begins, ends)):
+        for (i, state), begin, end in zip(self.layers.items(), begins, ends):
             name = f'layer{i}'
             hz, cycles = state.timing
             found = []
@@ -321,7 +336,7 @@ class DirectTFBuilder:
                                   nominal_start_seconds=[relative * cycles, hz],
                                   observed_tiles=sorted(window.observed), explicit_empty_tiles=sorted(window.empty),
                                   hits=window.hits, late_hits=window.late_hits))
-                all_explicit &= len(window.empty) == 12
+                all_explicit &= window.empty == state.enabled_tiles
                 any_hits |= bool(window.hits or window.late_hits)
                 any_late |= bool(window.late_hits)
             all_explicit &= len(found) == end - begin
@@ -338,12 +353,14 @@ class DirectTFBuilder:
                      has_late_data=any_late, occupancy='nonempty' if any_hits else
                      'empty' if all_explicit and reason == 'grace' else 'unknown',
                      publication=dict(reason=reason, pending_layers=pending))
+        if len(self.active) != 6:
+            frame['active_layers'] = list(self.active)
         self.stats[f'publication_{reason}'] += 1
         self.count += 1
         return dict(schema=SCHEMA, time_basis='nominal_window', run=self.run, frame=frame)
 
     def finish_inputs(self):
-        for i, state in enumerate(self.layers):
+        for i, state in self.layers.items():
             if state.latest_id < 0:
                 self.audit(dict(kind='pre_trigger_data', layer=i, count=state.excluded,
                                 trigger_id=None, window=None))
@@ -351,14 +368,14 @@ class DirectTFBuilder:
         for trigger_id, windows in sorted(self.markers.items()):
             self.stats['trigger_id_missing'] += 1
             self.audit(dict(kind='trigger_id_missing', trigger_id=trigger_id,
-                            windows=windows, layers=sorted(set(range(6)) - windows.keys())))
+                            windows=windows, layers=sorted(set(self.active) - windows.keys())))
 
     def finish(self):
         if self.previous is not None:
             trigger, windows = self.previous
             self.stats['unclosed_final_tf'] += 1
             self.audit(dict(kind='unclosed_final_tf', trigger_id=trigger, windows=windows))
-        for i, state in enumerate(self.layers):
+        for i, state in self.layers.items():
             for window, data in sorted(state.windows.items()):
                 reason = 'no_common_trigger' if state.window_shift is None else (
                     'pre_sync_window' if window < state.window_shift else 'unpublished_window')

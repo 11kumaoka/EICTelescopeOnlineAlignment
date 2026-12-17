@@ -1,4 +1,4 @@
-"""Receive six MXCR byte streams and publish one parent Timeslice per established TF."""
+"""Receive active MXCR byte streams and publish one parent Timeslice per established TF."""
 
 import argparse
 from contextlib import ExitStack
@@ -15,7 +15,7 @@ from research_common import write_json
 from . import mxtf
 from .mxcr import FormatError, MixedStreamDecoder
 from .mxcr_filesink import MAX_CHUNK
-from .mxcr_tf import DirectTFBuilder, Policy
+from .mxcr_tf import DirectTFBuilder, Policy, layer_ids
 
 
 def stop_sender(process):
@@ -27,27 +27,31 @@ def stop_sender(process):
 
 
 def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Policy(),
-            idle_ms=10000, mxtf_ready=None):
+            idle_ms=10000, mxtf_ready=None, active_layers=range(6)):
     width_ps = None
     if mxtf_ready is not None:
         width_ps = mxtf.receiver_width(json.loads(mxtf_ready.read_text()), downstream, run)
     encoding = 'MXTF' if width_ps is not None else 'ETFB'
-    if len(endpoints) != 6 or len(set(endpoints)) != 6 or idle_ms <= 0:
-        raise ValueError('Expected six distinct receiver endpoints and a positive idle timeout')
+    active = layer_ids(active_layers)
+    if len(active) < 6 and mxtf_ready is None:
+        raise ValueError('Sparse inputs require MXTF output')
+    if len(endpoints) != len(active) or len(set(endpoints)) != len(active) or idle_ms <= 0:
+        raise ValueError('Expected distinct receiver endpoints per active layer and a positive idle timeout')
     output.mkdir(parents=True)
     with zmq.Context() as zmq_context, ExitStack() as stack:
         audit = stack.enter_context((output / 'audit.jsonl').open('x'))
         parents = stack.enter_context((output / 'parents.jsonl').open('x'))
         latencies = stack.enter_context((output / 'latencies.jsonl').open('x'))
-        builder = DirectTFBuilder(policy, mappings, lambda row: print(json.dumps(row), file=audit), run=run)
-        parser = [MixedStreamDecoder() for _ in endpoints]
+        builder = DirectTFBuilder(policy, mappings, lambda row: print(json.dumps(row), file=audit),
+                                  run=run, active_layers=active)
+        parser = {i: MixedStreamDecoder() for i in active}
         sender_log = stack.enter_context((output / 'sender.log').open('x'))
         process = subprocess.Popen([str(sender), downstream, str(run)], stdin=subprocess.PIPE,
                                    stdout=sender_log, stderr=subprocess.STDOUT)
         stack.callback(stop_sender, process)
         sockets = {}
         poller = zmq.Poller()
-        for layer, endpoint in enumerate(endpoints):
+        for layer, endpoint in zip(active, endpoints):
             socket = stack.enter_context(zmq_context.socket(zmq.PULL))
             socket.rcvhwm = 32
             socket.maxmsgsize = MAX_CHUNK
@@ -158,14 +162,15 @@ def main():
     try:
         config = json.loads(args.input_config.read_text())
         rows = config['layers']
-        if [row['layer'] for row in rows] != list(range(6)):
-            raise ValueError('Expected receiver layers 0 to 5 in order')
+        active = layer_ids(config.get('active_layers', range(6)))
+        if layer_ids(row['layer'] for row in rows) != active:
+            raise ValueError('Receiver layers must match active_layers')
         if args.mxtf_sender and any(row.get('calibration_offset_ps', 0) != 0 for row in rows):
             raise ValueError('Nonzero calibration_offset_ps unsupported in MXTF')
         result = receive([row['endpoint'] for row in rows],
                          [row['gta_to_logical_tile'] for row in rows], args.output_dir,
                          sender=args.etfb_sender or args.mxtf_sender, mxtf_ready=args.mxtf_ready,
-                         downstream=args.output_endpoint, run=args.run_number,
+                         downstream=args.output_endpoint, run=args.run_number, active_layers=active,
                          policy=Policy(args.wait_ms, args.progress_windows, args.timeout_ms,
                                        args.counter_lag_windows), idle_ms=args.idle_ms)
         print(json.dumps(result))

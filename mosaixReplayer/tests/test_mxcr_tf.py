@@ -4,6 +4,7 @@ import unittest
 from mosaixReplayer.mxcr import (DATA_HEADER, HEARTBEAT_HEADER, TRIGGER_HEADER, FormatError,
                                   MixedStreamDecoder, iter_records)
 from mosaixReplayer.mxcr_export import data_record, header
+from mosaixReplayer.mxtf import project
 from mosaixReplayer.mxcr_tf import DirectTFBuilder, Policy, WindowResolver
 
 NS_MS = 1_000_000
@@ -98,6 +99,27 @@ class DirectBuilderTests(unittest.TestCase):
         self.assertEqual(b.stats['prefix_window_unresolved'], 1)
         self.assertIn(dict(kind='pre_trigger_data', layer=1, count=1,
                            trigger_id=None, window=None), self.audit)
+
+    def test_sparse_inputs_keep_physical_plane_numbers(self):
+        active = [0, 1, 2, 4]
+        b = DirectTFBuilder(self.policy, [range(12)] * 4, self.audit.append, active_layers=active)
+        decoder = MixedStreamDecoder()
+        list(decoder.feed(HEADER))
+        for i in active:
+            b.header(i, decoder.header)
+            self.observer(b, i, trigger(1, 100 + i))
+            if i == 4:
+                self.observer(b, i, packet(105))
+            self.observer(b, i, trigger(2, 102 + i))
+        (parent, _), = b.ready(0, eos=True)
+        self.assertEqual(list(parent['frame']['layers']), ['layer0', 'layer1', 'layer2', 'layer4'])
+        self.assertEqual(project(parent, 50_000_000)['hits'], [[4, 0, 38, 5, 1]])
+        del parent['frame']['active_layers']
+        with self.assertRaises(ValueError):
+            project(parent, 50_000_000)
+        for ids in [[], [1, 1], [0, 6], [1, 0], [True]]:
+            with self.assertRaises(ValueError):
+                DirectTFBuilder(self.policy, [range(12)] * len(ids), self.audit.append, active_layers=ids)
 
     def test_fragmented_decode_and_offsets(self):
         records = [trigger(1, 65535, 32), packet(65535), trigger(2, 65536),
