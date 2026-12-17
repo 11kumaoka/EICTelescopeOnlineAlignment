@@ -1,0 +1,223 @@
+"""Run Pede for sealed versioned Mille files in a separate, serial worker."""
+
+import argparse
+import json
+import math
+import os
+import shutil
+from pathlib import Path
+import subprocess
+import time
+
+import numpy as np
+
+from calibration.alignment.mille import profile, records
+from calibration.alignment.pede import read_pede
+from calibration.reconstruction.operations import environment
+from research_common import digest, prefix, write_json
+
+
+def solve_batch(receipt, job, labels, count, build, timeout):
+    started_ns = time.time_ns()
+    metadata = json.loads(receipt.read_text())
+    version = metadata["version"]
+    ordinal = metadata["batch_sequence"]
+    stem = f"v{version}-batch-{ordinal}"
+    binary = receipt.with_name(stem + ".mille.dat")
+    identities = [(e["run_number"], e["event_number"]) for e in metadata["events"]]
+    sequences = [e["input_sequence"] for e in metadata["events"]]
+    if (metadata["schema"] != "telescope-versioned-mille-batch-v1"
+            or metadata["pede_eligible"] is not True
+            or metadata["accepted_tracks"] != count
+            or type(version) is not int or version < 0
+            or type(ordinal) is not int or ordinal < 0
+            or receipt.name != stem + ".complete.json"
+            or binary.resolve() != Path(metadata["mille"]).resolve()
+            or len(identities) != count or len(set(identities)) != count
+            or len(set(sequences)) != count):
+        raise ValueError("Invalid or incomplete versioned Mille receipt")
+
+    before = digest(binary)
+    normal = np.zeros((len(labels), len(labels)))
+    rhs = np.zeros(len(labels))
+    observed = set()
+    decoded = 0
+    for block in records(binary):
+        decoded += 1
+        observed.update(key for row in block for key in row[3])
+        info, values, _ = profile(block, labels, require_global_rank=False)
+        normal += info
+        rhs += values
+    if decoded != count or observed != set(labels) or np.linalg.matrix_rank(normal) != len(labels):
+        raise ValueError("Versioned Mille record count, label map or rank mismatch")
+    if not all(math.isfinite(x) for x in (*rhs, *normal.flat)):
+        raise ValueError("Non-finite Mille fit")
+    expected = np.linalg.solve(normal, rhs)
+
+    # Pede's steering parser reads unquoted filenames, so use a job-local name.
+    local = job / "mille.dat"
+    shutil.copyfile(binary, local)
+    if digest(local) != before:
+        raise ValueError("Mille file changed before Pede")
+    (job / "pede.txt").write_text(
+        "Cfiles\nmille.dat\n\nentries 5\nmethod inversion 3 0.001\n\nParameter\n"
+        + "".join(f"{label} 0.0 1.0\n" for label in labels) + "\nprintcounts\nend\n")
+    command = [str(prefix() / "bin/pede"), "pede.txt"]
+    write_json(job / "command.json", {"argv": command, "receipt": str(receipt), "mille_sha256": before})
+    env = environment(build)
+    env.setdefault("OMP_NUM_THREADS", "1")
+    with (job / "stdout.log").open("x") as log:
+        with subprocess.Popen(command, cwd=job, env=env, stdout=log,
+                              stderr=subprocess.STDOUT) as process:
+            try:
+                write_json(job / "process.json", {"worker_pid": os.getpid(), "pede_pid": process.pid})
+                pede_started = time.monotonic()
+                code = process.wait(timeout=timeout)
+                pede_seconds = time.monotonic() - pede_started
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+        write_json(job / "exit.json", {"exit_code": code})
+        if code:
+            raise subprocess.CalledProcessError(code, command)
+    status = (job / "millepede.end").read_text().split()
+    if not status or status[0] not in {"0", "1"} or digest(local) != before:
+        raise ValueError("Pede failed or Mille binary changed")
+    fitted = read_pede(job / "millepede.res")
+    if set(fitted) != set(labels) or not np.allclose([fitted[k] for k in labels], expected,
+                                                   rtol=1e-5, atol=2e-8):
+        raise ValueError("Pede differs from the batch's independent normal-equation calculation")
+    return {"status": "fitted", "parent_version": version, "batch_sequence": ordinal,
+            "parameters": fitted, "pede_status": status[0],
+            "holdout_validated": False, "applied": False,
+            "fit_started_unix_ns": started_ns, "fit_finished_unix_ns": time.time_ns(),
+            "pede_seconds": pede_seconds}
+
+
+def active_state(mailbox):
+    return json.loads((mailbox / "active.json").read_text())
+
+
+def obsolete(metadata, mailbox):
+    return (metadata["version"] != active_state(mailbox)["version"]
+            or (mailbox / f'parent-{metadata["version"]}.json').exists())
+
+
+def validate_and_publish(args, receipt, job, result, config, identities):
+    from calibration.alignment.svt_holdout import validate_svt_batch
+
+    metadata = json.loads(receipt.read_text())
+    parent = result["parent_version"]
+    mailbox = args.mailbox
+    state = active_state(mailbox)
+    if obsolete(metadata, mailbox):
+        return {**result, "status": "stale"}
+    geometry = args.geometry if parent == 0 else mailbox / f"geometry-{parent}.xml"
+    training = [(event["run_number"], event["event_number"]) for event in metadata["events"]]
+    trial = {label: value * args.relaxation for label, value in result["parameters"].items()}
+    validation_started = time.monotonic()
+    passed, xml, corrections = validate_svt_batch(
+        job, args.build.resolve(), geometry, args.holdout, identities, training, args.config, config, trial)
+    result["validation_seconds"] = time.monotonic() - validation_started
+    result["trial_parameters"] = trial
+    result["holdout_validated"] = passed
+    if not passed:
+        return {**result, "status": "rejected"}
+    if obsolete(metadata, mailbox):
+        return {**result, "status": "stale"}
+    # The mailbox is run-specific. Publish parent XML before the atomic candidate link.
+    staged_xml = mailbox / f"geometry-{parent + 1}.xml"
+    with staged_xml.open("xb") as stream:
+        stream.write(xml.read_bytes())
+    candidate = job / "validated-candidate.json"
+    write_json(candidate, {"schema": "telescope-validated-alignment-v1",
+                           "run_id": state["run_id"], "parent_version": parent,
+                           "validated": True, "identity": state["identity"],
+                           "geometry_sha256": digest(xml), "corrections": corrections})
+    destination = mailbox / f"parent-{parent}.json"
+    temporary = mailbox / f".candidate-{os.getpid()}.partial"
+    with temporary.open("xb") as stream:
+        stream.write(candidate.read_bytes())
+    try:
+        destination.hardlink_to(temporary)
+    finally:
+        temporary.unlink()
+    return {**result, "status": "published", "published_unix_ns": time.time_ns()}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batches", required=True, type=Path)
+    parser.add_argument("--jobs", required=True, type=Path)
+    parser.add_argument("--build", required=True, type=Path)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--tracks", default=1000, type=int)
+    parser.add_argument("--timeout", default=300, type=int)
+    parser.add_argument("--once", action="store_true")
+    parser.add_argument("--mailbox", type=Path)
+    parser.add_argument("--holdout", type=Path)
+    parser.add_argument("--geometry", type=Path)
+    parser.add_argument("--relaxation", type=float, default=1.,
+                        help="Fraction of the fitted displacement to test on holdout events")
+    args = parser.parse_args()
+    if any((args.mailbox, args.holdout, args.geometry)) and not all((args.mailbox, args.holdout, args.geometry)):
+        parser.error("Validation requires --mailbox, --holdout and --geometry")
+    if not 0. < args.relaxation <= 1.:
+        parser.error("--relaxation must be greater than zero and at most one")
+    identities = None
+    if args.mailbox:
+        from calibration.alignment.svt_holdout import holdout_identities
+        args.mailbox = args.mailbox.resolve()
+        args.holdout = args.holdout.resolve()
+        args.geometry = args.geometry.resolve()
+        identities = holdout_identities(args.holdout)
+    config_bytes = args.config.read_bytes()
+    import hashlib
+    config_sha = hashlib.sha256(config_bytes).hexdigest()
+    config = json.loads(config_bytes)
+    labels = [item["label"] for item in config["parameters"]]
+    if (not labels or any(type(label) is not int or label <= 0 for label in labels)
+            or len(labels) != len(set(labels)) or min(args.tracks, args.timeout) <= 0):
+        parser.error("Unique positive labels, batch size and timeout are required")
+    jobs = args.jobs.resolve()
+    jobs.mkdir(parents=True, exist_ok=True)
+    while True:
+        batches = args.batches.resolve()
+        if batches.is_dir():
+            with os.scandir(batches) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".complete.json") or not entry.is_file():
+                        continue
+                    job = jobs / entry.name.removesuffix(".complete.json")
+                    try:
+                        job.mkdir()
+                    except FileExistsError:
+                        continue
+                    try:
+                        receipt = Path(entry.path)
+                        metadata = json.loads(receipt.read_text()) if args.mailbox else None
+                        if args.mailbox and obsolete(metadata, args.mailbox):
+                            result = {"status": "stale", "applied": False}
+                        else:
+                            if args.mailbox:
+                                identity = active_state(args.mailbox)["identity"]
+                                if (identity != metadata.get("identity")
+                                        or identity["base_geometry_sha256"] != digest(args.geometry)
+                                        or identity["alignment_config_sha256"] != config_sha):
+                                    raise ValueError("Run geometry or alignment configuration identity mismatch")
+                            result = solve_batch(receipt, job, labels, args.tracks,
+                                                 args.build.resolve(), args.timeout)
+                            if args.mailbox:
+                                result = validate_and_publish(args, receipt, job, result, config, identities)
+                    except (OSError, ValueError, KeyError, TypeError, RuntimeError, AssertionError,
+                            subprocess.SubprocessError, np.linalg.LinAlgError) as error:
+                        result = {"status": "failed", "error": str(error), "applied": False}
+                    write_json(job / "result.json", result)
+        if args.once:
+            return
+        time.sleep(0.25)
+
+
+if __name__ == "__main__":
+    main()

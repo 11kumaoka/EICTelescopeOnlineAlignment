@@ -1,4 +1,5 @@
 #include "streaming/TelescopeZmqEventSource.h"
+#include "alignment/AlignmentContextFactory.h"
 
 #include "TelescopeTimeframeSerialization.h"
 #include "TelescopeZmqTransport.h"
@@ -6,6 +7,7 @@
 #include <JANA/JApplication.h>
 #include <JANA/JEvent.h>
 #include <JANA/JEventProcessor.h>
+#include <JANA/JFactoryGenerator.h>
 #include <edm4eic/RawTrackerHitCollection.h>
 #include <edm4hep/EventHeaderCollection.h>
 #include <nlohmann/json.hpp>
@@ -33,6 +35,7 @@ namespace {
 
 constexpr std::size_t kEventCount = 64;
 constexpr std::uint64_t kFirstEventNumber = 91;
+constexpr std::uint64_t kAlignmentBoundary = 32;
 constexpr std::string_view kRunId = "event-source-receipt-test";
 constexpr std::string_view kAdvertisedEndpoint =
     "tcp://telescope-receiver:5555";
@@ -84,6 +87,17 @@ public:
     }
     const auto index =
         static_cast<std::size_t>(eventNumber - kFirstEventNumber);
+    const auto* context = event->GetSingle<telescope::EventAlignmentContext>("TelescopeAlignment");
+    const auto version = index < kAlignmentBoundary ? 0U : 1U;
+    if (!context || context->sequence != index || context->version != version) {
+      throw std::runtime_error("Alignment context differs from the input assignment");
+    }
+    const auto& snapshot =
+        context->geometry.get<telescope::GeometryAlignmentService::SnapshotPtr>();
+    if (snapshot->version != version || snapshot->correction.size() != version ||
+        (version == 1 && snapshot->correction.at(42).translation().y() != 0.15)) {
+      throw std::runtime_error("Alignment context does not own the assigned sensor transforms");
+    }
     if (event->GetRunNumber() != 17 + index) {
       throw std::runtime_error("JEventのevent/run番号が一致しません");
     }
@@ -203,9 +217,18 @@ int main(int argc, char **argv) {
       throw std::runtime_error("JEventSourceGeneratorのresource判定が不正です");
     }
 
+    auto alignment = std::make_unique<telescope::GeometryAlignmentService>(
+        telescope::SensorTransforms{});
+    Acts::Transform3 shifted = Acts::Transform3::Identity();
+    shifted.translation().y() = 0.15;
+    if (!alignment->schedule(0, 1, kAlignmentBoundary, {{42, shifted}})) {
+      throw std::runtime_error("Could not schedule source alignment test transition");
+    }
+
     JApplication application;
     application.SetParameterValue("jana:loglevel", "off");
     application.SetParameterValue("nthreads", threadCount);
+    application.Add(new JFactoryGeneratorT<telescope::AlignmentContextFactory>());
     application.SetParameterValue("telescope_zmq_source:ready_file",
                                   readyPath.string());
     application.SetParameterValue("telescope_zmq_source:eos_file",
@@ -218,7 +241,7 @@ int main(int argc, char **argv) {
                                   std::string(kRunId));
     application.SetParameterValue("telescope_zmq_source:advertised_endpoint",
                                   std::string(kAdvertisedEndpoint));
-    auto *source = new TelescopeZmqEventSource(resource, &application);
+    auto *source = new TelescopeZmqEventSource(resource, &application, std::move(alignment));
     auto *audit = new CollectionAudit();
     application.Add(source);
     application.Add(audit);

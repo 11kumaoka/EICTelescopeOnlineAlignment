@@ -151,6 +151,11 @@ void CKFTracking::init() {
 }
 
 void CKFTracking::process(const Input& input, const Output& output) const {
+  process(input, output, m_geoSvc->getActsGeometryContext());
+}
+
+void CKFTracking::process(const Input& input, const Output& output,
+                     const Acts::GeometryContext& gctx) const {
   const auto [init_trk_seeds, meas2Ds]      = input;
   auto [output_track_states, output_tracks] = output;
 
@@ -205,7 +210,6 @@ void CKFTracking::process(const Input& input, const Output& output) const {
   ACTS_LOCAL_LOGGER(Acts::getDefaultLogger("CKF", acts_level));
 
   // Get run-scoped contexts from service
-  const auto& gctx = m_geoSvc->getActsGeometryContext();
   const auto& mctx = m_geoSvc->getActsMagneticFieldContext();
   const auto& cctx = m_geoSvc->getActsCalibrationContext();
 

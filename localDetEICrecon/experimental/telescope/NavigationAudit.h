@@ -33,7 +33,10 @@ namespace eicrecon::telescope {
 // The invariant channel coordinates are decoded directly by the segmentation;
 // inverse-transforming a rounded global hit is not a channel-identity test.
 inline nlohmann::json auditMeasurementSerialization(const edm4eic::TrackerHit& hit,
-    const edm4eic::Measurement2D& measurement, const ActsGeometryProvider& provider) {
+    const edm4eic::Measurement2D& measurement, const ActsGeometryProvider& provider,
+    const Acts::GeometryContext* assigned = nullptr) {
+  const auto& nominal = provider.getActsGeometryContext();
+  const auto& context = assigned ? *assigned : nominal;
   auto fail=[](const char* reason) {
     throw std::runtime_error(std::string("Measurement serialization integrity failure: ")+reason);
   };
@@ -58,15 +61,20 @@ inline nlohmann::json auditMeasurementSerialization(const edm4eic::TrackerHit& h
   const auto world=volume->localToWorld(intrinsic);
   const auto converted=converter->position(cell);
   const Acts::Vector3 canonical(intrinsic.x()/dd4hep::mm,intrinsic.y()/dd4hep::mm,intrinsic.z()/dd4hep::mm);
-  const Acts::Vector3 expectedGlobal(world.x()/dd4hep::mm,world.y()/dd4hep::mm,world.z()/dd4hep::mm);
+  const Acts::Vector3 nominalGlobal(world.x()/dd4hep::mm,world.y()/dd4hep::mm,world.z()/dd4hep::mm);
+  Acts::Vector3 expectedGlobal = nominalGlobal;
+  if (assigned) {
+    expectedGlobal = surface->localToGlobalTransform(context) *
+                     (surface->localToGlobalTransform(nominal).inverse() * nominalGlobal);
+  }
   if(!canonical.allFinite() || !expectedGlobal.allFinite() || dimensions.size()!=2 ||
       !std::isfinite(dimensions[0]) || !std::isfinite(dimensions[1]) ||
       dimensions[0]<=0 || dimensions[1]<=0) fail("Invalid canonical channel coordinates or dimensions");
   const auto position=hit.getPosition();
   const float expectedX=static_cast<float>(expectedGlobal[0]),expectedY=static_cast<float>(expectedGlobal[1]),expectedZ=static_cast<float>(expectedGlobal[2]);
-  if(!same(expectedX,static_cast<float>(converted.x()/dd4hep::mm)) ||
-      !same(expectedY,static_cast<float>(converted.y()/dd4hep::mm)) ||
-      !same(expectedZ,static_cast<float>(converted.z()/dd4hep::mm)) ||
+  if(!same(static_cast<float>(nominalGlobal.x()),static_cast<float>(converted.x()/dd4hep::mm)) ||
+      !same(static_cast<float>(nominalGlobal.y()),static_cast<float>(converted.y()/dd4hep::mm)) ||
+      !same(static_cast<float>(nominalGlobal.z()),static_cast<float>(converted.z()/dd4hep::mm)) ||
       !same(position.x,expectedX) || !same(position.y,expectedY) || !same(position.z,expectedZ))
     fail("Global binary32 position differs from the canonical DD4hep channel center");
   // Preserve the installed official TrackerHitReconstruction variance formula.
@@ -75,7 +83,6 @@ inline nlohmann::json auditMeasurementSerialization(const edm4eic::TrackerHit& h
   if(!same(errors.xx,static_cast<float>(variance(dimensions[0]/dd4hep::mm))) ||
       !same(errors.yy,static_cast<float>(variance(dimensions[1]/dd4hep::mm))) || !same(errors.zz,0.f))
     fail("TrackerHit binary32 variance differs from the official pixel formula");
-  const auto& context=provider.getActsGeometryContext();
   const auto local=surface->globalToLocal(context,{position.x,position.y,position.z},
       {0,0,0},0.1*Acts::UnitConstants::um);
   if(!local.ok() || !local.value().allFinite()) fail("Rounded global hit cannot be converted by the official surface");
@@ -88,7 +95,7 @@ inline nlohmann::json auditMeasurementSerialization(const edm4eic::TrackerHit& h
   const auto z=volume->localToWorld(dd4hep::Position(0,0,dd4hep::mm));
   const Acts::Vector3 gx((x.x()-origin.x())/dd4hep::mm,(x.y()-origin.y())/dd4hep::mm,(x.z()-origin.z())/dd4hep::mm);
   const Acts::Vector3 gz((z.x()-origin.x())/dd4hep::mm,(z.y()-origin.y())/dd4hep::mm,(z.z()-origin.z())/dd4hep::mm);
-  const auto rotation=surface->localToGlobalTransform(context).linear().eval();
+  const auto rotation=surface->localToGlobalTransform(nominal).linear().eval();
   Acts::SquareMatrix2 jacobian;
   jacobian<<rotation.col(0).dot(gx),rotation.col(0).dot(gz),rotation.col(1).dot(gx),rotation.col(1).dot(gz);
   Acts::SquareMatrix2 covariance=Acts::SquareMatrix2::Zero();
@@ -108,9 +115,10 @@ inline nlohmann::json auditMeasurementSerialization(const edm4eic::TrackerHit& h
 
 inline nlohmann::json auditNavigationRay(const ActsGeometryProvider& provider,
     const Acts::Vector3& anchor, const Acts::Vector3& direction, std::uint64_t anchorId,
-    const std::set<std::uint64_t>& measured, const std::vector<std::uint64_t>& holes) {
+    const std::set<std::uint64_t>& measured, const std::vector<std::uint64_t>& holes,
+    const Acts::GeometryContext* assigned = nullptr) {
   using Json=nlohmann::json;
-  const auto& context=provider.getActsGeometryContext();
+  const auto& context=assigned ? *assigned : provider.getActsGeometryContext();
   Json report={{"passed",false},{"method","installed Acts::Navigator targets and independent bounded SurfaceMap intersections"},
     {"anchor_geometry_id",anchorId},{"anchor_position_mm",{anchor.x(),anchor.y(),anchor.z()}},
     {"anchor_direction",{direction.x(),direction.y(),direction.z()}},{"measured_geometry_ids",measured},
@@ -193,7 +201,8 @@ inline nlohmann::json auditNavigationRay(const ActsGeometryProvider& provider,
 
 template<typename Track>
 nlohmann::json auditSensitiveNavigation(const Track& track, const ActsGeometryProvider& provider,
-    const edm4eic::Measurement2DCollection& measurements) {
+    const edm4eic::Measurement2DCollection& measurements,
+    const Acts::GeometryContext* assigned = nullptr) {
   std::set<std::uint64_t> measured;
   std::vector<std::uint64_t> holes;
   std::set<std::size_t> sources;
@@ -231,7 +240,8 @@ nlohmann::json auditSensitiveNavigation(const Track& track, const ActsGeometryPr
   }
   if(!anchor || measured.size()!=5 || sources.size()!=measurements.size() || holes.size()!=track.nHoles())
     throw std::runtime_error("Sensitive navigation integrity failure: incomplete or inconsistent native surface states");
-  auto report=auditNavigationRay(provider,anchor->position(provider.getActsGeometryContext()),anchor->direction(),anchorId,measured,holes);
+  const auto& context=assigned ? *assigned : provider.getActsGeometryContext();
+  auto report=auditNavigationRay(provider,anchor->position(context),anchor->direction(),anchorId,measured,holes,assigned);
   report["anchor_parameters"]="actual last measurement filtered state; no Truth or refit";
   return report;
 }

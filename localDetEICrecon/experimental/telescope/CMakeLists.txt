@@ -28,10 +28,18 @@ target_link_libraries(TelescopeTracking PRIVATE EICrecon::algorithms_tracking_li
   JANA::jana2_shared_lib DD4hep::DDCore DD4hep::DDRec Acts::Core Acts::PluginDD4hep
   ${ACTS_EXAMPLES_FRAMEWORK} EDM4EIC::edm4eic algorithms::core nlohmann_json::nlohmann_json spdlog::spdlog)
 
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(AlignmentServiceTest tools/AlignmentServiceTest.cc)
+  add_test(NAME AlignmentServiceTest COMMAND AlignmentServiceTest)
+  add_executable(TelescopeAlignmentGeometryTest tools/TelescopeAlignmentGeometryTest.cc)
+  target_link_libraries(TelescopeAlignmentGeometryTest PRIVATE
+    Acts::Core Acts::PluginDD4hep DD4hep::DDCore)
+endif()
+
 option(TELESCOPE_BUILD_STREAMING_SERIALIZATION
   "Build the JANA/ZeroMQ-independent PODIO FlatBuffers prototype" OFF)
 if(TELESCOPE_BUILD_STREAMING_SERIALIZATION)
-  include(CTest)
   add_subdirectory(
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/serialization
     ${CMAKE_CURRENT_BINARY_DIR}/streaming_serialization)
@@ -58,6 +66,7 @@ if(TELESCOPE_BUILD_ZMQ_EVENT_SOURCE)
       "TELESCOPE_BUILD_ZMQ_EVENT_SOURCE requires serialization and ZeroMQ transport")
   endif()
   find_package(Threads REQUIRED)
+  find_package(OpenSSL REQUIRED)
   add_library(TelescopeZmqEventSourceCore STATIC
     streaming/TelescopeZmqEventSource.cc)
   set_target_properties(TelescopeZmqEventSourceCore PROPERTIES
@@ -65,7 +74,11 @@ if(TELESCOPE_BUILD_ZMQ_EVENT_SOURCE)
   target_include_directories(TelescopeZmqEventSourceCore PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/streaming)
+  target_include_directories(TelescopeZmqEventSourceCore PUBLIC ${EICRECON_INCLUDE_DIR})
   target_link_libraries(TelescopeZmqEventSourceCore PUBLIC
+    OpenSSL::Crypto
+    Acts::Core Acts::PluginDD4hep DD4hep::DDCore
+    EICrecon::algorithms_tracking_library algorithms::core
     JANA::jana2_shared_lib
     nlohmann_json::nlohmann_json
     Threads::Threads
@@ -131,7 +144,8 @@ if(TELESCOPE_BUILD_MILLE_PROBE)
       ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/mille
       ${CMAKE_CURRENT_BINARY_DIR}/streaming_mille)
     target_compile_definitions(TelescopeMille PRIVATE TELESCOPE_MILLE_ZMQ=1)
-    target_link_libraries(TelescopeMille PRIVATE TelescopeMilleStreaming)
+    find_package(OpenSSL REQUIRED)
+    target_link_libraries(TelescopeMille PRIVATE TelescopeMilleStreaming OpenSSL::Crypto)
   endif()
   add_executable(TelescopeChannels tools/TelescopeChannels.cc)
   target_link_libraries(TelescopeChannels PRIVATE NativeMilleModel nlohmann_json::nlohmann_json spdlog::spdlog)

@@ -25,7 +25,12 @@ void requireDeterministicGeometry(const ActsGeometryProvider& geometry) {
 }
 NativeEquation nativeEquation(const ActsGeometryProvider& geometry,
     const Acts::BoundTrackParameters& reference, const Acts::Surface& surface) {
-  const auto& gctx=geometry.getActsGeometryContext();
+  return nativeEquation(geometry, reference, surface, geometry.getActsGeometryContext());
+}
+
+NativeEquation nativeEquation(const ActsGeometryProvider& geometry,
+    const Acts::BoundTrackParameters& reference, const Acts::Surface& surface,
+    const Acts::GeometryContext& gctx) {
   const auto& mctx=geometry.getActsMagneticFieldContext();
   auto cache=geometry.getFieldProvider()->makeCache(mctx);
   const auto startField=geometry.getFieldProvider()->getField(reference.position(gctx),cache);

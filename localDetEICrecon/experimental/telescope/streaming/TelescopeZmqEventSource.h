@@ -1,9 +1,13 @@
 #pragma once
 
+#include "../alignment/AlignedDD4hepDetectorElement.h"
+
 #include <JANA/JEventSource.h>
+#include <nlohmann/json.hpp>
 #include <JANA/JEventSourceGeneratorT.h>
 
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -13,7 +17,9 @@ class JApplication;
 
 class TelescopeZmqEventSource final : public JEventSource {
 public:
-  TelescopeZmqEventSource(std::string resourceName, JApplication *application);
+  TelescopeZmqEventSource(
+      std::string resourceName, JApplication *application,
+      std::unique_ptr<telescope::GeometryAlignmentService> alignment = nullptr);
   ~TelescopeZmqEventSource() override;
 
   void Open() override;
@@ -51,6 +57,28 @@ private:
   Parameter<std::string> m_advertisedEndpoint{
       this, "advertised_endpoint", "",
       "Sender-visible endpoint recorded separately from the bind endpoint"};
+
+  Parameter<std::uint64_t> m_alignmentVolume{
+      this, "alignment_volume", 0, "SVT sensor volume for the known correction"};
+  Parameter<std::uint64_t> m_alignmentBoundary{
+      this, "alignment_first_sequence", 0, "First DATA sequence using the known correction"};
+  Parameter<double> m_alignmentY{
+      this, "alignment_global_y_mm", 0., "Known SVT Global Y translation in mm"};
+  Parameter<std::string> m_alignmentPlan{
+      this, "alignment_plan", "", "JSON array of ordered rigid sensor corrections"};
+  Parameter<std::string> m_alignmentMailbox{
+      this, "alignment_mailbox", "", "New run-specific directory for validated alignment candidates"};
+  std::filesystem::path m_mailboxPath;
+  nlohmann::json m_alignmentIdentity;
+  telescope::SensorTransforms m_liveTransforms;
+  void pollValidatedAlignment(std::uint64_t sequence);
+  struct AlignmentUpdate {
+    std::uint64_t firstSequence;
+    telescope::SensorTransforms transforms;
+  };
+  std::deque<AlignmentUpdate> m_alignmentUpdates;
+  std::uint64_t m_alignmentVersion{};
+  std::unique_ptr<telescope::GeometryAlignmentService> m_alignment;
 
   std::unique_ptr<ReceiverWorker> m_receiver;
   std::string m_endpoint;

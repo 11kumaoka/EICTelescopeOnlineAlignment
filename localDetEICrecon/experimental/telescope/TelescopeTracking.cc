@@ -1,3 +1,4 @@
+#include "factories/AlignedTrackerHits_factory.h"
 // Experimental factory chain following EICrecon src/global/tracking/tracking.cc.
 #include "factories/SyntheticTrackerHits_factory.h"
 #include "factories/TelescopeSeed_factory.h"
@@ -12,25 +13,35 @@
 extern "C" void InitPlugin(JApplication* app) {
   InitJANAPlugin(app);
   using namespace eicrecon;
-  app->Add(new telescope::FactoryAudit);
+  app->Add(new eicrecon::telescope::FactoryAudit);
   bool channelInput=false;
   app->SetDefaultParameter("TelescopeTracking:channelInput",channelInput,
       "Decode immutable TelescopeChannels with the installed official TrackerHitReconstruction");
+  bool eventAlignment=false;
+  app->SetDefaultParameter("TelescopeTracking:eventAlignment",eventAlignment,
+      "Apply the TelescopeStreaming input snapshot to the SVT channel hits");
+  if(eventAlignment && !channelInput)
+    throw std::invalid_argument("SVT event alignment requires channel input");
   if(channelInput) {
     app->Add(new JOmniFactoryGeneratorT<TrackerHitReconstruction_factory>(
-        "TelescopeHitReconstruction", {"TelescopeChannels"}, {"TelescopeHits"}, app));
+        "TelescopeHitReconstruction", {"TelescopeChannels"},
+        {eventAlignment ? "TelescopeNominalHits" : "TelescopeHits"}, app));
+    if(eventAlignment) {
+      app->Add(new JOmniFactoryGeneratorT<eicrecon::telescope::AlignedTrackerHits_factory>(
+          "TelescopeAlignedHits", {"TelescopeNominalHits", "TelescopeAlignment"}, {"TelescopeHits"}, app));
+    }
     app->Add(new JOmniFactoryGeneratorT<CollectionCollector_factory<edm4eic::MCRecoTrackerHitAssociation,true>>(
         "TelescopeHitAssociations", {}, {"TelescopeHitAssociations"}, app));
   } else {
-    app->Add(new JOmniFactoryGeneratorT<telescope::SyntheticTrackerHits_factory>(
+    app->Add(new JOmniFactoryGeneratorT<eicrecon::telescope::SyntheticTrackerHits_factory>(
         "TelescopeSyntheticHits", {}, {"TelescopeHits", "TelescopeHitAssociations"}, app));
   }
-  app->Add(new JOmniFactoryGeneratorT<telescope::TrackerMeasurementFromHits_factory>(
-      "TelescopeMeasurements", {"TelescopeHits"}, {"TelescopeMeasurements"}, app));
-  app->Add(new JOmniFactoryGeneratorT<telescope::TelescopeSeed_factory>(
+  app->Add(new JOmniFactoryGeneratorT<eicrecon::telescope::TrackerMeasurementFromHits_factory>(
+      "TelescopeMeasurements", {"TelescopeHits", "TelescopeAlignment"}, {"TelescopeMeasurements"}, app));
+  app->Add(new JOmniFactoryGeneratorT<eicrecon::telescope::TelescopeSeed_factory>(
       "TelescopeSeeds", {"TelescopeHits"}, {"TelescopeSeeds", "TelescopeSeedParameters"}, app));
-  app->Add(new JOmniFactoryGeneratorT<telescope::CKFTracking_factory>(
-      "TelescopeCKF", {"TelescopeSeeds", "TelescopeMeasurements"},
+  app->Add(new JOmniFactoryGeneratorT<eicrecon::telescope::CKFTracking_factory>(
+      "TelescopeCKF", {"TelescopeSeeds", "TelescopeMeasurements", "TelescopeAlignment"},
       {"TelescopeActsStates", "TelescopeActsTracks"}, {.electronHypothesis=true}, app));
   app->Add(new JOmniFactoryGeneratorT<ActsToTracks_factory>(
       "TelescopeTracks", {"TelescopeMeasurements", "TelescopeSeeds", "TelescopeActsStates",

@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ET
 
 REPO=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(REPO))
-from research_common import execute,stage,done,require,write_json,digest
+from research_common import execute,stage,done,require,write_json,digest,prefix
 from geometry.transforms import matvec,transpose
 from geometry.prepare import prepare
 from calibration.alignment.pede import read_pede
@@ -387,7 +387,7 @@ def regressions(args):
     command('native_legacy_check',[sys.executable,REPO/'validation/telescope_alignment/check.py','--native',q/'mille.dat',
       '--report',q/'mille.json','--legacy',p/'legacy.dat','--gate',gate,'--output',p/'native_legacy.json'])
     command('mathematical_generate',[args.build/'TelescopeMilleFixture',geometry,q/'mille.json',p/'mathematical_fixture'])
-    command('mathematical_pede',[REPO/'external/install/bin/pede','pede.txt'],cwd=p/'mathematical_fixture')
+    command('mathematical_pede',[prefix()/'bin/pede','pede.txt'],cwd=p/'mathematical_fixture')
     command('mathematical_check',[sys.executable,REPO/'validation/telescope_alignment/check.py','--native',q/'mille.dat',
       '--report',q/'mille.json','--legacy',p/'legacy.dat','--gate',gate,'--fixture',p/'mathematical_fixture','--output',p/'mathematical_comparison.json'])
     command('unit_tests',[sys.executable,'-m','unittest','discover','-s','validation','-p','test_*.py'],cwd=REPO)

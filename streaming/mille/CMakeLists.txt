@@ -36,4 +36,6 @@ if(BUILD_TESTING)
   target_link_libraries(TelescopeMilleStreamingTest PRIVATE
     TelescopeMilleStreaming)
   add_test(NAME TelescopeMilleStreamingTest COMMAND TelescopeMilleStreamingTest)
+  add_test(NAME TelescopeMilleContinuous1000Test
+    COMMAND TelescopeMilleStreamingTest continuous)
 endif()

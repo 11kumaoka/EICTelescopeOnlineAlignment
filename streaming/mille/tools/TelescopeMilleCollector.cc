@@ -165,6 +165,15 @@ int main(int argc, char **argv) try {
           "replay_frozen_events_across_geometry requires exactly one Batch "
           "per Collector session");
     }
+    const auto partial = values.find("--preserve-incomplete-at-eos");
+    const bool preserveIncomplete = partial != values.end() && partial->second == "true";
+    if (partial != values.end() && partial->second != "true" && partial->second != "false") {
+      throw std::invalid_argument("--preserve-incomplete-at-eos must be true or false");
+    }
+    if (preserveIncomplete && (batches64 != 0 || reuse !=
+        eic::telescope::streaming::mille::DataReusePolicy::disjointAcceptedTracks)) {
+      throw std::invalid_argument("Incomplete preservation requires a continuous disjoint session");
+    }
     std::error_code directoryError;
     std::filesystem::create_directories(outputDirectory, directoryError);
     if (directoryError || !std::filesystem::is_directory(outputDirectory)) {
@@ -197,7 +206,8 @@ int main(int argc, char **argv) try {
         geometry,
         data,
         reuse,
-        maximumConsecutiveTimeouts};
+        maximumConsecutiveTimeouts,
+        preserveIncomplete};
     (void)eic::telescope::streaming::mille::collectMilleBatches(receiver,
                                                                config);
     return 0;
