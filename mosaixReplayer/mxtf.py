@@ -1,6 +1,6 @@
 """Project one published DirectTFBuilder parent onto the common MXTF coordinates."""
 
-from .mxcr_tf import SCHEMA
+from .mxcr_tf import SCHEMA, layer_ids
 
 
 def receiver_width(ready, endpoint, run):
@@ -28,11 +28,12 @@ def project(parent, width_ps):
         raise ValueError('Expected direct MXCR nominal-window parent')
     frame = parent['frame']
     layers = frame['layers']
-    if set(layers) != {f'layer{i}' for i in range(6)}:
-        raise ValueError('MXTF requires six layer boundaries')
+    active = layer_ids(frame.get('active_layers', range(6)))
+    if set(layers) != {f'layer{i}' for i in active}:
+        raise ValueError('MXTF requires exactly the configured layer boundaries')
     origin = min(info['window_begin'] - info['first_trigger_window'] for info in layers.values())
     hits = []
-    for layer in range(6):
+    for layer in active:
         info = layers[f'layer{layer}']
         check_width(layer, info['clock_hz'], info['sync_interval_cycles'], width_ps)
         if info['calibration_offset_ps'] != 0:
@@ -51,4 +52,7 @@ def project(parent, width_ps):
             for field in ('hits', 'late_hits'):
                 for hit in window[field]:
                     hits.append([layer, hit['tile'], hit['pixel_x'], hit['pixel_z'], index])
-    return dict(timeframe_id=frame['index'], hits=hits)
+    result = dict(timeframe_id=frame['index'], hits=hits)
+    if len(active) != 6:
+        result['active_layer_mask'] = sum(1 << layer for layer in active)
+    return result

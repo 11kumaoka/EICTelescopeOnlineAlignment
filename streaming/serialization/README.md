@@ -14,7 +14,7 @@ The v1 ROOT serializer continues to reject arbitrary Frame parameters.
 ## MOSAIX common timeframe (MXTF)
 
 `schema/MosaixTimeframe.fbs` defines an independent `MXTF` FlatBuffer for a
-synchronized six-layer timeframe. It does not change or replace ETFB v1/v2.
+synchronized timeframe in the six-plane geometry. It does not change or replace ETFB v1/v2.
 `MosaixTimeframeSerialization` provides `serializeMosaixCommonTimeframe` and
 `deserializeMosaixCommonTimeframe` without PODIO or JSON dependencies.
 
@@ -35,12 +35,12 @@ validate coordinates, and decoding checks the identifier, structure and
 required data before reading hits. FlatBuffers verification is not a checksum:
 corruption that remains structurally valid and within range is not detectable.
 
-`MXTF` is a format definition and codec only. Existing ETFB v1/v2 and ZeroMQ
-clients continue unchanged and do not accept MXTF as ETFB. The existing
-transport protocol has no MXTF payload encoding or MXTF-aware endpoint yet;
-those must be specified separately before using MXTF over ZeroMQ. No trigger,
-run, CellID, charge, timestamp, sub-window tick, or hardware RAW data is
-required.
+The optional `active_layer_mask` byte defaults to 63 for legacy data.
+Bit i denotes participation of physical plane i, even in an empty TF.
+The codec rejects zero, bits outside 0–5 and hits outside the mask.
+For planes 0, 1, 2 and 4 the value is 23. A receiver built with the old
+schema ignores this field, so upgrade both endpoints for sparse runs.
+See [MXTF transport](../zeromq/MXTF.md) for the ACK protocol.
 
 ### MXTF to EICrecon collections
 
@@ -61,8 +61,9 @@ invented. The Frame's `MosaixTimeframe` parameter is a small internal audit
 JSON; it is not an external communication format.
 
 The splitter accepts these nominal intervals without treating them as board
-ticks or Direct MXCR absolute windows. Connecting an MXTF source to a
-Timeslice JEvent and publishing the Frame and metadata remains future work.
+ticks or Direct MXCR absolute windows. For sparse MXTF streams the PODIO
+`MosaixTimeframe` parameter carries `active_layer_mask` through EICrecon.
+A missing mask means all six planes participate.
 
 ## Exact field mapping
 

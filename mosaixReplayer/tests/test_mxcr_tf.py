@@ -1,9 +1,10 @@
 import io
 import unittest
 
-from mosaixReplayer.mxcr import (HEARTBEAT_HEADER, TRIGGER_HEADER, FormatError,
+from mosaixReplayer.mxcr import (DATA_HEADER, HEARTBEAT_HEADER, TRIGGER_HEADER, FormatError,
                                   MixedStreamDecoder, iter_records)
 from mosaixReplayer.mxcr_export import data_record, header
+from mosaixReplayer.mxtf import project
 from mosaixReplayer.mxcr_tf import DirectTFBuilder, Policy, WindowResolver
 
 NS_MS = 1_000_000
@@ -47,6 +48,79 @@ class DirectBuilderTests(unittest.TestCase):
     def pair(self, builder, trigger_id, windows, ms=0, tick=0):
         for layer, window in enumerate(windows):
             self.observer(builder, layer, trigger(trigger_id, window, tick), ms)
+
+    def test_prefix_is_bounded_and_layer_local(self):
+        self.policy = Policy(max_buffered=3)
+        b = self.new_builder(self.audit)
+        for _ in range(20):
+            self.observer(b, 0, packet(3))
+        self.observer(b, 0, heartbeat(4))
+        self.observer(b, 0, trigger(1, 3))  # Rejected anchor must not open the layer.
+        self.observer(b, 0, packet(4))
+        status = DATA_HEADER.pack(4, 2, 4, 0, 0, 0, 0, 0) + b'\0\0\4\0'
+        self.observer(b, 0, status)
+        self.observer(b, 0, trigger(1, 5))
+        self.observer(b, 0, packet(5))
+        self.observer(b, 0, trigger(2, 6))
+        self.assertEqual(b.buffered_packets, 1)
+        for i in range(1, 6):
+            self.observer(b, i, packet(4))
+            self.observer(b, i, trigger(1, 5))
+            self.observer(b, i, trigger(2, 6))
+        (parent, _), = b.ready(0, eos=True)
+        window, = parent['frame']['layers']['layer0']['windows']
+        self.assertEqual((window['data_packets'], len(window['hits'])), (1, 1))
+        self.assertEqual([r['count'] for r in self.audit if r['kind'] == 'pre_trigger_data'],
+                         [21, 1, 1, 1, 1, 1])
+        self.assertEqual(b.stats['resolved_readout_status'], 1)
+        self.assertEqual([r['raw'] for r in self.audit if 'raw' in r],
+                         [heartbeat(4).hex(), status.hex()])
+
+    def test_start_window_precedes_trigger_and_missing_first_id(self):
+        b = self.builder
+        self.observer(b, 0, trigger(1, 3))
+        self.observer(b, 0, packet(3))
+        self.observer(b, 1, packet(5))
+        self.observer(b, 1, heartbeat(5))
+        self.pair(b, 2, [5] * 6)
+        self.pair(b, 3, [6] * 6)
+        (parent, _), = b.ready(0, eos=True)
+        self.assertEqual(parent['frame']['trigger_ids'], [2, 3])
+        self.assertIn('start_window_before_trigger', parent['frame']['layers']['layer1']['issues'])
+        self.assertEqual(b.stats['pre_sync_window'], 1)
+        self.assertEqual(b.stats['trigger_id_missing'], 1)
+
+    def test_prefix_without_trigger_and_ambiguous_epoch(self):
+        b = self.builder
+        self.observer(b, 1, packet(4))
+        self.observer(b, 0, packet(1))
+        self.observer(b, 0, trigger(1, 65540))
+        b.finish_inputs()
+        self.assertEqual(b.stats['prefix_window_unresolved'], 1)
+        self.assertIn(dict(kind='pre_trigger_data', layer=1, count=1,
+                           trigger_id=None, window=None), self.audit)
+
+    def test_sparse_inputs_keep_physical_plane_numbers(self):
+        active = [0, 1, 2, 4]
+        b = DirectTFBuilder(self.policy, [range(12)] * 4, self.audit.append, active_layers=active)
+        decoder = MixedStreamDecoder()
+        list(decoder.feed(HEADER))
+        for i in active:
+            b.header(i, decoder.header)
+            self.observer(b, i, trigger(1, 100 + i))
+            if i == 4:
+                self.observer(b, i, packet(105))
+            self.observer(b, i, trigger(2, 102 + i))
+        (parent, _), = b.ready(0, eos=True)
+        self.assertEqual(list(parent['frame']['layers']), ['layer0', 'layer1', 'layer2', 'layer4'])
+        self.assertEqual(project(parent, 50_000_000)['hits'], [[4, 0, 38, 5, 1]])
+        self.assertEqual(project(parent, 50_000_000)['active_layer_mask'], 0x17)
+        del parent['frame']['active_layers']
+        with self.assertRaises(ValueError):
+            project(parent, 50_000_000)
+        for ids in [[], [1, 1], [0, 6], [1, 0], [True]]:
+            with self.assertRaises(ValueError):
+                DirectTFBuilder(self.policy, [range(12)] * len(ids), self.audit.append, active_layers=ids)
 
     def test_fragmented_decode_and_offsets(self):
         records = [trigger(1, 65535, 32), packet(65535), trigger(2, 65536),
@@ -123,7 +197,7 @@ class DirectBuilderTests(unittest.TestCase):
         self.assertEqual(doc['frame']['trigger_ids'], [7, 8])
         self.assertEqual(doc['frame']['publication']['reason'], 'eos')
         b.finish()
-        self.assertTrue({'trigger_id_gap', 'trigger_id_missing', 'pre_sync_window',
+        self.assertTrue({'trigger_id_gap', 'trigger_id_missing', 'pre_trigger_data',
                          'unclosed_final_tf'} <= {row['kind'] for row in self.audit})
 
     def test_zero_occupancy_only_with_explicit_coverage(self):

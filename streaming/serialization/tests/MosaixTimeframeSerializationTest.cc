@@ -42,6 +42,15 @@ std::vector<std::uint8_t> rawBuffer(flatbuffers::Optional<std::uint64_t> id,
 }
 
 void testRoundTrip() {
+  const MosaixTimeframe sparse{0, {}, 0x17};
+  require(deserializeMosaixCommonTimeframe(serializeMosaixCommonTimeframe(sparse)) == sparse,
+          "empty sparse TF lost active layers");
+  require(deserializeMosaixCommonTimeframe(rawBuffer(0)).activeLayerMask == 63,
+          "legacy TF lost six-layer default");
+  requireRejected([] { serializeMosaixCommonTimeframe({0, {}, 0}); }, "zero mask accepted");
+  requireRejected([] { serializeMosaixCommonTimeframe({0, {}, 64}); }, "invalid mask accepted");
+  requireRejected([] { serializeMosaixCommonTimeframe({0, {{3, 0, 0, 0, 0}}, 0x17}); },
+                  "inactive hit accepted");
   MosaixTimeframe tf{0, {}};
   for (std::uint8_t layer = 0; layer < 6; ++layer) {
     tf.hits.push_back({layer, 11, 155, 443, 10u + layer});

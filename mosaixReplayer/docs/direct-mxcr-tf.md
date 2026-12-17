@@ -2,7 +2,7 @@
 
 The direct path accepts six MXCRAW01 v2 byte streams on separate ZeroMQ PULL
 endpoints. Each configured input has a layer number and a GTA-to-logical-tile
-permutation. The Step 3 Decoder validates the header, records and DATA
+permutation. The Step 3 Decoder validates the header, records and in-scope DATA
 checksums, including records that span messages. One connection per layer
 preserves that source's byte order. The finite Replayer run adds an empty
 ZeroMQ message at the end of each stream when invoked with `--end-marker`.
@@ -18,6 +18,29 @@ Sidecar, sender index, truth information or physical event identifier.
 | HEARTBEAT | Treat the observed 64-bit SYNC-like field as an absolute Window anchor with the same one-based convention. Its raw counter fields carry no ownership or completion semantics. |
 | READOUT_STATUS | Validate the wrapper Window16 against the two payload low bytes and resolve its modulo counter against the same anchors. This validates and counts the observation. |
 | Header | Use a layer's nominal `sync_interval_cycles / clock_hz` to derive its Window duration. |
+
+### Start of a measured stream
+
+In the 2026-12-17 19:32:54 capture, **all DATA for each starting
+Window followed its layer's first Trigger**. The builder relies on this
+ordering. Until that layer accepts a Trigger, count and discard DATA after
+framing, without decoding pixels or checking chip checksums. Use the
+separate MXCR audit for full-file integrity and TRU/counter anomalies.
+Keep one example offset per distinct Window16 between anchors (at most
+65,536 per layer), carrying equality across repeated anchors. Report
+`start_window_before_trigger` or `prefix_window_unresolved` as a quality
+issue if the assumption fails or cannot be established under the anchor
+model below. Discarded hits cannot be recovered. No counters or TRU bits
+are corrected.
+
+The `pre_trigger_data` audit rows give counts by layer, including streams
+ending without a valid Trigger. HEARTBEAT and READOUT_STATUS retain their
+raw bytes (hex), layer and offset in the audit and follow normal resolution.
+Once a layer starts, its DATA follows the bounded buffering policy even
+while other layers are waiting. Records preceding the first common origin
+after local startup remain subject to the ordinary pre-sync audit.
+Published windows count distinct DATA packets, including empty ones,
+in `data_packets`.
 
 Sub-window tick has no role in synchronization, ownership, time projection
 or publication. The first common Trigger ID supplies each layer's origin.
@@ -219,4 +242,59 @@ builder=$!
 until test -f "$r/builder/ready.json"; do kill -0 "$builder" || exit 1; sleep 0.1; done
 python3 -B -m mosaixReplayer.mxcr_filesink send "$sender_cfg" --end-marker
 wait "$builder" && wait "$eic"
+```
+
+## Measured six-plane regression (2026-12-17 19:32:54)
+
+Read each original file from its header through Trigger 1001 inclusive.
+Advance one Trigger at a time per layer using a logical clock and zero
+grace duration, retaining the standard progress requirement and buffer
+limits. This checks record ownership without testing real-time pacing.
+The first 999 TFs published with progress, the last at EOS. Trigger 1001
+also opens an unclosed interval which is audited and never published.
+All 36 HEARTBEAT and 40,108 READOUT_STATUS observations were logged and
+all status windows resolved. No start-window conflict was reported.
+
+| Plane | Excluded DATA | First Window | DATA in = out | Pixels in = out |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 1,460,352 | 121696 | 144,000 | 6,340 |
+| 1 | 1,337,160 | 121560 | 132,000 | 745 |
+| 2 | 1,457,052 | 121421 | 144,000 | 7,480 |
+| 3 | 1,461,156 | 121763 | 144,000 | 1,369 |
+| 4 | 1,338,755 | 121705 | 132,000 | 2,065 |
+| 5 | 1,216,130 | 121613 | 120,000 | 29,270 |
+| Total | 8,270,605 | | 816,000 | 47,269 |
+
+The independent input count uses Window16 displacement from Trigger 1.
+Each layer spans 12,000 windows, well within one modulus. Require one
+packet per configured GTA per window, including empty packets. Compare
+packet and pixel counts by plane and window before projecting to MXTF,
+which carries hits only. The intermediate frames.jsonl is sender input.
+The C++ sender serializes each TF as MXTF and waits for its ZeroMQ ACK.
+EICrecon reads the 50 µs windows with validation run number 42.
+The identity GTA mapping and repository geometry are provisional.
+Reconstruction checks cover RawHit cell ID, charge and time, RecHit
+position finiteness and the association to the corresponding RawHit.
+With `MosaixSplitting:reconstructOnly=1` and `mosaix_audit:check_rec_hits=1`,
+the receiver confirmed EOS sequence 1,000 and processed 1,000 Timeslices,
+47,269 RawHits and 47,269 RecHits. The parent-only mode leaves PhysicsEvent
+unfolding disabled for this check. This does not calibrate the physical
+plane mapping or alignment.
+
+To reproduce with a new output directory and a read-only capture mount:
+
+```bash
+d=build/measured
+bash environment/run.sh cmake -S localDetEICrecon/experimental/telescope -B "$d" \
+  -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=ON \
+  -DTELESCOPE_BUILD_STREAMING_SERIALIZATION=ON -DTELESCOPE_BUILD_ZMQ_TRANSPORT=ON \
+  -DTELESCOPE_BUILD_ZMQ_EVENT_SOURCE=ON -DTELESCOPE_BUILD_MOSAIX_SPLITTING=ON
+bash environment/run.sh cmake --build "$d" -j3 --target TelescopeStreaming \
+  MosaixParentAudit MosaixSplitting MosaixMxtfSender
+r=$(mktemp -d result/measured.XXXXXX)
+docker run --rm --platform linux/amd64 -v "$PWD:/work" \
+  -v "$HOME/Downloads/MOSAIX_20261217_193254:/capture:ro" -w /work/result/.environment \
+  eicweb/eic_xl@sha256:67c914295a92396040c3051360d70786df9c1ee8458264ad0b83cd1a8ccf3d05 \
+  bash -lc 'cd /work && python3 -B -m validation.check_measured_mxtf --source /capture --build "$1" --output "$2"' \
+  testbench "$d" "$r/data"
 ```

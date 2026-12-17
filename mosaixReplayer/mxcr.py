@@ -5,6 +5,7 @@ from dataclasses import dataclass, replace
 from io import BytesIO
 import json
 from pathlib import Path
+import re
 from statistics import mean, median
 import struct
 from uuid import UUID
@@ -36,6 +37,25 @@ class Header:
     flags_raw: int
     timestamp_raw: int
     uuid_raw: bytes
+
+    @property
+    def configured_tiles(self):
+        """Return configured GTA addresses, or None if the metadata omits them."""
+        tiles = self.metadata.get('tiles')
+        if tiles is None and 'tiles' not in self.metadata:
+            return None
+        if not isinstance(tiles, list):
+            raise FormatError(FILE_HEADER.size, 'invalid tiles metadata')
+        result = []
+        for value in tiles:
+            match = re.fullmatch(r'UTA\[([01]),([012]),([01])\]', value) if isinstance(value, str) else None
+            if match is None:
+                raise FormatError(FILE_HEADER.size, 'invalid tile address in metadata')
+            gta = uta_to_gta(*(int(part) for part in match.groups()))
+            if gta in result:
+                raise FormatError(FILE_HEADER.size, 'duplicate tile address in metadata')
+            result.append(gta)
+        return tuple(result)
 
     def _acquisition_int(self, name):
         acquisition = self.metadata.get('acquisition', {})

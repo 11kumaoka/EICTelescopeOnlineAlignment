@@ -19,6 +19,7 @@ struct MosaixHit {
 struct MosaixTimeframe {
   std::uint64_t timeframeId;
   std::vector<MosaixHit> hits;
+  std::uint8_t activeLayerMask{0x3f};
 
   bool operator==(const MosaixTimeframe&) const = default;
 };
