@@ -36,7 +36,7 @@ def read(path):
     return json.loads(path.read_text())
 
 
-def send_frames(command, receiver, frames, snapshots):
+def send_frames(command, receiver, frames, snapshots, checkpoint=None):
     program = command[0].parent / 'streaming_zeromq/MosaixMxtfSender'
     with subprocess.Popen([program, command[1], '73'], stdin=subprocess.PIPE, text=True) as sender:
         try:
@@ -58,6 +58,8 @@ def send_frames(command, receiver, frames, snapshots):
                         require(events == meta['entries']['tracks_per_event'] and
                                 tracks == meta['entries']['track_chi2'], meta['file'])
                         print(f"Before EOS: {meta['file']} TF={count} events={events:g} tracks={tracks:g}")
+                    if checkpoint:
+                        checkpoint(count)
             print(f'EOS {len(frames)}', file=sender.stdin, flush=True)
             sender.stdin.close()
             require(sender.wait(timeout=60) == 0, 'MXTF sender failed')
@@ -66,7 +68,7 @@ def send_frames(command, receiver, frames, snapshots):
                 sender.kill()
 
 
-def sample(root, build, provider, kind, workers, monitor, frames=None, aligned=True):
+def sample(root, build, provider, kind, workers, monitor, frames=None, aligned=True, checkpoint=None):
     snapshots = root / f'snapshots-{workers}'
     params = ['-PMosaixMonitoring:trackEnabled=1', '-PMosaixMonitoring:snapshotEnabled=1',
               '-PMosaixMonitoring:snapshotIntervalSeconds=0.15',
@@ -77,7 +79,7 @@ def sample(root, build, provider, kind, workers, monitor, frames=None, aligned=T
                    for key, value in [('Bins', 161), ('Min', -20.125), ('Max', 20.125)]]
 
     def send(command, receiver):
-        send_frames(command, receiver, frames, snapshots if monitor else None)
+        send_frames(command, receiver, frames, snapshots if monitor else None, checkpoint)
 
     if not monitor:
         params = []

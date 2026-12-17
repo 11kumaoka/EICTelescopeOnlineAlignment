@@ -280,7 +280,7 @@ uploads or remote resources are enabled.
 The browser fetches an uncached index and downloads each new ROOT file
 in a single GET. JSROOT reads the complete ArrayBuffer locally. This
 avoids range requests racing retention. The client checks the embedded
-metadata and each histogram's entries, then swaps all 18 staged plots and
+metadata and each histogram's entries, then swaps all 18 or 35 staged plots and
 the header together. It schedules the next poll after completion. A
 missing ROOT file triggers one immediate index retry. Errors leave the
 previous display intact. New histogram views can be registered in
@@ -514,3 +514,62 @@ Chrome で 4層・6層の Hit 表示と、混在 Snapshot の 18 項目を確認
 [Track 分布](mosaix-track-monitoring/tracks.png) は
 `check/six/mxtf-4-on/monitoring.root` から生成した。
 検証では residual の範囲を ±20.125 μm（161 ビン）に設定した。
+
+## Step 3b — Tracks 画面
+
+Step 2b と同じローカル JSROOT とサーバーを使う。Step 3a で生成した
+6 層シミュレーションの例を示す。実測 4 層の場合は six を measured に変える。
+
+```sh
+python3 visualization/mosaix/server.py \
+  --snapshots result/step3a/check/six/snapshots-4 --port 8080
+```
+
+[Dashboard](http://127.0.0.1:8080/) の **Tracks** タブを開く。
+X・Y の Biased Residual は μm 単位。下段に χ²、χ²/NDF、NDF、
+Track ごとの Measurement 数、PhysicsEvent ごとの Track 数を表示する。
+各図の右上から詳細を開き、ドラッグで拡大できる。詳細表示中は更新を保留する。
+
+Histogram と統計は Snapshot 内の全 Run・全 Alignment version の累積値。
+`latest.json` の `track_summary` で各群の count、sum、sum_squares を
+それぞれ合算し、平均と母標準偏差を求める。標準偏差は
+`sqrt(max(0, sum_squares/count - mean²))`。χ²/NDF の平均は NDF が正の
+Track のみが対象。ヒストグラムの範囲外も含めるため、通常の ROOT の
+GetMean、GetStdDev と異なる場合がある。表示は小数 4 桁。
+
+- Hit のみの 18 Histogram では Track monitoring disabled と表示する。
+- Track 有効時は 0 Track の PhysicsEvent も数える。未使用層は Inactive、
+  使用層で測定点がない場合は No residuals、計算できない平均・標準偏差は N/A。
+- 35 個の名前と Entries、ROOT 内のメタデータと latest.json、Track 集計件数を
+  確認後に全タブを切り替える。失敗時は最後の成功画面を保持する。
+
+### Chrome での再検証
+
+Step 2b の Playwright、Step 3a の build と aligned provider を使用する。
+第 1 引数は実測を含む Step 3a の検証出力、第 2 引数は既存の Hit 専用
+Snapshot ディレクトリ。出力先は新規作成する。
+
+```sh
+r=$(mktemp -d result/track-web.XXXXXX)
+NODE_PATH="$PWD/external/dashboard-test/node_modules" \
+  node validation/check_track_dashboard.cjs result/step3a/check \
+  result/step3a/snapshot-check/live-4/snapshots "$d/build" "$provider" \
+  "$r/browser" >"$r/browser.log" 2>&1
+```
+
+固定 Docker で 4 worker の MXTF 再生を行う。2 TF で一時停止し、
+96 TF で最後の Histogram の読み取りを 1 回だけ失敗させる。
+前の画面の保持と次回ポーリングでの自動復帰を確認し、EOS を送信する。
+終了後はページを再読込して PyROOT と latest.json を照合する。
+
+2026-12-18 の結果
+
+| Chrome 表示 | PhysicsEvents | Resolved tracks | 平均 χ²/NDF | X / Y 件数 |
+|---|---:|---:|---:|---:|
+| [6 層](mosaix-dashboard/tracks-six.png) | 192 | 168 | 1.7195 | 917 / 917 |
+| [実測 4 層](mosaix-dashboard/tracks-measured.png) | 13 | 0 | N/A | 0 / 0 |
+
+6 層で X 11 件、Y 5 件が範囲外。全層で非ビン化統計を照合し、
+範囲外がない分布は PyROOT の平均・標準偏差とも比較した。
+
+[Chrome・PyROOT・回帰検証ログ抜粋](mosaix-dashboard/step3b-validation.txt)
