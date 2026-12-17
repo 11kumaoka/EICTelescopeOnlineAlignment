@@ -27,6 +27,24 @@ def _keys(config, required, optional=()):
         raise ValueError(f'Invalid or unsupported configuration keys (required: {sorted(required)})')
 
 
+def _multiplicity_weights(probabilities):
+    if not isinstance(probabilities, dict) or not probabilities:
+        raise ValueError('probabilities must be a nonempty object')
+    weighted = []
+    for key, probability in probabilities.items():
+        if (not isinstance(key, str) or not key.isascii() or not key.isdecimal()
+                or (len(key) > 1 and key.startswith('0'))):
+            raise ValueError('Probability keys must be canonical nonnegative decimal counts')
+        count = checked_integer(int(key), 'u64')
+        if type(probability) not in (int, float) or not 0 <= probability <= 1:
+            raise ValueError('Each multiplicity probability must be a finite number in [0, 1]')
+        weighted.append((count, probability))
+    if not math.isclose(math.fsum(weight for _, weight in weighted), 1.,
+                        rel_tol=0., abs_tol=1e-12):
+        raise ValueError('Multiplicity probabilities must sum to 1')
+    return sorted(weighted)
+
+
 def load_config(config):
     _keys(config, ('schema', 'tf_duration_ps', 'tf_count', 'arrival'),
           ('run_duration_ps', 'allow_reuse'))
@@ -63,8 +81,16 @@ def load_config(config):
         if type(rate) not in (float, int) or not math.isfinite(rate) or rate < 0 or (rate and rate / 1e12 == 0):
             raise ValueError('Arrival rate must be a finite nonnegative rate in incident particles/s')
         checked_integer(arrival['seed'], 'u64')
+    elif model == 'fixed_multiplicity':
+        _keys(arrival, ('model', 'particles_per_tf', 'seed'))
+        checked_integer(arrival['particles_per_tf'], 'u64')
+        checked_integer(arrival['seed'], 'u64')
+    elif model == 'multiplicity_distribution':
+        _keys(arrival, ('model', 'probabilities', 'seed'))
+        _multiplicity_weights(arrival['probabilities'])
+        checked_integer(arrival['seed'], 'u64')
     else:
-        raise ValueError('Supported arrival models are explicit and poisson')
+        raise ValueError('Supported arrival models are explicit, poisson, fixed_multiplicity and multiplicity_distribution')
     return duration, count, stop
 
 
@@ -72,7 +98,9 @@ def schedule(config, stop):
     arrival = config['arrival']
     if arrival['model'] == 'explicit':
         yield from zip(arrival['times_ps'], arrival.get('entries', range(len(arrival['times_ps']))))
-    elif arrival['rate_hz']:
+    elif arrival['model'] == 'poisson':
+        if not arrival['rate_hz']:
+            return
         rng = random.Random(arrival['seed'])
         time = Fraction(0)
         index = 0
@@ -86,6 +114,20 @@ def schedule(config, stop):
                 return
             yield checked_integer(stamp), index
             index += 1
+
+    else:
+        rng = random.Random(arrival['seed'])
+        duration = config['tf_duration_ps']
+        entry = 0
+        if arrival['model'] == 'multiplicity_distribution':
+            counts, weights = zip(*_multiplicity_weights(arrival['probabilities']))
+        for start in range(0, stop, duration):
+            count = (rng.choices(counts, weights=weights)[0]
+                     if arrival['model'] == 'multiplicity_distribution' else arrival['particles_per_tf'])
+            # Sample integer picoseconds directly to preserve the half-open boundary.
+            for offset in sorted(rng.randrange(duration) for _ in range(count)):
+                yield start + offset, entry
+                entry += 1
 
 
 def compose(config, event_at, event_count, collections, ledger, counters):

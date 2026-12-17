@@ -1,0 +1,11 @@
+{
+  "schema": "simulation-timeframe-arrival-v1",
+  "tf_duration_ps": 1000000000,
+  "tf_count": 5,
+  "allow_reuse": false,
+  "arrival": {
+    "model": "fixed_multiplicity",
+    "particles_per_tf": 2,
+    "seed": 12345
+  }
+}

@@ -71,6 +71,35 @@ python3 -B -m mosaixReplayer.mxcr_sync "$r/export" "$r/sync"
 ' integration "$r"
 ```
 
+### 入射粒子数を指定して実行する
+
+上の Composer コマンドの `--config "$r/arrival.json"` を次のいずれかに差し替える。
+各設定例は 1 ms × 5 TF で、32イベントの輸送 ROOT をそのまま利用できる。
+新しい出力名を使えば、生成・輸送の結果を再利用して Composer から実行できる。
+
+- 固定 2 粒子/TF。[`simulation/config/mosaix_timeframe_fixed_multiplicity.json`](../simulation/config/mosaix_timeframe_fixed_multiplicity.json)
+- 0・1・2・3 粒子/TF を確率 0.1・0.5・0.3・0.1 で選ぶ。[`simulation/config/mosaix_timeframe_multiplicity_distribution.json`](../simulation/config/mosaix_timeframe_multiplicity_distribution.json)
+
+`composer/arrival_ledger.jsonl` の `kind: "arrival"` を `owner_tf` ごとに集計すると
+実際の入射数を確認できる。TF 内の Hit 数には、前の TF の入射に由来する Hit も含まれる。
+設定の検証と `allow_reuse` の詳細は [到着モデル](SIMULATION_TIMEFRAMES.md#到着モデル) を参照。
+
+検証では、固定モデルで 0、1、2、5、10、100 粒子/TF を確認した。
+分布モデルの 40,000 TF（seed 12345）では、0〜3 粒子の TF 数が順に
+4,016、20,189、11,781、4,014 だった。期待値 4,000、20,000、12,000、4,000
+に対する Pearson の統計量は 5.896（自由度 3）。粒子数と TF 内時刻の10区間の
+各度数はテストの許容幅（期待値から5標準偏差）内だった。
+
+固定 Docker で新規生成した KEK ビームの32イベントを使い、両設定例で
+Composer → Readout Response → 6層 MXCR → ROOT 照合 → 同期変換を実行した。
+5 TF の入射数は固定モデルで `[2, 2, 2, 2, 2]`、分布モデルで
+`[1, 2, 2, 1, 1]`。両ケースで 24 ピクセルと空 window が ROOT と MXCR で一致した。
+ローカルの実行結果は `result/mosaix_arrival_multiplicity_20261216_01/` にある。
+既存の全 validation 324 件、Geometry 12 件、Replayer 68 件も通過した。
+全 validation では固定イメージに対応する既存の Mille/Pede インストールのコピーを
+`MILLEPEDE_PREFIX` で指定した。回帰ログは
+`result/mosaix_arrival_multiplicity_regression_20261216_01/` にある。
+
 Run the existing replay validation after building the FileSink image described
 in the MXCR guide. The chosen loopback ports are scoped to the containers'
 shared network namespace.

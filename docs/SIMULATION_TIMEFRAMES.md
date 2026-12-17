@@ -52,7 +52,30 @@ bash environment/run.sh python3 -B -m validation.check_simulation_timeframes \
 
 `sim_timeframes.root` と、全到着・除外理由を含む `arrival_ledger.jsonl` を保存する。既定の検証設定は 1 ms × 5 TF で、同じ ROOT entry 0 を 1 ms の前後に再注入し、境界条件を検証する。
 
-Poisson を使う場合は設定コピーの `arrival` を `{"model":"poisson","rate_hz":1800,"seed":456}` に変え、`allow_reuse` を `false` にする。rate は入射率。枯渇時は理由を台帳に残して停止する。通常の入力割当は ROOT entry の昇順。再注入を許可した明示設定では `entries` で選択でき、省略時は不足分を循環する。設定と出力のパスを新しく取れば Composer から再開できる。
+### 到着モデル
+
+`--config` に渡す JSON の `arrival` で選択する。設定と出力のパスを新しく取れば Composer から再開できる。
+
+| モデル | `arrival` の設定 | 動作 |
+| --- | --- | --- |
+| `explicit` | 昇順の `times_ps`、任意の `entries` | 指定時刻に入射。同時刻は設定順 |
+| `poisson` | `rate_hz`、`seed` | 入射率に従い、ラン全体に Poisson 到着を生成 |
+| `fixed_multiplicity` | `particles_per_tf`、`seed` | 各 TF に指定個数を入射。0 も有効 |
+| `multiplicity_distribution` | `probabilities`、`seed` | 各 TF で粒子数を独立に抽選 |
+
+粒子数指定の2モデルでは、各粒子の時刻を TF の半開区間
+`[start_ps, end_ps)` の整数ピコ秒に一様に割り当ててから、TF 内で時刻順に並べる。
+同時刻は有効。同じ設定と seed から同じ到着列を再生成できる。
+分布のキーは先頭ゼロを付けない非負整数の文字列、値は 0〜1 の有限数値とする。
+確率の合計は 1（絶対許容差 `1e-12`）にする。省略した粒子数の確率は 0。
+
+ROOT entry は通常、到着順に 0 から割り当てる。`allow_reuse: false` では入力が
+枯渇すると理由を台帳に記録して停止し、`true` では入力を循環する。
+`explicit` で `allow_reuse: true` のときは `entries` で明示選択できる。
+粒子の入射数は Hit 数と別に数える。入射が 0 の TF も出力し、前の TF から
+到達した Hit はその真時刻の TF に収録する。必要な MCParticle と関連も保持する。
+
+MOSAIX での実行例は [Beamtest 統合手順](MOSAIX_BEAMTEST_REPLAYER.md) を参照。
 
 ## D. 仮定 Readout と観測 export
 

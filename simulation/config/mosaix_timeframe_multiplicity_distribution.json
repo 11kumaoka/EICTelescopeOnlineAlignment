@@ -1,0 +1,16 @@
+{
+  "schema": "simulation-timeframe-arrival-v1",
+  "tf_duration_ps": 1000000000,
+  "tf_count": 5,
+  "allow_reuse": false,
+  "arrival": {
+    "model": "multiplicity_distribution",
+    "probabilities": {
+      "0": 0.1,
+      "1": 0.5,
+      "2": 0.3,
+      "3": 0.1
+    },
+    "seed": 12345
+  }
+}

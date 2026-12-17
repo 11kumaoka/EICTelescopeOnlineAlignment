@@ -74,6 +74,87 @@ class ComposerTests(unittest.TestCase):
         config['arrival']['seed'] += 1
         self.assertNotEqual(first, list(schedule(config, stop)))
 
+    def test_fixed_multiplicity_counts_bounds_and_repeatability(self):
+        for n in (0, 1, 2, 5, 10, 100):
+            with self.subTest(n=n):
+                config = arrival_config([])
+                config['arrival'] = dict(model='fixed_multiplicity', particles_per_tf=n, seed=12345)
+                duration, frames, stop = load_config(config)
+                observed = list(schedule(config, stop))
+                self.assertEqual(observed, list(schedule(config, stop)))
+                times = [stamp for stamp, _ in observed]
+                self.assertEqual(times, sorted(times))
+                self.assertTrue(all(0 <= stamp < stop for stamp in times))
+                counts = Counter(stamp // duration for stamp in times)
+                self.assertEqual([counts[i] for i in range(frames)], [n] * frames)
+                self.assertEqual([entry for _, entry in observed], list(range(n * frames)))
+
+    def test_distribution_and_uniform_arrival_statistics(self):
+        config = arrival_config([])
+        probabilities = {'0': .1, '1': .5, '2': .3, '3': .1, '4': 0}
+        config.update(tf_count=40_000, arrival=dict(model='multiplicity_distribution',
+                                                     probabilities=probabilities, seed=12345))
+        duration, frames, stop = load_config(config)
+        observed = list(schedule(config, stop))
+        config['arrival']['probabilities'] = dict(reversed(list(probabilities.items())))
+        self.assertEqual(observed, list(schedule(config, stop)))
+        arrivals_by_frame = Counter(stamp // duration for stamp, _ in observed)
+        multiplicities = Counter(arrivals_by_frame.values())
+        multiplicities[0] = frames - len(arrivals_by_frame)
+        for count, probability in probabilities.items():
+            limit = 5 * (frames * probability * (1 - probability)) ** .5
+            self.assertLessEqual(abs(multiplicities[int(count)] - frames * probability), limit)
+        offsets = Counter((stamp % duration) // 100 for stamp, _ in observed)
+        for bucket in range(10):
+            self.assertLess(abs(offsets[bucket] - len(observed) / 10), 5 * (len(observed) * .09) ** .5)
+
+    def test_invalid_multiplicity_settings(self):
+        fixed = dict(model='fixed_multiplicity', particles_per_tf=2, seed=0)
+        random_count = dict(model='multiplicity_distribution', probabilities={'0': 1}, seed=0)
+        invalid = [fixed | {'particles_per_tf': n} for n in (-1, True, 2.0, 2**64)]
+        invalid += [fixed | {'seed': -1}, fixed | {'entries': [0]}]
+        invalid += [random_count | {'probabilities': probs} for probs in (
+            {}, [], {0: 1}, {'01': 1}, {'-1': 1}, {'١': 1}, {str(2**64): 1},
+            {'0': True}, {'0': -0.1, '1': 1.1}, {'1': float('nan')}, {'1': float('inf')},
+            {'0': .4, '1': .5}, {'0': .6, '1': .5}, {'0': 0})]
+        for arrival in invalid:
+            with self.subTest(arrival=arrival), self.assertRaises(ValueError):
+                load_config(arrival_config([]) | {'arrival': arrival})
+
+    def test_multiplicity_compose_reuse_truth_and_empty_frames(self):
+        for arrival in (dict(model='fixed_multiplicity', particles_per_tf=2, seed=12345),
+                        dict(model='multiplicity_distribution', probabilities={'2': 1}, seed=12345)):
+            config = arrival_config([]) | {'arrival': arrival}
+
+            def event_at(entry):
+                particles = [{'time_ns': 0., 'parents': [], 'daughters': [1]},
+                             {'time_ns': .01, 'parents': [0], 'daughters': []}]
+                return particles, {'First': [{'time_ns': 1., 'mc': 1}]}
+
+            with self.subTest(model=arrival['model']):
+                with self.assertRaisesRegex(ValueError, 'source exhausted'):
+                    list(compose(config, event_at, 1, ['First'], lambda row: None, Counter()))
+                config['allow_reuse'] = True
+                frames = list(compose(config, event_at, 1, ['First'], lambda row: None, Counter()))
+                self.assertEqual(len(frames), 6)
+                self.assertEqual([len(frame['arrivals']) for frame in frames], [2] * 6)
+                self.assertEqual([len(frame['hits']['First']) for frame in frames], [0, 2, 2, 2, 2, 2])
+                for frame in frames:
+                    self.assertTrue(all(row['entry'] == 0 for row in frame['arrivals']))
+                    for hit in frame['hits']['First']:
+                        child = frame['particles'][hit['mc']]
+                        parent = frame['particles'][child['parents'][0]]
+                        self.assertEqual(hit['injection'], child['injection'])
+                        self.assertEqual(child['injection'], parent['injection'])
+                        self.assertEqual(hit['truth_ps'], parent['truth_ps'] + 1000)
+                        self.assertTrue(parent['duplicate'])
+        config = arrival_config([]) | {'arrival': dict(model='fixed_multiplicity', particles_per_tf=0, seed=0)}
+        counters = Counter()
+        frames = list(compose(config, event_at, 0, ['First'], lambda row: None, counters))
+        self.assertEqual(len(frames), 6)
+        self.assertTrue(all(not any((f['arrivals'], f['particles'], f['hits']['First'])) for f in frames))
+        self.assertEqual(counters['empty_tfs'], 6)
+
     def test_schema_range_and_half_even_quantization(self):
         for changes in ({'tf_duration_ps': INT64_MAX}, {'run_duration_ps': 1}, {'background': False},
                         {'arrival': {'model': 'spill'}}, {'allow_reuse': 1}):
