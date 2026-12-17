@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from calibration.alignment.mille import profile, records
+from calibration.alignment.mosaix import LABELS
 from calibration.alignment.versioned_pede import run_pede
 from calibration.reconstruction.operations import environment
 from geometry.mosaix import Geometry, decode, encode, load_config
@@ -24,8 +25,6 @@ CASES = {
     'z': {2: (0, -3)},
     'combined': {1: (2, -3), 2: (-3, 2), 3: (4, -2), 4: (-2, 3)},
 }
-LABELS = {800000 + 100*layer + i: (layer, axis)
-          for layer in range(1, 5) for i, axis in enumerate('YZ', 2)}
 
 
 def frame(index, hits):
@@ -49,12 +48,16 @@ def frame(index, hits):
                            publication=dict(reason='grace', pending_layers=[])))
 
 
-def reconstruction_geometry(offsets, output):
+def reconstruction_config(offsets):
     config = load_config()
     config['updates'] = [{str(layer): dict(translation_mm=[0, y/1000, z/1000],
                                           rotation_vector_rad=[0, 0, 0])
                           for layer, (y, z) in offsets.items()}]
-    reco = Geometry(config, pose='corrected')
+    return config
+
+
+def reconstruction_geometry(offsets, output):
+    reco = Geometry(reconstruction_config(offsets), pose='corrected')
     truth = Geometry()
     for layer in range(6):
         for tile in range(12):
