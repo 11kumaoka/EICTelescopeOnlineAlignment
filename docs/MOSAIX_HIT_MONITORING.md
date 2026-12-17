@@ -434,3 +434,83 @@ L1 の 497 TF、L4 の 172 TF には RawHit がない。MXTF の coverage は全
 unknown となり、timeframes の分類は重複する。ピークが 10 以上のマップは
 対数カラーと最大ビン内容を表示する。ビンは複数 Pixel を含み得る。
 Geometry と GTA-to-tile の対応は暫定のまま使用する。
+
+## Step 3a — Resolved Track の集計
+
+ACTS 用の Geometry と Tracking を設定した ETFB または MXTF の EICrecon
+コマンドで、次のプラグインと引数を使用する。実測 Hit 専用設定の
+`reconstructOnly=1` は外す。Track audit は不要。
+`trackEnabled` は既定で無効。周期保存が不要なら snapshot 関連の引数は省略できる。
+
+```sh
+-Pplugins_to_ignore=default -Pplugins=log,TelescopeStreaming,dd4hep,evaluator,acts,algorithms_init,beam,MosaixSplitting,MosaixTracking,MosaixMonitoring \
+-Pmosaix_seed_tracks=1 -PMosaixMonitoring:trackEnabled=1 \
+-PMosaixMonitoring:snapshotEnabled=1 -PMosaixMonitoring:snapshotIntervalSeconds=2 \
+-PMosaixMonitoring:snapshotDirectory=monitoring
+```
+
+PhysicsEvent ごとに Ambiguity Solver 後の MosaixResolvedActsTracks と
+MosaixResolvedActsStates を走査する。Measurement 状態の SourceLink から
+MosaixMeasurements を引き、surface と MosaixRecHits への relation を検査する。
+対象 Hit を含む smoothed state を、そのイベントの TelescopeAlignment で
+global 座標に変換する。未割り当て時は nominal geometry を使う。
+Biased residual は X が global Y、Y が global Z で、いずれも
+(Hit − Track) を μm で記録する。
+
+各設定名に `Bins`、`Min`、`Max` を付ける。例として
+`-PMosaixMonitoring:residualXBins=200` は全層の X に適用される。
+
+| TH1D 名（N は 0〜5） | MosaixMonitoring 設定名 | 既定ビン数 | 下限 | 上限 |
+|---|---|---:|---:|---:|
+| residual_x_lN | residualX | 400 | -100 | 100 |
+| residual_y_lN | residualY | 400 | -100 | 100 |
+| track_chi2 | trackChi2 | 200 | 0 | 100 |
+| track_chi2_ndf | trackChi2Ndf | 200 | 0 | 10 |
+| track_ndf | trackNdf | 31 | -0.5 | 30.5 |
+| track_measurements | trackMeasurements | 11 | -0.5 | 10.5 |
+| tracks_per_event | tracksPerEvent | 21 | -0.5 | 20.5 |
+
+最終 monitoring.root の TObjString `track_summary` と、Snapshot の
+`snapshot_metadata` および latest.json 内の `track_summary` には
+Run number、Alignment version の順で集計を保存する。キーは文字列で、
+未割り当ては `unassigned`、初期 version は `0`。
+各組に events（0 Track も含む）、tracks、invalid_ndf（NDF ≤ 0）、
+chi2_ndf（NDF > 0 のみ）、residual_x_um、residual_y_um（層順の配列）を持つ。
+後者 3 量の統計は count、sum、sum_squares。範囲外の値も含む。
+親 TF と子イベントは別々に集計されるため、処理中は子が先に反映され得る。
+同じ TF 数でも Track 更新を保存し、EOS で最終状態を出力する。
+
+### 固定 Docker での再検証
+
+上記 Step 1.5 と同じ build ディレクトリと aligned provider を使用する。
+実測も含める場合は prepare 済みの `--measured path/to/frames.jsonl` を追加する。
+
+```sh
+bash environment/run.sh cmake --build "$d/build" -j3
+bash environment/run.sh ctest --test-dir "$d/build" --output-on-failure
+r=$(mktemp -d result/track-monitor.XXXXXX)
+bash environment/run.sh python3 -Bu -m validation.check_mosaix_track_monitoring \
+  --build "$d/build" --aligned-provider "$provider" --output "$r/check"
+```
+
+2026-12-18 の検証では各入力で 1 / 4 worker、Monitoring OFF / ON の
+再構成結果が一致した。ON では最終 Snapshot と EOS 出力、worker 間で
+全 35 Histogram のビンが一致した。CTest は 12 件合格。
+
+| 入力 | TF | PhysicsEvent | Resolved Track |
+|---|---:|---:|---:|
+| MXTF 6層シミュレーション | 96 | 192 | 168 |
+| ETFB | 5 | 5 | 4 |
+| MXTF 未割り当て | 8 | 16 | 13 |
+| MXTF 実測 L0/L1/L2/L4 | 1000 | 13 | 0 |
+
+6層では Run 42 の version 0 に 3 本、version 1 に 165 本。
+両軸各 917 件の residual を、タイルの向きと単位を変換した ACTS audit と照合した。
+EOS 前に 2 TF と 96 TF で ROOT を読み戻した。実測では 0 Track の
+13 イベントを確認したため、残差の検証はシミュレーションに限る。
+Chrome で 4層・6層の Hit 表示と、混在 Snapshot の 18 項目を確認した。
+
+[層別 residual](mosaix-track-monitoring/residuals.png) と
+[Track 分布](mosaix-track-monitoring/tracks.png) は
+`check/six/mxtf-4-on/monitoring.root` から生成した。
+検証では residual の範囲を ±20.125 μm（161 ビン）に設定した。

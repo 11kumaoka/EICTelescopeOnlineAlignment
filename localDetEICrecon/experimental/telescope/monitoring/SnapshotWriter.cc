@@ -58,6 +58,8 @@ void publish(const fs::path& directory, const fs::path& target, const Snapshot& 
                 {"captured_unix_ms", millis}, {"run_id", cfg.runId},
                 {"timeframes", data.timeframes}, {"reference_layer", reference},
                 {"active_layer_mask", data.activeLayerMask}, {"alignment_versions", data.versions}};
+  if (data.tracks) metadata["track_summary"] = *data.tracks;
+  metadata["run_numbers"] = Json::object();
   for (const auto& [run, count] : data.runs)
     metadata["run_numbers"][std::to_string(run)] = count;
   if (cfg.runId.empty() && data.runs.size() == 1)
@@ -110,7 +112,7 @@ void run(std::stop_token stop, SnapshotConfig cfg, unsigned reference, Capture c
   std::condition_variable_any timer;
   std::mutex waitMutex;
   std::unique_lock waitLock(waitMutex);
-  std::uint64_t lastCount = 0;
+  std::uint64_t lastRevision = 0;
   std::uint64_t id = 0;
   fs::path current;
   std::deque<std::pair<Clock::time_point, fs::path>> retired;
@@ -118,7 +120,7 @@ void run(std::stop_token stop, SnapshotConfig cfg, unsigned reference, Capture c
     timer.wait_for(waitLock, stop, Seconds(cfg.intervalSeconds), [] { return false; });
     const bool final = stop.stop_requested();
     try {
-      auto data = capture(lastCount);
+      auto data = capture(lastRevision);
       if (!data.histograms.empty()) {
         if (!id) id = highestId(directory);
         if (id == std::numeric_limits<std::uint64_t>::max())
@@ -127,7 +129,7 @@ void run(std::stop_token stop, SnapshotConfig cfg, unsigned reference, Capture c
         name << "snapshot_" << std::setfill('0') << std::setw(6) << ++id << ".root";
         auto target = directory / name.str();
         publish(directory, target, data, cfg, reference, id);
-        lastCount = data.timeframes;
+        lastRevision = data.revision;
         if (!current.empty()) retired.emplace_back(Clock::now(), std::move(current));
         current = std::move(target);
       }

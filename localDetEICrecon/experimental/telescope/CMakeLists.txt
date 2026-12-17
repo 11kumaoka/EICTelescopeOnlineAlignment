@@ -77,14 +77,22 @@ if(TELESCOPE_BUILD_MOSAIX_MONITORING)
   find_package(ROOT CONFIG REQUIRED COMPONENTS Hist RIO)
   find_package(EDM4HEP CONFIG REQUIRED)
   find_package(Threads REQUIRED)
-  add_library(MosaixMonitoring SHARED monitoring/MosaixMonitoring.cc monitoring/SnapshotWriter.cc)
+  add_library(MosaixMonitoring SHARED monitoring/MosaixMonitoring.cc monitoring/SnapshotWriter.cc
+    monitoring/TrackMonitoring.cc)
   set_target_properties(MosaixMonitoring PROPERTIES PREFIX "")
-  target_include_directories(MosaixMonitoring PRIVATE
+  target_include_directories(MosaixMonitoring PRIVATE ${EICRECON_INCLUDE_DIR}
     ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/serialization/include)
   target_compile_definitions(MosaixMonitoring PRIVATE USE_MODERN_PODIO_GLUE=1)
   target_link_libraries(MosaixMonitoring PRIVATE ROOT::Hist ROOT::RIO
-    Threads::Threads nlohmann_json::nlohmann_json
+    Threads::Threads nlohmann_json::nlohmann_json ${ACTS_EXAMPLES_FRAMEWORK}
+    EICrecon::algorithms_tracking_library algorithms::core spdlog::spdlog DD4hep::DDCore DD4hep::DDRec
     JANA::jana2_shared_lib EDM4EIC::edm4eic EDM4HEP::edm4hep Acts::Core Acts::PluginDD4hep)
+  if(BUILD_TESTING)
+    add_executable(MosaixTrackSnapshotTest tools/MosaixTrackSnapshotTest.cc monitoring/SnapshotWriter.cc)
+    target_link_libraries(MosaixTrackSnapshotTest PRIVATE ROOT::Hist ROOT::RIO
+      Threads::Threads nlohmann_json::nlohmann_json)
+    add_test(NAME MosaixTrackSnapshotTest COMMAND MosaixTrackSnapshotTest)
+  endif()
 endif()
 
 option(TELESCOPE_BUILD_STREAMING_SERIALIZATION
