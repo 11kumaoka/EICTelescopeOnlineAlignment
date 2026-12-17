@@ -41,11 +41,26 @@ public:
        metadata.at("physicsEventNumber").get<uint64_t>()!=event->GetEventNumber() ||
        metadata.at("tfID").get<uint64_t>()!=event->GetParentNumber(JEventLevel::Timeslice))
       throw std::runtime_error("MOSAIX child identity/collection mismatch");
+    const auto& parent = event->GetParent(JEventLevel::Timeslice);
+    const auto* parentRaw = parent.GetCollection<edm4eic::RawTrackerHit>("MosaixRawHits");
+    const auto* parentRec = parent.GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
+    if (parentRaw->size() != parentRec->size())
+      throw std::runtime_error("MOSAIX parent RawHit/RecHit count mismatch");
+    auto rawRecords = nlohmann::json::array();
     std::set<unsigned> layers,commonLayers;
     const auto common=metadata.at("commonHitIds").get<std::set<size_t>>();
     auto records=nlohmann::json::array();
     for(size_t i=0;i<rec->size();++i) {
       const auto hit=rec->at(i);
+      const auto source = raw->at(i);
+      const auto original = parentRaw->at(hits.at(i).at("parentRawHitIndex").get<size_t>());
+      const auto reconstructed = parentRec->at(hits.at(i).at("parentRecHitIndex").get<size_t>());
+      if (original.getCellID() != source.getCellID() || original.getCharge() != source.getCharge() ||
+          original.getTimeStamp() != source.getTimeStamp() || source.getCellID() != hit.getCellID() ||
+          reconstructed.getRawHit().getObjectID() != original.getObjectID() ||
+          reconstructed.getPosition() != hit.getPosition())
+        throw std::runtime_error("MOSAIX parent/child hit mismatch");
+      rawRecords.push_back({source.getCellID(), source.getCharge(), source.getTimeStamp()});
       const auto relation=hit.getRawHit();
       if(!relation.isAvailable() ||
          relation.getObjectID().collectionID!=raw->at(i).getObjectID().collectionID ||
@@ -60,6 +75,7 @@ public:
     }
     if(layers.size()<3 || commonLayers.size()<3 || layers.size()!=metadata.at("nLayers").get<size_t>())
       throw std::runtime_error("MOSAIX child has fewer than 3 required distinct layers");
+    metadata["rawHits"]=std::move(rawRecords);
     metadata["recHits"]=std::move(records);
     if (checkSeeds) {
       const auto* seeds = event->GetCollection<edm4eic::TrackSeed>("MosaixSeeds");

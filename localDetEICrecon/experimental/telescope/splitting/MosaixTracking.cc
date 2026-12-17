@@ -3,6 +3,7 @@
 #include "../factories/tracking/TrackerMeasurementFromHits_factory.h"
 
 #include <Acts/EventData/ProxyAccessor.hpp>
+#include <ActsExamples/EventData/IndexSourceLink.hpp>
 #include <JANA/JApplication.h>
 #include <JANA/JEventProcessor.h>
 #include <extensions/jana/JOmniFactoryGeneratorT.h>
@@ -27,8 +28,26 @@ class MosaixTrackAudit final : public JEventProcessor {
     auto records = nlohmann::json::array();
     const Acts::ProxyAccessorBase<unsigned int, true> seedNumber("seed");
     for (const auto track : container) {
+      auto residuals = nlohmann::json::array();
+      for (const auto state : track.trackStatesReversed()) {
+        if (!state.typeFlags().isMeasurement()) continue;
+        if (!state.hasSmoothed() || !state.hasUncalibratedSourceLink() || state.calibratedSize() != 2)
+          throw std::runtime_error("Incomplete MOSAIX ACTS measurement state");
+        const auto link = state.getUncalibratedSourceLink().get<ActsExamples::IndexSourceLink>();
+        // Biased local residual: the smoothed fit includes this measurement.
+        const Acts::Vector2 residual = state.calibrated<2>() -
+            state.projectorSubspaceHelper<2>().projector() * state.smoothed();
+        residuals.push_back({{"measurement", link.index()},
+                             {"surface", state.referenceSurface().geometryId().value()},
+                             {"residualMM", {residual[0], residual[1]}}});
+      }
+      const auto p = track.parameters();
       records.push_back({{"measurements", track.nMeasurements()}, {"seed", seedNumber(track)},
-                         {"outliers", track.nOutliers()}, {"chi2", track.chi2()}});
+                         {"outliers", track.nOutliers()}, {"chi2", track.chi2()},
+                         {"boundParameters", {p[Acts::eBoundLoc0], p[Acts::eBoundLoc1],
+                                              p[Acts::eBoundPhi], p[Acts::eBoundTheta],
+                                              p[Acts::eBoundQOverP], p[Acts::eBoundTime]}},
+                         {"states", std::move(residuals)}});
     }
     return records;
   }
@@ -48,7 +67,12 @@ public:
       const auto* context = event->GetSingle<telescope::EventAlignmentContext>("TelescopeAlignment");
       const auto* snapshot =
           context->geometry.maybeGet<telescope::GeometryAlignmentService::SnapshotPtr>();
-      if (!snapshot || !*snapshot || (*snapshot)->version != context->version ||
+      const auto& parent = event->GetParent(JEventLevel::Timeslice);
+      const auto* assignment = parent.GetSingle<telescope::GeometryAlignmentService::Assignment>(
+          telescope::kMosaixAlignmentAssignment);
+      if (!assignment || assignment->sequence != context->sequence ||
+          !snapshot || !*snapshot || *snapshot != assignment->snapshot ||
+          (*snapshot)->version != context->version ||
           metadata.at("alignmentVersion") != context->version ||
           metadata.at("inputSequence") != context->sequence)
         throw std::runtime_error("MOSAIX tracking did not receive the parent alignment context");

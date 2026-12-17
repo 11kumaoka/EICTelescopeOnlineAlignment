@@ -315,3 +315,53 @@ The rate covers paced MXCR reception through EICrecon exit, including
 the audit, and measures the unfolding path. The samples establish an
 initial baseline for this geometry and replay profile. The dense sample
 has two children without a unique primary match.
+
+## Direct MXTF versus ETFB through ACTS (Step 6-6a)
+
+Use the fixed EIC runtime and the aligned provider described above. The telescope
+build must include streaming serialization, ZeroMQ transport and EventSource,
+and MOSAIX splitting. Rebuild the audit plugins and run from the repository root
+with `provider` set to the patched library inside this checkout.
+
+```bash
+d=build/mosaix_step62
+bash environment/run.sh cmake --build "$d" -j 3 --target TelescopeStreaming \
+  MosaixTimeframeSender MosaixMxtfSender MosaixParentAudit MosaixSplitting \
+  MosaixChildAudit MosaixTracking
+r=$(mktemp -d result/mxtf66a.XXXXXX)
+bash environment/run.sh python3 -B -m validation.check_mosaix_children \
+  --build "$d" --acts --aligned-provider "$provider" --compare-mxtf --output "$r/compare"
+bash environment/run.sh python3 -B -m validation.check_mosaix_children \
+  --build "$d" --acts --aligned-provider "$provider" --compare-mxtf \
+  --adjacent-windows --output "$r/adjacent"
+```
+
+Each command creates a single six-layer export and replays the same files
+through both senders. The ETFB results are at the output root and MXTF results
+under `mxtf/`. The MXTF receiver binds to `tcp://127.0.0.1:5569` by default.
+The separate parent audit checks five Timeslices, including empty TF 0.
+The full jobs at one and four threads each check child RawHit values and
+RecHit positions against their live parents, and compare the actual parent
+alignment snapshot with the context used in tracking. The fixed correction
+takes effect at TF 2. The empty parent produces no children.
+
+The original fixture has hits at TF window 2. The adjacent variant places
+odd layers at 3 while keeping the search range unchanged. Each TF spans
+12 windows of 50 µs. For this fixture, ETFB nominal hit times are measured
+from the first synchronized trigger, and MXTF times from the current TF
+origin. Validate the original windows, rational durations, RecHit timestamps
+and provenance before subtracting 12 × TF ID windows from the ETFB times for
+comparison. This offset is specific to the fixture. No offset is applied
+to ACTS parameters. Child identity uses TF ID and child ordinal within run 42.
+Global JANA numbering is checked for uniqueness and continuity per process.
+
+In each `threads-1/` and `threads-4/` directory, `children.jsonl` records hit
+ownership, times and directional seed paths. In `tracks.jsonl`, both the CKF
+and ambiguity-resolved tracks include the six ACTS bound parameters at the
+seed reference surface in order (loc0, loc1, phi, theta, q/p, time), chi²,
+seed index and measurement states. Each state records the measurement index,
+surface ID and local residual in mm, computed as the calibrated measurement
+minus the projected smoothed state. These are biased residuals because the
+fit includes the measurement. The comparison uses exact equality of the
+decoded numeric results. It checks reproducibility on the fixture and does
+not establish physical resolution or alignment accuracy.
