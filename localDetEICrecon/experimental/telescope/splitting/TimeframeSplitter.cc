@@ -1,0 +1,140 @@
+#include "TimeframeSplitter.h"
+#include "MosaixTimeframeInfo.h"
+
+#include <JANA/JEvent.h>
+#include <JANA/Utils/JTypeInfo.h>
+#include <nlohmann/json.hpp>
+#include <podio/Frame.h>
+#include <cmath>
+#include <limits>
+#include <memory>
+#include <stdexcept>
+
+namespace eicrecon::telescope::splitting {
+namespace {
+using Info = eic::telescope::streaming::MosaixTimeframeInfo;
+using Json = nlohmann::json;
+
+double relativeNs(const Info::Tick& tick,const Info& tf) {
+  if(!tick.denominator || !tf.boardHz)
+    throw std::runtime_error("invalid MOSAIX clock");
+  using Wide = unsigned __int128;
+  const auto base=Wide(tf.start)*tick.denominator;
+  if(Wide(tick.numerator)<base) throw std::runtime_error("window precedes parent");
+  return static_cast<long double>(Wide(tick.numerator)-base)*1.e9L/
+         (static_cast<long double>(tf.boardHz)*tick.denominator);
+}
+size_t rawIndex(const edm4eic::TrackerHit& hit,const edm4eic::RawTrackerHitCollection& raws) {
+  const auto raw=hit.getRawHit();
+  if(!raw.isAvailable()) throw std::runtime_error("MOSAIX RecHit is missing raw-hit relation");
+  const auto oid=raw.getObjectID();
+  if(oid.index<0 || size_t(oid.index)>=raws.size())
+    throw std::runtime_error("MOSAIX raw hit index out of range");
+  const auto expected=raws.at(size_t(oid.index));
+  if(expected.getObjectID().collectionID!=oid.collectionID ||
+     expected.getCellID()!=hit.getCellID())
+    throw std::runtime_error("MOSAIX RecHit/raw-hit relation mismatch");
+  return size_t(oid.index);
+}
+} // namespace
+
+TimeframeSplitter::TimeframeSplitter() {
+  SetTypeName(NAME_OF_THIS);
+  SetParentLevel(JEventLevel::Timeslice);
+  SetChildLevel(JEventLevel::PhysicsEvent);
+}
+
+void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
+  const auto* tf=parent.GetSingle<Info>();
+  const auto* raws=m_rawTrackerHits_inCol();
+  const auto* recs=m_trackerHits_inCol();
+  if(tf->index!=parent.GetEventNumber() || tf->hits.size()!=raws->size())
+    throw std::runtime_error("MOSAIX timeframe metadata/hit mismatch");
+
+  std::vector<TrackCandidateFinder::Hit> hits;
+  hits.reserve(recs->size());
+  m_rawHitIndices.clear();
+  m_rawHitIndices.reserve(recs->size());
+  auto cfg=m_config;
+  cfg.timeResolution_MOSAIX=m_timeResolution_MOSAIX();
+  cfg.searchWindowRange=m_searchWindowRange();
+  cfg.minTrackHits=m_minTrackHits();
+  cfg.minCommonHits=m_minCommonHits();
+  cfg.maxInitialSlope=m_maxInitialSlope();
+  cfg.maxResidual=m_maxResidual();
+  for(size_t i=0;i<recs->size();++i) {
+    const auto rec=recs->at(i);
+    const auto idx=rawIndex(rec,*raws);
+    m_rawHitIndices.push_back(idx);
+    const auto& window=tf->hits.at(idx);
+    if(window.late && !m_includeLateHits()) continue;
+    if((!window.closed || !window.end) && !m_includeIncompleteWindows()) continue;
+    const auto start=relativeNs(window.start,*tf);
+    const auto end=window.end ? relativeNs(*window.end,*tf) : start+cfg.timeResolution_MOSAIX;
+    const auto p=rec.getPosition();
+    hits.push_back({i,window.layer,p.x,p.y,p.z,start,end});
+  }
+  m_physicsEventMap=TrackCandidateFinder::find(hits,cfg);
+}
+
+TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent& child,
+                                                     int child_idx) {
+  if(child_idx==0) buildPhysicsEventMap(parent);
+  if(m_physicsEventMap.empty()) return Result::KeepChildNextParent;
+  if(child_idx<0 || size_t(child_idx)>=m_physicsEventMap.size())
+    throw std::runtime_error("MOSAIX track candidate index out of range");
+  const auto* tf=parent.GetSingle<Info>();
+  const auto& candidate=m_physicsEventMap.at(size_t(child_idx));
+  const auto* header=m_eventHeader_inCol();
+  if(header->size()!=1 || header->at(0).getEventNumber()!=tf->index)
+    throw std::runtime_error("MOSAIX parent EventHeader mismatch");
+  if(m_NewEventCount==std::numeric_limits<uint64_t>::max())
+    throw std::runtime_error("MOSAIX PhysicsEvent number overflow");
+
+  child.SetRunNumber(parent.GetRunNumber());
+  child.SetEventNumber(m_NewEventCount);
+  auto eventHeader=header->at(0).clone();
+  eventHeader.setEventNumber(m_NewEventCount++);
+  // Keep actual run number and TF boundary timestamp. Candidate time is not
+  // a measured particle arrival time, so store the selected ranges separately.
+  m_eventHeader_outCol()->push_back(eventHeader);
+
+  Json hitMetadata=Json::array();
+  for(const auto hitId:candidate.hitIds) {
+    const auto rawId=m_rawHitIndices.at(hitId);
+    const auto& window=tf->hits.at(rawId);
+    auto raw=m_rawTrackerHits_inCol()->at(rawId).clone();
+    m_rawTrackerHits_outCol()->push_back(raw);
+    auto rec=m_trackerHits_inCol()->at(hitId).clone();
+    rec.setRawHit(raw);
+    // Timestamp is the lower bound, not window midpoint or actual hit time.
+    const auto start=relativeNs(window.start,*tf);
+    rec.setTime(static_cast<float>(start));
+    rec.setTimeError(static_cast<float>(window.end ? relativeNs(*window.end,*tf)-start
+                                                   : m_timeResolution_MOSAIX()));
+    m_trackerHits_outCol()->push_back(rec);
+    hitMetadata.push_back({{"parentRecHitIndex",hitId},{"parentRawHitIndex",rawId},
+      {"layer",window.layer},{"sequence",window.sequence},
+      {"windowStart",Json::array({window.start.numerator,window.start.denominator})},
+      {"windowEnd",window.end ? Json::array({window.end->numerator,window.end->denominator}) : Json(nullptr)},
+      {"closed",window.closed},{"late",window.late}});
+  }
+
+  // Preserve original TF identity and exact board-clock bounds in child PODIO.
+  // Existing collectors can persist the Frame without a new EDM data model.
+  auto frame=std::make_unique<podio::Frame>();
+  frame->putParameter("MosaixPhysicsEvent",Json{
+    {"schema","mosaix-physics-event-v1"},{"tfID",tf->index},{"eventID",child_idx},
+    {"run",header->at(0).getRunNumber()},{"physicsEventNumber",child.GetEventNumber()},
+    {"boardHz",tf->boardHz},{"tfStart",tf->start},{"tfEnd",tf->end},{"tfComplete",tf->complete},
+    {"forwardHitIds",candidate.forwardHitIds},{"backwardHitIds",candidate.backwardHitIds},
+    {"commonHitIds",candidate.commonHitIds},{"nLayers",candidate.nLayers},
+    {"residualMM",candidate.residual},{"hits",std::move(hitMetadata)}
+  }.dump());
+  child.Insert(frame.get());
+  frame.release();
+
+  return size_t(child_idx)+1==m_physicsEventMap.size()
+    ? Result::NextChildNextParent : Result::NextChildKeepParent;
+}
+} // namespace eicrecon::telescope::splitting

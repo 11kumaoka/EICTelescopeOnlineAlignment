@@ -1,0 +1,185 @@
+# MOSAIX Timeframe Splitting — first development checkpoint
+
+## Scope and style
+
+Base: integrated MOSAIX beamtest commit `2244627`. Development branch:
+`feature/mosaix-event-unfolder`.
+
+The directory `localDetEICrecon/experimental/telescope/splitting/` follows
+the user's EICrecon `src/global/splitting/` style (local
+`timeframe_splitting_dev`, inspected commit `950408c84`):
+
+- `splitting.cc`: plugin registration and level wiring, as in EICrecon.
+- `TimeframeSplitter.h/.cc`: `ConfigT`, `ParameterRef`, named
+  `*_inCol`/`*_outCol`, `child_idx`, `m_NewEventCount`,
+  `m_physicsEventMap`, `SetParentLevel(Timeslice)`,
+  `SetChildLevel(PhysicsEvent)`, and JEventUnfolder return values.
+- `TrackCandidateFinder.h/.cc`: dependency-free algorithm, tested separately.
+- `tools/MosaixChildAudit.cc`: optional child-stream validation sink.
+
+## Data flow
+
+```text
+Timeslice parent (TelescopeStreaming)
+  MosaixRawHits: RawTrackerHit
+  MosaixTimeframeInfo: per raw hit layer, exact window interval in board clock,
+                       packet sequence, closed/late flags, TF identity
+  EventHeader: actual run number, TF index, TF start timestamp
+      |
+  TrackerHitReconstruction (parent Timeslice factory, DD4hep geometry)
+      |
+  MosaixRecHits: edm4eic::TrackerHit (global x,y,z in mm; cell ID retained)
+      |
+  TimeframeSplitter: TrackCandidateFinder -> PhysicsEventMap
+      |
+  0..N PhysicsEvent children, one per selected candidate
+      EventHeader: actual run, process-local serial event number
+      MosaixRawHits and MosaixRecHits: cloned independently into each child;
+        RecHit raw association points to the child's RawTrackerHit
+      PODIO Frame parameter MosaixPhysicsEvent (JSON):
+        tfID, eventID (child ordinal), physicsEventNumber, original TF bounds,
+        exact per-selected-hit window bounds and original parent hit indices,
+        forward/backward/common hit identities and residual
+      |
+  MosaixChildAudit now; ACTS seeding / track ambiguity resolution / Online
+  Alignment in the next integration stage
+```
+
+Empty/no-candidate parents yield no child. The parent's TF identity is
+never replaced by a guessed event time. The child's `EventHeader` timestamp
+retains the TF start; the candidate has interval metadata, not a precise
+particle time. The child RecHit time is the window start relative to the TF
+in ns, and timeError is the width of the readout interval (a conservative
+window span; not a measured Gaussian timing uncertainty). Exact start and
+end are preserved in metadata. No external trigger information is fabricated.
+
+Standard TrackerHitReconstruction uses the raw hit CellID and DD4hep to
+produce global position (three coordinates, not a scalar distance), local
+surface covariance, timestamp/1000 in ns, configured timing resolution,
+and collected-energy field from raw charge; no charge is invented by this
+splitter. For MOSAIX the dedicated parent metadata is authoritative for
+window timing even when the raw int32 ps timestamp cannot represent it.
+The parent's standard RecHit factory initially has a nominal 50,000 ns
+timeResolution, but the algorithm uses the exact window length and the
+child RecHit uses its own window width.
+
+The beam axis in the development geometry is global X (six layer positions
+250,300,...,500 mm), so spatial residual is transverse in Y/Z. Pixel CellIDs
+are not used as an identifier across windows; the parent collection index
+and the raw relation distinguish repeated pixels.
+
+## Algorithm
+
+1. Each hit in each of the six layers can start a forward or backward
+   search, including starts in later layers if earlier hits are missing.
+2. Search only the anchor hit's time neighborhood: start-time difference <=
+   `search_window_range` times the larger of the two measured window
+   lengths. No sliding time anchor. For same-phase equal-width windows this
+   is the current and neighboring windows. Layer phases may differ; this is
+   a coarse time compatibility rule, not exact coincidence.
+3. Take the nearest candidate in the next eligible layer; allow a missing
+   layer. First step uses transverse distance with an initial slope gate;
+   later steps use transverse residual to line extrapolation from first
+   and most recent accepted hits. Reject candidates outside the gate.
+4. Retain paths with >= 3 distinct layers. Match directions with >= 3
+   identical **parent RecHit indices in distinct layers**.
+5. Union the hit indices from both directions; do not discard alternatives
+   in the same layer. Common core spatial residual and time neighborhood
+   must pass. Score by number of common hits, number of covered layers,
+   total directional span, straight-line core residual; deterministic ties.
+6. Suppress pairs with reused directional paths or >=3 identical common
+   core hits in distinct layers. Allow shared 1–2 hits across otherwise
+   ambiguous candidates; do not interpret this as proof of particle identity.
+7. Emit one PhysicsEvent per candidate. Parent raw-hit indices and
+   per-hit interval provenance remain accessible.
+
+This is preliminary greedy event identification, not full pattern
+recognition. Nearby/crossing tracks, pixel clusters, noise, inter-TF
+boundary events and high occupancy need quantitative validation. No
+clustering is performed yet. Timing resolution is not hardcoded to 50 us:
+the measured window interval (e.g., 25 or 50 us) is used. By default late
+hits and incomplete windows are excluded; closed windows from a partial
+TF remain usable. If incomplete windows are explicitly enabled, open
+intervals with unknown end use the configured fallback and retain null
+end in provenance.
+
+### Runtime parameters (prefix `MosaixTimeframeSplitter:`)
+
+| Parameter | Default | Unit/meaning |
+|---|---:|---|
+| min_track_hits | 3 | distinct layers, minimum floor 3 |
+| min_common_hits | 3 | exact matched hits in distinct layers, minimum floor 3 |
+| search_window_range | 1 | forward/backward neighbor count |
+| timeResolution_MOSAIX | 50000 | ns, fallback only when an open window is explicitly accepted |
+| max_initial_slope | 0.10 | transverse mm / beam-axis mm (provisional) |
+| max_residual | 1.0 | transverse mm (provisional) |
+| include_late_hits | false | no post-publication data by default |
+| include_incomplete_windows | false | no incomplete windows by default |
+
+The spatial defaults are engineering choices pending simulation efficiency,
+purity, noise and alignment studies, not measured sensor resolutions.
+
+## Validation
+
+The standalone component builds with a C++20 compiler, no JANA, PODIO,
+DD4hep or ZeroMQ. From repository root:
+
+```bash
+cmake -S localDetEICrecon/experimental/telescope/splitting -B build/mosaix-splitting-unit
+cmake --build build/mosaix-splitting-unit
+ctest --test-dir build/mosaix-splitting-unit --output-on-failure
+```
+
+Or without CMake:
+
+```bash
+c++ -std=c++20 -O2 -Wall -Wextra -Werror \
+  localDetEICrecon/experimental/telescope/splitting/TrackCandidateFinder.cc \
+  localDetEICrecon/experimental/telescope/splitting/TrackCandidateFinderTest.cc \
+  -o /tmp/mosaix_candidate_test
+/tmp/mosaix_candidate_test
+```
+
+10 checks were run successfully in the host C++ compiler: inclined six-layer
+track, exactly 3 distinct layers with gaps, multiple pixels in only 2
+layers rejected, two spatially separate tracks, deterministic ordering,
+time-separated tracks, neighboring windows, 25 us actual window width,
+no chaining through time, alternate-layer hit retention, plus empty and
+malformed input checks.
+
+### Pending EIC container integration test
+
+The plugin is opt-in (default OFF), so ordinary SVT/parent-stream builds
+remain unaffected. The current execution environment cannot connect to
+Docker, so the following has NOT been executed or verified. The plugin
+may require API compatibility adjustments against the pinned EIC image.
+
+```bash
+bash environment/run.sh bash -ec '
+cmake -S localDetEICrecon/experimental/telescope -B build/mosaix-splitting \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DTELESCOPE_BUILD_STREAMING_SERIALIZATION=ON \
+  -DTELESCOPE_BUILD_ZMQ_TRANSPORT=ON \
+  -DTELESCOPE_BUILD_ZMQ_EVENT_SOURCE=ON \
+  -DTELESCOPE_BUILD_MOSAIX_SPLITTING=ON
+cmake --build build/mosaix-splitting -j4 --target TelescopeStreaming \
+  MosaixTimeframeSender MosaixSplitting MosaixChildAudit MosaixTrackCandidateFinderTest
+ctest --test-dir build/mosaix-splitting -R MosaixTrackCandidateFinderTest --output-on-failure
+'
+```
+
+For the end-to-end check, use the six-layer simulation export and parent
+receiver procedure in [MOSAIX_BEAMTEST_REPLAYER.md](MOSAIX_BEAMTEST_REPLAYER.md)
+in a **new output directory**, selecting the geometry XML for the MOSAIX six
+planes. Use `build/mosaix-splitting` in place of `build/tf`, and load
+`log,TelescopeStreaming,MosaixSplitting,MosaixChildAudit` (no general EIC
+splitter or SVT tracking plugins). Supply
+`-Pmosaix_child_audit:output=<new-run-directory>/children.jsonl` instead of
+the parent audit parameter. Check the JSONL for correct parent and child
+IDs and raw relations, one candidate per expected track, and no children
+from empty TFs. Only after this passes should the child stream be connected
+to ACTS. Existing `TelescopeSeed` is SVT-specific and requires five hits;
+MOSAIX needs an explicitly separate seed implementation and well-defined
+three-hit acceptance policy, including whether the CKF's current
+four-measurement minimum should change. Existing tracking and alignment
+are not modified in this checkpoint.

@@ -37,6 +37,29 @@ if(BUILD_TESTING)
     Acts::Core Acts::PluginDD4hep DD4hep::DDCore)
 endif()
 
+# MOSAIX track candidacy is independent from JANA, DD4hep and ZeroMQ.
+add_subdirectory(splitting)
+option(TELESCOPE_BUILD_MOSAIX_SPLITTING
+  "Build the MOSAIX Timeslice -> PhysicsEvent splitter plugin" OFF)
+if(TELESCOPE_BUILD_MOSAIX_SPLITTING)
+  find_package(podio CONFIG REQUIRED)
+  find_package(EDM4HEP CONFIG REQUIRED)
+  add_library(MosaixSplitting SHARED splitting/splitting.cc splitting/TimeframeSplitter.cc)
+  set_target_properties(MosaixSplitting PROPERTIES PREFIX "")
+  target_include_directories(MosaixSplitting PRIVATE ${EICRECON_INCLUDE_DIR}
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/serialization/include)
+  target_compile_definitions(MosaixSplitting PRIVATE USE_MODERN_PODIO_GLUE=1)
+  target_link_libraries(MosaixSplitting PRIVATE MosaixTrackCandidateFinder
+    EICrecon::algorithms_tracking_library JANA::jana2_shared_lib
+    DD4hep::DDCore DD4hep::DDRec EDM4EIC::edm4eic EDM4HEP::edm4hep
+    podio::podio algorithms::core nlohmann_json::nlohmann_json)
+  add_library(MosaixChildAudit SHARED tools/MosaixChildAudit.cc)
+  set_target_properties(MosaixChildAudit PROPERTIES PREFIX "")
+  target_compile_definitions(MosaixChildAudit PRIVATE USE_MODERN_PODIO_GLUE=1)
+  target_link_libraries(MosaixChildAudit PRIVATE JANA::jana2_shared_lib
+    EDM4EIC::edm4eic EDM4HEP::edm4hep podio::podio nlohmann_json::nlohmann_json)
+endif()
+
 option(TELESCOPE_BUILD_STREAMING_SERIALIZATION
   "Build the JANA/ZeroMQ-independent PODIO FlatBuffers prototype" OFF)
 if(TELESCOPE_BUILD_STREAMING_SERIALIZATION)
