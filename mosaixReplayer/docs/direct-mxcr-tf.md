@@ -17,6 +17,10 @@ survive projection and the mask is included even when no plane has hits.
 The legacy ETFB output still requires six layers. See the
 [measured profile and comparison](mxcr-193254.md).
 
+For the separate trigger-independent local Window resolver and measured
+checks, see [local time reconstruction](mxcr-local-time.md). The production
+path below still uses periodic boundaries.
+
 ## Observations and synchronization
 
 | Observation | Use in the direct builder |
