@@ -15,8 +15,9 @@ prefix and the six-source pilot configuration.
 For the integrated workflow, see [MOSAIX Beamtest simulation and MXCR replay](../docs/MOSAIX_BEAMTEST_REPLAYER.md).
 
 For trigger-free MXCR, see [local Window recovery](docs/mxcr-local-time.md),
-[hit-based inter-plane time calibration](docs/hit-time.md), and
-[initial buffering and ordered release](docs/hit-buffer.md).
+[hit-based inter-plane time calibration](docs/hit-time.md),
+[initial buffering and ordered release](docs/hit-buffer.md), and
+[fixed-width hit timeframes](docs/hit-tf.md).
 
 ## Run the timing reference
 

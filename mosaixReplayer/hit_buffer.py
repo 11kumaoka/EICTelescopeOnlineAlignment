@@ -1,4 +1,4 @@
-"""Bounded LocalClock input retention and ordered handoff to a future TF builder."""
+"""Bounded LocalClock input retention and ordered handoff to the fixed-width TF builder."""
 from __future__ import annotations
 
 from collections import Counter, OrderedDict, deque
@@ -19,11 +19,28 @@ class Corrected:
 
 
 @dataclass(frozen=True)
+class Watermark:
+    layer: int
+    offset: int
+    begin: int  # declared acquisition start, corrected
+    end: int    # exclusive corrected frontier
+
+
+@dataclass(frozen=True)
+class Progress:
+    calibration_id: int
+    sequence: int
+    planes: tuple[Watermark, ...]
+    final: bool
+
+
+@dataclass(frozen=True)
 class Batch:
     # If false, the caller still owns the offered record.
     accepted: bool
     observations: tuple = ()
     controls: tuple = ()  # (layer, heartbeat or trigger), never handed to TF construction
+    progress: Progress | None = None
 
 
 class HitSynchronizer:
@@ -35,13 +52,19 @@ class HitSynchronizer:
 
     def __init__(self, cfg: CalibrationConfig, audit, *, start=0, calibration_id=1,
                  max_records=2_000_000, max_bytes=192 << 20, max_hold_s=10.,
-                 lag=4, now=monotonic):
+                 lag=4, now=monotonic, local_starts=None):
         if (any(type(v) is not int or v <= 0 for v in (max_records, max_bytes, calibration_id))
                 or not isfinite(max_hold_s) or max_hold_s <= 0):
             raise ValueError('Invalid buffer limits or calibration ID')
         self.cfg, self.audit, self.now = cfg, audit, now
         self.max_records, self.max_bytes, self.max_hold_s = max_records, max_bytes, max_hold_s
         self.calibration_id = calibration_id
+        self.starts = dict.fromkeys(cfg.layers, 0) if local_starts is None else dict(local_starts)
+        if (set(self.starts) != set(cfg.layers)
+                or any(type(v) is not int or v < 0 for v in self.starts.values())):
+            raise ValueError('Expected a local acquisition start for every layer')
+        self.stops = self.starts.copy()
+        self.sequence = 0
         self.job = Calibration(cfg, start, now=now)
         self.clocks = {i: LocalClock(i, self._clock_event, lag=lag,
                                      max_records=max_records, max_bytes=max_bytes) for i in cfg.layers}
@@ -84,7 +107,7 @@ class HitSynchronizer:
         self._transition('RESYNCHRONIZING' if self.state == 'SYNCHRONIZED' else 'FAILED', reason)
         return Batch(True)
 
-    def restart(self, *, start=0):
+    def restart(self, *, start=0, local_starts=None):
         """Return a fresh epoch. The old object stays frozen with all withheld input."""
         if self.state not in ('FAILED', 'RESYNCHRONIZING'):
             raise RuntimeError('Cannot replace a live attempt')
@@ -92,7 +115,7 @@ class HitSynchronizer:
         return HitSynchronizer(self.cfg, self.audit, start=start, calibration_id=self.calibration_id+1,
                                max_records=self.max_records, max_bytes=self.max_bytes,
                                max_hold_s=self.max_hold_s, lag=next(iter(self.clocks.values())).lag,
-                               now=self.now)
+                               now=self.now, local_starts=local_starts)
 
     def feed(self, layer, record):
         if layer not in self.clocks or record.kind not in (1, 2, 3, 4):
@@ -127,6 +150,9 @@ class HitSynchronizer:
             token = self._pending[layer].popleft()
             if self._held[token][1] is not obs.record:
                 raise RuntimeError('LocalClock changed record order')
+            if obs.window < self.starts[layer]:
+                return self._clock_error('before_acquisition')
+            self.stops[layer] = max(self.stops[layer], obs.window + 1)
             key = (layer, obs.window, obs.record.raw)
             if key in self._seen:
                 duplicate = True
@@ -153,20 +179,26 @@ class HitSynchronizer:
         if self.poll() == 'FAILED':
             return Batch(True)
         # Future records can still have window == anchor - lag.
-        boundary = min(c.anchor - c.lag - self.job.result['offsets'][i]
-                       for i, c in self.clocks.items())
-        return self._release(boundary)
+        return self._release(final=False)
 
     def _remove(self, seq):
         layer, record, _ = self._held.pop(seq)
         self.stats['bytes'] -= len(record.raw)
         return layer, record
 
-    def _release(self, boundary):
+    def _release(self, *, final):
+        planes = []
+        for i, clock in self.clocks.items():
+            shift = self.job.result['offsets'][i]
+            stop = max(clock.anchor, self.stops[i]) if final else clock.anchor - clock.lag
+            planes.append(Watermark(i, shift, self.starts[i]-shift, stop-shift))
+        boundary = min(p.end for p in planes)
+        self.sequence += 1
+        progress = Progress(self.calibration_id, self.sequence, tuple(planes), final)
         ready = []
         for i, queue in self._queues.items():
             shift = self.job.result['offsets'][i]
-            while queue and (boundary is None or queue[0][0]-shift < boundary):
+            while queue and (final or queue[0][0]-shift < boundary):
                 _, seq, obs = heappop(queue)
                 ready.append((self.job.corrected_window(obs), seq, obs))
         ready.sort()
@@ -179,7 +211,7 @@ class HitSynchronizer:
         self._controls.clear()
         self.stats['released'] += len(rows)
         self.stats['controls'] += len(controls)
-        return Batch(True, tuple(rows), controls)
+        return Batch(True, tuple(rows), controls, progress)
 
     def finish(self):
         """All planes at EOS. A tail without a closing heartbeat remains unassigned."""
@@ -193,5 +225,5 @@ class HitSynchronizer:
         elif self.state != 'SYNCHRONIZED':
             self._transition('FAILED', 'insufficient_coverage')
         else:
-            return self._release(None)
+            return self._release(final=True)
         return Batch(False)
