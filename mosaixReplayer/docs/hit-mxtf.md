@@ -76,7 +76,7 @@ acquisition.zero_suppression または直下の zero_suppression があれば突
 - events.jsonl は空TFを含む親のRawHit、時刻、RecHit数。children.jsonl はEvent Identification、
   tracks.jsonl はACTS fitと曖昧性解消の結果。reco.root は標準PODIO PhysicsEvent出力。
   EventHeader、MosaixRawHits、MosaixRecHits、MosaixMeasurements、MosaixSeeds、
-  MosaixSeedParameters を指定。ACTSのfit結果は監査JSONLに保存する。
+  MosaixSeedParameters を指定。Step 5.1で追加した標準Track出力は下記を参照。
   monitor.root は別の監視出力。
 
 ## 固定Dockerでの結果
@@ -121,3 +121,30 @@ RSSはBuilderとSenderがgetrusage、EICreconが50 msごとに取得したVmHWM�
 
 単体試験147件とTimeframe関連27件に合格。Periodic Triggerの既定経路では
 ETFBとMXTFの通常、tick変更、公開後DATA挿入の比較で各3 TF、Hit数0/8/5が一致した。
+
+## Step 5.1　曖昧性解消後のTrackをPODIOに保存
+
+MosaixTracking の [MosaixTracks_factory](../../localDetEICrecon/experimental/telescope/splitting/MosaixTracks_factory.h)
+から固定版の eicrecon::ActsToTracks を呼ぶ。入力は MosaixResolvedActsStates、
+MosaixResolvedActsTracks、MosaixMeasurements、MosaixSeeds。Alignment用の選別は適用しない。
+実測にも同じFactoryを使用できる。インストール版の変換処理は省略可能なMCポートを
+nullにすると停止したため、イベントごとに非公開の空Collectionを渡す。
+MC粒子や関連付けを生成せず、出力関連付けが空であることを検査する。
+fitで用いる電子の質量・電荷仮説は従来のCKF設定に従う。
+
+標準podioプラグインと MosaixTracking、MosaixSplitting を使用して以下を指定する。
+
+```sh
+-Pmosaix_seed_tracks=1 \
+-Ppodio:output_file=reco.root \
+-Ppodio:output_collections=EventHeader,MosaixRawHits,MosaixRecHits,MosaixMeasurements,MosaixSeeds,MosaixSeedParameters,MosaixTrajectories,MosaixTrackParameters,MosaixTracks
+```
+
+`validation.check_hit_mxtf` の `--seconds 1 --beam-hz 2500` と同条件に `--four` を追加した試験で確認。
+PODIO readerでeventsを再読込し、EventHeaderからchildren.jsonlを介して
+(TFID, eventID) ごとにtracks.jsonlのresolvedTracksと照合する。
+件数、Seed・Trajectory・TrackParameters・MeasurementからRecHitへの参照、
+測定数、外れ値数、自由度を検査し、χ²、位置、運動量、局所座標、φ、θ、q/p、時間を
+相対許容差2×10⁻⁶、絶対許容差10⁻⁷で比較する。
+4層と6層で各2500本が合格。最大絶対差は位置6.39×10⁻¹² mm、運動量2.03×10⁻²¹ GeV未満、
+θが4.38×10⁻⁸ rad未満。χ²とq/pの差は0。直線粒子のシミュレーションであり実測の精度評価は含まない。

@@ -82,7 +82,8 @@ def run(out, build, speed):
                f'-Pmosaix_child_audit:output={out}/children.jsonl',
                f'-Pmosaix_tracking_audit:output={out}/tracks.jsonl',
                f'-Ppodio:output_file={out}/reco.root',
-               '-Ppodio:output_collections=EventHeader,MosaixRawHits,MosaixRecHits,MosaixMeasurements,MosaixSeeds,MosaixSeedParameters',
+               '-Ppodio:output_collections=EventHeader,MosaixRawHits,MosaixRecHits,MosaixMeasurements,MosaixSeeds,MosaixSeedParameters,'
+               'MosaixTrajectories,MosaixTrackParameters,MosaixTracks',
                '-Ptelescope_zmq_source:run_id=hit', '-Ptelescope_zmq_source:run_number=42',
                f'-Ptelescope_zmq_source:integration_window_ps={WIDTH}',
                f'-Ptelescope_zmq_source:ready_file={ready}', f'-Ptelescope_zmq_source:eos_file={out}/eos.json',
@@ -118,6 +119,57 @@ def run(out, build, speed):
 def rows(path):
     with path.open() as stream:
         return [json.loads(line) for line in stream]
+
+
+def verify_tracks(out, children, tracks):
+    """Compare the re-opened PODIO file to the resolved ACTS container per PhysicsEvent."""
+    from math import isclose
+    from podio import reading
+
+    keys = {c['physicsEventNumber']: (c['tfID'], c['eventID']) for c in children}
+    expected = {(t['tfID'], t['eventID']): t['resolvedTracks'] for t in tracks}
+    reader = reading.get_reader(str(out / 'reco.root'))
+    errors = {}
+    count = 0
+
+    def check(field, value, reference):
+        if not isclose(value, reference, rel_tol=2e-6, abs_tol=1e-7):
+            raise ValueError((key, field, value, reference))
+        errors[field] = max(errors.get(field, 0.), abs(value-reference))
+
+    for frame in reader.get('events'):
+        key = keys.pop(frame.get('EventHeader')[0].getEventNumber())
+        resolved = expected.pop(key)
+        fitted = frame.get('MosaixTracks')
+        trajectories = frame.get('MosaixTrajectories')
+        params = frame.get('MosaixTrackParameters')
+        seeds = frame.get('MosaixSeeds')
+        if len(trajectories) != len(resolved) or len(params) != len(resolved):
+            raise ValueError((key, 'unexpected number of trajectories or parameters'))
+        for i, (fit, ref) in enumerate(zip(fitted, resolved, strict=True)):
+            count += 1
+            trajectory = fit.getTrajectory()
+            if (trajectory != trajectories[i] or trajectory.getSeed() != seeds[ref['seed']]
+                    or trajectory.getNMeasurements() != ref['measurements']
+                    or trajectory.getNOutliers() != ref['outliers']
+                    or fit.getNdf() != ref['ndf'] or len(trajectory.getTrackParameters()) != 1
+                    or trajectory.getTrackParameters()[0] != params[i]):
+                raise ValueError((key, 'invalid trajectory or relations'))
+            indices = sorted(m.getHits()[0].getObjectID().index for m in fit.getMeasurements())
+            if indices != sorted(ref['hitIndices']):
+                raise ValueError((key, 'measurement links'))
+            check('chi2', fit.getChi2(), ref['chi2'])
+            for name, vec in [('positionMM', fit.getPosition()), ('momentumGeV', fit.getMomentum())]:
+                for v, truth in zip((vec.x, vec.y, vec.z), ref[name], strict=True):
+                    check(name, v, truth)
+            p = params[i]
+            values = (p.getLoc().a, p.getLoc().b, p.getPhi(), p.getTheta(), p.getQOverP(), p.getTime())
+            for name, v, target in zip(('loc0', 'loc1', 'phi', 'theta', 'qOverP', 'time'),
+                                       values, ref['boundParameters'], strict=True):
+                check(name, v, target)
+    if keys or expected:
+        raise ValueError('Missing ROOT events')
+    return dict(count=count, max_abs_error=errors)
 
 
 def verify(out, layers, times, duration, peak, speed):
@@ -198,7 +250,8 @@ def verify(out, layers, times, duration, peak, speed):
             steady_stats.update(grid_p50_ms=median(elapsed), grid_p95_ms=elapsed[int(.95*len(elapsed))])
         steady_stats.update(p50_ms=median(values), p95_ms=values[int(.95*len(values))],
                             rate=(last-first)*1e9/(ack[last][1]-ack[first][1]))
-    result = dict(steady=steady_stats, frames=count, empty=stats['empty_frames'], pixels=sum(actual.values()),
+    result = dict(root_tracks=verify_tracks(out, children, tracks), steady=steady_stats,
+                  frames=count, empty=stats['empty_frames'], pixels=sum(actual.values()),
                   initial_pixels=sum(n for (_, _, local, _, _), n in actual.items() if local < 10000),
                   events=len(children), fits=fits, resolved=resolved,
                   sync_s=stats['synchronization_s'], elapsed_s=stats['elapsed_s'],

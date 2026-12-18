@@ -1,5 +1,6 @@
 // MOSAIX PhysicsEvent tracking using the existing telescope ACTS factories.
 #include "MosaixAlignmentTrackSelection_factory.h"
+#include "MosaixTracks_factory.h"
 #include "../factories/tracking/CKFTracking_factory.h"
 #include "../factories/tracking/TrackerMeasurementFromHits_factory.h"
 
@@ -143,6 +144,10 @@ extern "C" void InitPlugin(JApplication* app) {
       "MosaixAlignmentTrackSelection",
       {"MosaixResolvedActsTracks", "MosaixResolvedActsStates", "MosaixMeasurements"},
       {"MosaixAlignmentActsTracks", "MosaixAlignmentActsStates", "MosaixAlignmentDecisions"}, app));
+  app->Add(new JOmniFactoryGeneratorT<eicrecon::telescope::MosaixTracks_factory>(
+      "MosaixTracks", {"MosaixMeasurements", "MosaixSeeds", "MosaixResolvedActsStates",
+                       "MosaixResolvedActsTracks"},
+      {"MosaixTrajectories", "MosaixTrackParameters", "MosaixTracks"}, app));
   std::string auditPath;
   app->SetDefaultParameter("mosaix_tracking_audit:output", auditPath, "Optional ACTS tracking audit JSONL");
   if (!auditPath.empty()) app->Add(new MosaixTrackAudit(auditPath));
