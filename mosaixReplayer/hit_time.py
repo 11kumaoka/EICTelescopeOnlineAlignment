@@ -4,7 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass
 from itertools import combinations
-from math import isfinite, sqrt
+from math import floor, isfinite, sqrt
 from statistics import median
 from time import monotonic
 
@@ -24,8 +24,12 @@ class CalibrationConfig:
     min_pairs: int = 20
     min_sigma: float = 6.0
     min_margin: int = 10
+    # None retains the original single-bin test.
+    phase_tolerance: float | None = None
 
     def __post_init__(self):
+        if self.phase_tolerance is not None and not 0 < self.phase_tolerance < .5:
+            raise ValueError('Phase tolerance must be smaller than half a Window')
         if (len(self.layers) not in (4, 6) or len(set(self.layers)) != len(self.layers)
                 or any(type(i) is not int or not 0 <= i < 6 for i in self.layers)
                 or type(self.reference) is not int or self.reference not in self.layers):
@@ -55,6 +59,47 @@ def _bits(windows, start, stop):
     return sum(1 << (w-start) for w in windows if start <= w < stop)
 
 
+def _split_score(counts, radius, cfg):
+    """Fit a contiguous signal, excluding both bins from the competing peak."""
+    center = max(range(len(counts)), key=counts.__getitem__)
+    neighbors = [j for j in (center-1, center+1) if 0 <= j < len(counts)]
+    partner = max(neighbors, key=counts.__getitem__)
+    side = [v for j, v in enumerate(counts) if j not in (center, partner)]
+    bg = median(side)
+    sigma = max(1., sqrt(bg), sqrt(sum((v-bg)**2 for v in side)/len(side)))
+    signal = [center]
+    if counts[partner]-bg >= 3*sigma:
+        signal.append(partner)
+    # A distant split peak must also compete as a unit. Count only significant
+    # neighbors, so a background fluctuation does not win a second vote.
+    outside = [j for j in range(len(counts)) if j not in signal]
+    def excess(j):
+        return max(0., counts[j]-bg)
+
+    def competing(j):
+        adjacent = [k for k in (j-1, j+1) if 0 <= k < len(counts) and k not in signal]
+        extra = max((excess(k) for k in adjacent), default=0.)
+        return excess(j) + (extra if extra >= 3*sigma else 0.)
+
+    rival = max(outside, key=lambda j: (competing(j), counts[j]))
+    mass = sum(excess(j) for j in signal)
+    margin = mass-competing(rival)
+    strength = mass/(sigma*sqrt(len(signal)))
+    reasons = []
+    if mass < cfg.min_pairs:
+        reasons.append('low_count')
+    if strength < cfg.min_sigma:
+        reasons.append('weak_peak')
+    if margin < cfg.min_margin or counts[center]-counts[rival] < cfg.min_margin:
+        reasons.append('competing_peak')
+    phase = sum((j-radius)*excess(j) for j in signal)/mass if mass and margin > 0 else None
+    return dict(first_lag=-radius, counts=counts, lag=None if phase is None else floor(phase+.5),
+                phase=phase, signal_bins=sorted(j-radius for j in signal), excess=mass,
+                peak=counts[center], background=bg, scatter=sigma, strength=strength,
+                competitor_lag=rival-radius, competitor=counts[rival], competitor_excess=competing(rival),
+                margin=margin, reasons=reasons)
+
+
 def correlate(left, right, interval, radius, cfg):
     """C_ab(d) counts occupied pairs at w and w+d. Inputs are sets of Window IDs."""
     lo, hi = interval
@@ -62,6 +107,8 @@ def correlate(left, right, interval, radius, cfg):
     a = _bits(left, lo, hi)
     b = _bits(right, lo-radius, hi+radius)
     counts = [_popcount(a & (b >> i)) for i in range(2*radius+1)]
+    if cfg.phase_tolerance is not None:
+        return _split_score(counts, radius, cfg)
     top = max(counts)
     idx = counts.index(top)
     second = max((i for i in range(len(counts)) if i != idx), key=counts.__getitem__)
@@ -110,15 +157,18 @@ def estimate(samples, cfg, start=0, *, expired=lambda: False):
             key = f'{a}-{b}'
             phase['pairs'][key] = score
             if name == 'calibration' and a == ref:
-                proposal[b] = score['lag']
+                proposal[b] = score.get('phase', score['lag'])
             # The second interval can veto, never retune, the first solution.
-            if (proposal[b] is not None and proposal[a] is not None
-                    and score['lag'] != proposal[b]-proposal[a]):
-                score['reasons'].append('inconsistent_lag')
+            measured = score.get('phase', score['lag'])
+            if proposal[b] is not None and proposal[a] is not None:
+                expected = proposal[b]-proposal[a]
+                if measured is None or abs(measured-expected) > (cfg.phase_tolerance or 0):
+                    score['reasons'].append('inconsistent_lag')
             if score['reasons']:
                 failures.append(f'{name}/{key}')
     return dict(phases=phases, failed_pairs=failures,
-                offsets=None if failures else proposal,
+                phase_offsets=None if failures or cfg.phase_tolerance is None else proposal,
+                offsets=None if failures else {i: floor(v+.5) for i, v in proposal.items()},
                 status='ambiguous' if failures else 'synchronized')
 
 
@@ -142,7 +192,7 @@ class Calibration:
         elapsed = self.now()-self.started
         if elapsed >= self.cfg.timeout_s:
             status = 'timeout'
-            fields['offsets'] = None
+            fields['offsets'] = fields['phase_offsets'] = None
         self.result = dict(config=asdict(self.cfg), status=status, start=self.start, stop=self.stop,
                            timing=dict(first_heartbeat_s=dict(self.first), ready_s=dict(self.ready),
                                        anchor_wait_s=max(self.ready.values()) if len(self.ready)==len(self.samples) else None,
@@ -150,6 +200,7 @@ class Calibration:
                                        support_ms=(self.stop-self.start)*self.cfg.window_ps/1e9,
                                        compute_s=compute, elapsed_s=elapsed), **fields)
         self.result.setdefault('offsets', None)
+        self.result.setdefault('phase_offsets', None)
         self.result['intervals'] = dict(zip(('calibration', 'validation'),
                                             self.cfg.intervals(self.start)))
         offsets = self.result['offsets']

@@ -3,6 +3,7 @@ import argparse
 from collections import defaultdict
 from io import BytesIO
 import json
+from math import floor
 from pathlib import Path
 import random
 import time
@@ -29,23 +30,23 @@ CASES = {
 }
 
 
-def arrivals(rng, rate):
+def arrivals(rng, rate, *, continuous=False):
     if rate:
         t = rng.expovariate(rate)
         while t < 1:
-            yield int(t*HZ)
+            yield t*HZ if continuous else int(t*HZ)
             t += rng.expovariate(rate)
 
 
-def streams(layers, seed, beam, noise, efficiency, hot, suppress):
-    particles = list(arrivals(random.Random(seed), beam))
+def streams(layers, seed, beam, noise, efficiency, hot, suppress, *, offsets=TRUTH):
+    particles = list(arrivals(random.Random(seed), beam, continuous=True))
     for layer in layers:
         rng = random.Random(1000*seed+layer)
         hits = defaultdict(set)
         for w in particles:
             if rng.random() < efficiency:
                 x, y = rng.randrange(154), rng.randrange(443)
-                hits[w+TRUTH[layer]].update(((x, y), (x+1, y)))
+                hits[floor(w+offsets[layer])].update(((x, y), (x+1, y)))
         for w in arrivals(rng, noise):
             hits[w].add((rng.randrange(155), rng.randrange(443)))
         if hot:
