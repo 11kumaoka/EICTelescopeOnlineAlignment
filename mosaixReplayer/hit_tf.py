@@ -51,12 +51,16 @@ class FixedTFBuilder:
             raise ValueError('Invalid progress bound')
         self.max_advance = max_advance_windows
         self.tiles = {i: tuple(v) for i, v in tiles.items()}
-        if (set(self.tiles) != set(cfg.layers) or type(suppressed) is not bool
+        if type(suppressed) is bool:
+            suppressed = dict.fromkeys(cfg.layers, suppressed)
+        if (set(self.tiles) != set(cfg.layers) or not isinstance(suppressed, dict)
+                or set(suppressed) != set(cfg.layers)
+                or any(type(v) is not bool for v in suppressed.values())
                 or any(not v or len(set(v)) != len(v)
                        or any(type(t) is not int or not 0 <= t < 12 for t in v)
                        for v in self.tiles.values())):
             raise ValueError('Specify readout mode and active GTAs for each layer')
-        self.suppressed = suppressed
+        self.suppressed = suppressed.copy()
         self.next_id = 0
         self._last_id = 0
         self._previous = None
@@ -158,7 +162,7 @@ class FixedTFBuilder:
                 for t in tiles:
                     key = i, w, t
                     if key not in present:
-                        if self.suppressed and key not in self._losses:
+                        if self.suppressed[i] and key not in self._losses:
                             unknown.append((w, t))
                         else:
                             missing.append((w, t))

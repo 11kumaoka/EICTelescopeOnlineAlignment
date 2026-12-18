@@ -18,8 +18,8 @@ The legacy ETFB output still requires six layers. See the
 [measured profile and comparison](mxcr-193254.md).
 
 For the separate trigger-independent local Window resolver and measured
-checks, see [local time reconstruction](mxcr-local-time.md). The production
-path below still uses periodic boundaries.
+checks, see [local time reconstruction](mxcr-local-time.md). The default mode below uses periodic boundaries.
+For `--sync-mode hit-correlation`, see [trigger-free MXTF](hit-mxtf.md).
 
 ## Observations and synchronization
 

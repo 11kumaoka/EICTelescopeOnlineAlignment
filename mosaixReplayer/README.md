@@ -18,6 +18,7 @@ For trigger-free MXCR, see [local Window recovery](docs/mxcr-local-time.md),
 [hit-based inter-plane time calibration](docs/hit-time.md),
 [initial buffering and ordered release](docs/hit-buffer.md), and
 [fixed-width hit timeframes](docs/hit-tf.md).
+See [hit correlation over ZeroMQ](docs/hit-mxtf.md) for the integrated MXTF and EICrecon run.
 
 ## Run the timing reference
 
