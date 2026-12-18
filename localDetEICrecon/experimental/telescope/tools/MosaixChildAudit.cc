@@ -1,5 +1,5 @@
 // Opt-in PhysicsEvent sink for validating the MOSAIX unfolder independently of tracking.
-#include "../splitting/MosaixClusterLinks.h"
+#include "../splitting/MosaixParentHitView.h"
 #include <JANA/JApplication.h>
 #include <JANA/JEvent.h>
 #include <JANA/JEventProcessor.h>
@@ -42,15 +42,11 @@ public:
        metadata.at("physicsEventNumber").get<uint64_t>()!=event->GetEventNumber() ||
        metadata.at("tfID").get<uint64_t>()!=event->GetParentNumber(JEventLevel::Timeslice))
       throw std::runtime_error("MOSAIX child identity/collection mismatch");
-    const auto& parent = event->GetParent(JEventLevel::Timeslice);
-    const auto* parentRaw = parent.GetCollection<edm4eic::RawTrackerHit>("MosaixRawHits");
-    const auto* parentRec = parent.GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
-    // MOSAIX extension: verify every copied RawHit against the parent
-    // cluster table rather than assuming equal RawHit and RecHit indices.
-    using namespace eicrecon::telescope::splitting;
-    const auto tables = parent.Get<MosaixClusterLinks>(clusterTag, false);
-    const auto* links = tables.empty() ? nullptr : tables.front();
-    if (tables.size() > 1 || (links ? links->members.size() : parentRaw->size()) != parentRec->size())
+    const auto* view = event->GetSingle<eicrecon::telescope::splitting::MosaixParentHitView>();
+    const auto* parentRaw = view->raw;
+    const auto* parentRec = view->rec;
+    const auto* links = view->links;
+    if ((links ? links->members.size() : parentRaw->size()) != parentRec->size())
       throw std::runtime_error("MOSAIX parent RawHit/RecHit count mismatch");
     auto rawRecords = nlohmann::json::array();
     std::set<unsigned> layers,commonLayers;

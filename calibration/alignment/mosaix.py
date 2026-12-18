@@ -1,0 +1,74 @@
+"""Apply a checked offline MOSAIX Pede result to the exact geometry it fitted."""
+import copy
+import json
+import math
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from calibration.alignment.pede import read_pede
+from geometry.mosaix import Geometry
+from research_common import digest
+
+LABELS = {800000 + 100*layer + i: (layer, axis)
+          for layer in range(1, 5) for i, axis in enumerate('YZ', 2)}
+
+
+def parse_result(path):
+    """Reject duplicate or invalid rows before the shared reader collapses labels."""
+    errors = {}
+    for line in path.read_text().splitlines():
+        fields = line.split()
+        if not fields or fields[0] == 'Parameter':
+            continue
+        if len(fields) < 5 or not fields[0].isdigit():
+            raise ValueError('Malformed MOSAIX Pede result')
+        label = int(fields[0])
+        if label in errors or label not in LABELS:
+            raise ValueError('Duplicate or unknown alignment label')
+        if not all(math.isfinite(float(value)) for value in fields[1:]) or float(fields[4]) <= 0:
+            raise ValueError('Non-finite result or invalid Pede error')
+        errors[label] = float(fields[4])
+    values = read_pede(path)
+    if values.keys() != LABELS.keys():
+        raise ValueError('Missing MOSAIX alignment label')
+    return values, errors
+
+
+def geometry(config):
+    n = len(config['updates'])
+    pose = ('nominal', 'corrected', 'repeated')[n] if n < 3 else f'update_{n}'
+    return Geometry(config, pose=pose)
+
+
+def correction(config, job, fit, *, allow_offline_warning=False):
+    """Return a new configuration. No truth input, scaling, publication or activation."""
+    command = json.loads((job/'command.json').read_text())
+    status = (job/'millepede.end').read_text().strip()
+    code = status.split()[0] if status else ''
+    allowed = ('0', '1') if allow_offline_warning else ('0',)
+    if code not in allowed or json.loads((job/'exit.json').read_text())['exit_code'] != 0:
+        raise ValueError(f'Unacceptable Pede exit: {status}')
+    if (fit['rank'] != len(LABELS) or len(fit['eigenvalues_per_mm2']) != len(LABELS)
+            or not all(math.isfinite(x) and x > 0 for x in fit['eigenvalues_per_mm2'])
+            or 'No rank defect of the symmetric matrix' not in (job/'millepede.log').read_text()):
+        raise ValueError('Rank-deficient MOSAIX solution')
+    if digest(job/'mille.dat') != command['mille_sha256'] or fit['binary_sha256'] != command['mille_sha256']:
+        raise ValueError('Mille input mismatch')
+    with TemporaryDirectory() as tmp:
+        source = Path(tmp)/'input.xml'
+        geometry(config).write_xml(source, acts_metadata=True)
+        if digest(source) != command['reconstruction_sha256']:
+            raise ValueError('Pede result belongs to another geometry')
+    values, errors = parse_result(job/'millepede.res')
+    if values != {p['label']: p['pede_mm'] for p in fit['parameters']}:
+        raise ValueError('Pede result changed since validation')
+    update = {}
+    for label, (layer, axis) in LABELS.items():
+        change = update.setdefault(str(layer), dict(translation_mm=[0., 0., 0.],
+                                                    rotation_vector_rad=[0., 0., 0.]))
+        change['translation_mm']['XYZ'.index(axis)] = values[label]
+    new = copy.deepcopy(config)
+    new['updates'].append(update)
+    geometry(new).compact(acts_metadata=True)  # Includes mechanical containment checks.
+    return new, dict(status=status, rank=fit['rank'], correction_mm=values, errors_mm=errors,
+                     source_sha256=command['reconstruction_sha256'], result_sha256=digest(job/'millepede.res'))

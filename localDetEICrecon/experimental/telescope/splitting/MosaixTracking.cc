@@ -1,4 +1,5 @@
 // MOSAIX PhysicsEvent tracking using the existing telescope ACTS factories.
+#include "MosaixAlignmentTrackSelection_factory.h"
 #include "../factories/tracking/CKFTracking_factory.h"
 #include "../factories/tracking/TrackerMeasurementFromHits_factory.h"
 
@@ -12,6 +13,16 @@
 #include <podio/Frame.h>
 #include <fstream>
 #include <mutex>
+
+namespace eicrecon::telescope {
+NLOHMANN_JSON_SERIALIZE_ENUM(AlignmentDecision, {
+    {AlignmentDecision::Accepted, "accepted"},
+    {AlignmentDecision::MeasurementCount, "measurementCount"},
+    {AlignmentDecision::DuplicateLayer, "duplicateLayer"},
+    {AlignmentDecision::Outlier, "outlier"},
+    {AlignmentDecision::InvalidState, "invalidState"},
+})
+}
 
 namespace {
 class MosaixTrackAudit final : public JEventProcessor {
@@ -99,7 +110,11 @@ public:
     const auto* hits = event->GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
     if (measurements->size() != hits->size())
       throw std::runtime_error("MOSAIX ACTS measurement conversion lost a hit");
+    const auto* decisions = event->GetSingle<eicrecon::telescope::MosaixAlignmentDecisions>(
+        "MosaixAlignmentDecisions");
     const nlohmann::json record = {
+        {"alignmentDecisions", decisions->values},
+        {"alignmentTracks", tracks(*event, "MosaixAlignmentActsStates", "MosaixAlignmentActsTracks", geometry)},
         {"tfID", metadata.at("tfID")}, {"eventID", metadata.at("eventID")},
         {"measurements", measurements->size()},
         {"tracks", tracks(*event, "MosaixActsStates", "MosaixActsTracks", geometry)},
@@ -124,6 +139,10 @@ extern "C" void InitPlugin(JApplication* app) {
       "MosaixAmbiguitySolver", {"MosaixActsStates", "MosaixActsTracks"},
       {"MosaixResolvedActsStates", "MosaixResolvedActsTracks"},
       {.maximum_shared_hits=2, .n_measurements_min=4}, app));
+  app->Add(new JOmniFactoryGeneratorT<eicrecon::telescope::MosaixAlignmentTrackSelection_factory>(
+      "MosaixAlignmentTrackSelection",
+      {"MosaixResolvedActsTracks", "MosaixResolvedActsStates", "MosaixMeasurements"},
+      {"MosaixAlignmentActsTracks", "MosaixAlignmentActsStates", "MosaixAlignmentDecisions"}, app));
   std::string auditPath;
   app->SetDefaultParameter("mosaix_tracking_audit:output", auditPath, "Optional ACTS tracking audit JSONL");
   if (!auditPath.empty()) app->Add(new MosaixTrackAudit(auditPath));

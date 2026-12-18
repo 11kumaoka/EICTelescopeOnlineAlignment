@@ -1,5 +1,6 @@
 #include "TimeframeSplitter.h"
 #include "MosaixCandidatePaths.h"
+#include "MosaixParentHitView.h"
 #include "MosaixTimeframeInfo.h"
 #include "../alignment/AlignmentContextFactory.h"
 
@@ -251,6 +252,10 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
   frame->putParameter("MosaixPhysicsEvent", metadata.dump());
   child.Insert(frame.get());
   frame.release();
+  auto view = std::make_unique<MosaixParentHitView>(
+      MosaixParentHitView{m_rawTrackerHits_inCol(), m_trackerHits_inCol(), m_links});
+  child.Insert(view.get());
+  view.release();
   child.Insert(paths.get(), "MosaixCandidatePaths");
   paths.release();
 

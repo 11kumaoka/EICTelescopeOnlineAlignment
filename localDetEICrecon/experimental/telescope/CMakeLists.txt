@@ -171,6 +171,11 @@ if(TELESCOPE_BUILD_ZMQ_EVENT_SOURCE)
   target_link_libraries(TelescopeZmqEventSourceTest PRIVATE
     TelescopeZmqEventSourceCore)
   if(BUILD_TESTING)
+    add_library(MosaixRollbackTestSource SHARED EXCLUDE_FROM_ALL
+      streaming/TelescopeStreaming.cc streaming/TelescopeZmqEventSource.cc)
+    set_target_properties(MosaixRollbackTestSource PROPERTIES PREFIX "")
+    target_compile_definitions(MosaixRollbackTestSource PRIVATE MOSAIX_ROLLBACK_TEST_ONLY=1)
+    target_link_libraries(MosaixRollbackTestSource PRIVATE TelescopeZmqEventSourceCore)
     add_executable(MosaixMxtfTestSender tools/MosaixMxtfTestSender.cc)
     target_link_libraries(MosaixMxtfTestSender PRIVATE MosaixZmqTransport)
     add_test(NAME TelescopeZmqEventSourceTest
@@ -206,6 +211,14 @@ if(TELESCOPE_BUILD_MILLE_PROBE)
   target_include_directories(NativeMilleModel PUBLIC ${CMAKE_CURRENT_SOURCE_DIR} ${EICRECON_INCLUDE_DIR})
   target_link_libraries(NativeMilleModel PUBLIC EICrecon::algorithms_tracking_library Acts::Core
     ${ACTS_EXAMPLES_FRAMEWORK} DD4hep::DDCore DD4hep::DDRec EDM4EIC::edm4eic)
+  if(TELESCOPE_BUILD_MOSAIX_SPLITTING)
+    add_library(MosaixMille SHARED alignment/MosaixMille.cc alignment/MilleRecordOutput.cc)
+    set_target_properties(MosaixMille PROPERTIES PREFIX "")
+    target_include_directories(MosaixMille PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/serialization/include)
+    target_compile_definitions(MosaixMille PRIVATE USE_MODERN_PODIO_GLUE=1)
+    target_link_libraries(MosaixMille PRIVATE NativeMilleModel JANA::jana2_shared_lib
+      Mille2 nlohmann_json::nlohmann_json podio::podio)
+  endif()
   add_library(TelescopeMille SHARED
     alignment/TelescopeMille.cc
     alignment/MilleRecordOutput.cc)
@@ -216,6 +229,10 @@ if(TELESCOPE_BUILD_MILLE_PROBE)
     add_subdirectory(
       ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/mille
       ${CMAKE_CURRENT_BINARY_DIR}/streaming_mille)
+    if(TARGET MosaixMille)
+      target_compile_definitions(MosaixMille PRIVATE TELESCOPE_MILLE_ZMQ=1)
+      target_link_libraries(MosaixMille PRIVATE TelescopeMilleStreaming OpenSSL::Crypto)
+    endif()
     target_compile_definitions(TelescopeMille PRIVATE TELESCOPE_MILLE_ZMQ=1)
     find_package(OpenSSL REQUIRED)
     target_link_libraries(TelescopeMille PRIVATE TelescopeMilleStreaming OpenSSL::Crypto)

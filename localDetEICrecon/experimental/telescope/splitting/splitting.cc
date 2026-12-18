@@ -7,6 +7,7 @@
 #include "MosaixHitReconstruction.h"
 #include <algorithms/tracking/ActsGeometryProvider.h>
 #include <DD4hep/VolumeManager.h>
+#include <Evaluator/DD4hepUnits.h>
 #include <extensions/jana/JOmniFactory.h>
 #include <extensions/jana/JOmniFactoryGeneratorT.h>
 #include <services/algorithms_init/AlgorithmsInit_service.h>
@@ -71,14 +72,23 @@ public:
     const auto converter = algorithms::GeoSvc::instance().cellIDPositionConverter();
     edm4eic::TrackerHitCollection nominal;
     reconstruct(&nominal);
-    for (const auto hit : nominal) {
+    for (size_t index = 0; index < nominal.size(); ++index) {
+      const auto hit = nominal.at(index);
       const auto* volume = converter->findContext(hit.getCellID());
       if (!volume) throw std::runtime_error("MOSAIX hit has no DD4hep volume");
       auto output = hit.clone();
       if (assignment.snapshot->correction.contains(volume->identifier)) {
         const auto* surface = provider->surfaceMap().at(volume->identifier);
-        const auto p = hit.getPosition();
-        const Acts::Vector3 point(p.x, p.y, p.z);
+        // Preserve DD4hep precision until the final EDM float conversion.
+        Acts::Vector3 point;
+        if (config().enableClustering) {
+          // The representative CellID identifies the surface, not the centroid.
+          const auto& center = m_links().at(0)->centroidsMM.at(index);
+          point = Acts::Vector3(center[0], center[1], center[2]);
+        } else {
+          const auto p = converter->position(hit.getCellID());
+          point = Acts::Vector3(p.x()/dd4hep::mm, p.y()/dd4hep::mm, p.z()/dd4hep::mm);
+        }
         const Acts::Vector3 aligned = surface->localToGlobalTransform(alignedContext) *
                                      (surface->localToGlobalTransform(nominalContext).inverse() * point);
         output.setPosition({static_cast<float>(aligned.x()), static_cast<float>(aligned.y()),

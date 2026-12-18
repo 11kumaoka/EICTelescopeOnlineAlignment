@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "../alignment/AlignedDD4hepDetectorElement.h"
 
 #include <JANA/JEventSource.h>
@@ -73,7 +75,23 @@ private:
       this, "alignment_plan", "", "JSON array of ordered rigid sensor corrections"};
   Parameter<std::string> m_alignmentMailbox{
       this, "alignment_mailbox", "", "New run-specific directory for validated alignment candidates"};
-  std::filesystem::path m_mailboxPath;
+  Parameter<bool> m_simulation{this, "mosaix_simulation", false, "Enable manually approved MOSAIX simulation updates"};
+  Parameter<bool> m_allowWarnings{this, "allow_simulation_warning", false, "Permit explicitly approved Pede status 1 in simulation"};
+  Parameter<std::string> m_qualityPolicy{this, "mosaix_quality_policy", "",
+      "Opt in to simulation quality approval with this pinned JSON policy"};
+  std::string m_policyHash;
+  bool m_managed = false;
+  struct SavedGeometry {
+    telescope::SensorTransforms transforms;
+    nlohmann::json cumulative;
+    std::string hash;
+  };
+  std::vector<SavedGeometry> m_history;
+  void restoreMosaix(const nlohmann::json& request, telescope::SensorTransforms& transforms);
+  std::filesystem::path m_mailboxPath, m_batchesPath;
+  nlohmann::json m_active, m_approved;
+  uint64_t m_rejections = 0;
+  void publishMosaixState(uint64_t sequence);
   nlohmann::json m_alignmentIdentity;
   telescope::SensorTransforms m_liveTransforms;
   void pollValidatedAlignment(std::uint64_t sequence);

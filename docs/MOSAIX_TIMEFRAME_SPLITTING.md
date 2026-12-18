@@ -100,8 +100,16 @@ A packet sequence or a clipped RawHit timestamp cannot identify a window.
 Following LGADHitClustering, union-find connects neighbors transitively.
 Eight-connected pixels include corner contacts. Repeated samples of a
 pixel retain all indices and contribute one center to the unweighted
-mean. DD4hep provides the global centers. The existing alignment transform
-applies once to the centroid on the common sensor.
+mean. DD4hep supplies double-precision global centers. MosaixClusterLinks
+stores the nominal centroid in mm for each RecHit. For a corrected surface
+the parent factory maps that centroid through the inverse nominal and
+forward aligned ACTS transforms before converting to EDM float precision.
+The representative pixel selects the surface only. Child audits use the
+parent inputs captured during Unfold to avoid concurrent lazy lookups
+on a parent shared by multiple PhysicsEvents.
+
+See [integrated beamtest checks](MOSAIX_BEAMTEST_ALIGNMENT.md) for
+the static/dynamic comparison and per-version dashboard validation.
 
 The first input in each component supplies the CellID, standard RawHit
 relation, time, energy field and single-pixel covariance. Charge has no
@@ -227,8 +235,8 @@ cmake -S localDetEICrecon/experimental/telescope -B build/mosaix-splitting \
   -DTELESCOPE_BUILD_MOSAIX_SPLITTING=ON
 cmake --build build/mosaix-splitting -j4 --target TelescopeStreaming \
   MosaixTimeframeSender MosaixParentAudit MosaixSplitting MosaixChildAudit \
-  MosaixTracking MosaixTrackCandidateFinderTest
-ctest --test-dir build/mosaix-splitting -R MosaixTrackCandidateFinderTest --output-on-failure
+  MosaixTracking MosaixTrackCandidateFinderTest MosaixAlignmentSelectionTest
+ctest --test-dir build/mosaix-splitting -R "Mosaix(TrackCandidateFinder|AlignmentSelection)Test" --output-on-failure
 '
 ```
 
@@ -299,6 +307,52 @@ remain available. The fixed fixture resolved five CKF tracks to four at
 both thread counts. For the child with two fits, the lower-χ² fit survived.
 The solver operates within a child; overlaps across PhysicsEvents and
 across TF boundaries still require a study.
+
+### Six-plane alignment selection
+
+The PhysicsEvent factory `MosaixAlignmentTrackSelection` consumes
+`MosaixResolvedActsTracks`, `MosaixResolvedActsStates` and `MosaixMeasurements`.
+It checks the smoothed measurement states and their source links, then reads
+the layer from each linked TrackerHit using the DD4hep `MosaixHits` decoder.
+It requires one measurement per layer 0–5 and no outliers. There is no refit
+or χ² cut. Each accepted track and its states are copied to
+`MosaixAlignmentActsTracks` and `MosaixAlignmentActsStates`. SourceLink indices
+still refer to the original PhysicsEvent's `MosaixMeasurements`. A downstream
+consumer must use that event's `TelescopeAlignment` context when enabled.
+
+JANA runs the factory when a consumer requests an output. The optional
+`mosaix_tracking_audit:output` processor requests the selection and records
+`alignmentTracks` and `alignmentDecisions`. The latter mirrors
+`MosaixAlignmentDecisions` in resolved input order. Each track gets one
+decision, with rejection priority `outlier`, `invalidState`, `measurementCount`,
+then `duplicateLayer`. An empty resolved container yields empty outputs.
+
+For a 1 and 4 worker regression, save the original `MosaixTracking.so` in
+`result/original/` before rebuilding the plugin. Use the splitting build
+above and the [MOSAIX digitization build](../geometry/mosaix/README.md).
+Run inside the pinned container from `/work` with fresh output directories.
+
+```bash
+python3 -B -m simulation.mosaix_geant4 --events 4 --output-dir result/sim
+python3 -B -m simulation.mosaix_digitization --geometry result/sim/geometry.xml \
+  --input result/sim/tile0/events.edm4hep.root --build build/mosaix_digitization \
+  --output-dir result/digi
+python3 -B -m validation.check_mosaix_alignment_selection \
+  --build build/mosaix-splitting --baseline result/original \
+  --digitization result/digi/digitization_qa.json --output result/comparison
+```
+
+The test replays digitized pixel addresses with deterministic MXCR timing.
+It also repeats the first shot with layer 5 removed. It compares the ordinary
+CKF and resolved track audits against the original plugin and checks the
+selected tracks, including state residuals and hit indices.
+
+For a separate multi-track check, use the deterministic six-file fixture
+with the EICrecon argument
+`-PMosaixTracking:MosaixAmbiguitySolver:maximumSharedHits=7`.
+This test override keeps both fits of TF 4 in the same PhysicsEvent.
+Both should be copied in order. TF 3 should have empty outputs. The
+standard shared-hit limit remains two.
 
 ### Online Alignment input
 

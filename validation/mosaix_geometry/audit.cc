@@ -226,9 +226,10 @@ Json auditLayer(int number, const dd4hep::DetElement& layer, const dd4hep::DetEl
 } // namespace
 
 int main(int argc, char** argv) {
-  if ((argc != 3 && argc != 4) || (argc == 4 && std::string(argv[3]) != "6") ||
+  const bool production = argc == 4 && std::string(argv[3]) == "mosaix";
+  if ((argc != 3 && argc != 4) || (argc == 4 && !production && std::string(argv[3]) != "6") ||
       std::filesystem::exists(argv[2])) {
-    std::cerr << "Usage: MosaixGeometryAudit XML NEW_JSON [6]\n";
+    std::cerr << "Usage: MosaixGeometryAudit XML NEW_JSON [6|mosaix]\n";
     return 64;
   }
   const int layerCount = argc == 4 ? 6 : 1;
@@ -239,7 +240,7 @@ int main(int argc, char** argv) {
     detector.fromXML(argv[1]);
     detector.apply("DD4hepVolumeManager", 0, nullptr);
     dd4hep::rec::CellIDPositionConverter converter(detector);
-    const auto readout = detector.readout("MosaixFixtureHits");
+    const auto readout = detector.readout(production ? "MosaixHits" : "MosaixFixtureHits");
     const auto segmentation = readout.segmentation();
     require(segmentation.type() == "CartesianGridXY", "Expected MOSAIX CartesianGridXY segmentation");
     if (layerCount == 6) report["bit_fields"] = auditBitFields(*readout.idSpec().decoder(), layerCount);
@@ -250,7 +251,7 @@ int main(int argc, char** argv) {
     require(provider.trackingGeometry() != nullptr &&
                 provider.surfaceMap().size() == std::size_t(tileCount * layerCount),
             "Unexpected number of sensitive ACTS surfaces");
-    require(detector.detector("MosaixFixture").children().size() == std::size_t(layerCount),
+    require(detector.detector(production ? "Mosaix" : "MosaixFixture").children().size() == std::size_t(layerCount),
             "Unexpected number of Layer DetElements");
     const auto* worldBox = dynamic_cast<TGeoBBox*>(gGeoManager->GetTopVolume()->GetShape());
     require(worldBox, "Expected a box world volume");

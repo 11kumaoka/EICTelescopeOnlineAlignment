@@ -1,3 +1,4 @@
+#include "VersionedMille.h"
 #include "AlignmentContextFactory.h"
 #include "../EventAuditJournal.h"
 // Opt-in native ACTS-to-Mille validation processor. No Geometry correction/activation.
@@ -25,22 +26,13 @@
 #include <map>
 #include <mutex>
 namespace eicrecon::telescope {
+using versioned::reserve;
+using versioned::save;
 namespace {
 template<class Derived> nlohmann::json matrix(const Eigen::MatrixBase<Derived>& m) {
   auto result=nlohmann::json::array();
   for(int i=0;i<m.rows();++i) {auto row=nlohmann::json::array();for(int j=0;j<m.cols();++j)row.push_back(m(i,j));result.push_back(row);}
   return result;
-}
-void reserve(const std::string& name) {
-  const int fd=::open(name.c_str(),O_WRONLY|O_CREAT|O_EXCL,0644);
-  if(fd<0)throw std::runtime_error("Mille prototype output must be new: "+name);::close(fd);
-}
-void save(const std::string& name,const nlohmann::json& report) {
-  const int fd=::open(name.c_str(),O_WRONLY|O_CREAT|O_EXCL,0644);
-  if(fd<0)throw std::runtime_error("Mille report output must be new");
-  const auto data=report.dump(2)+"\n";std::size_t offset=0;
-  while(offset<data.size()) {const auto n=::write(fd,data.data()+offset,data.size()-offset);if(n<=0){::close(fd);throw std::runtime_error("Mille report write failed");}offset+=n;}
-  ::close(fd);
 }
 bool sha256(const std::string& value) {
   return value.size()==64 && std::all_of(value.begin(),value.end(),[](unsigned char c) {
@@ -62,35 +54,15 @@ class TelescopeMilleProcessor : public JEventProcessor {
 #ifdef TELESCOPE_MILLE_ZMQ
   std::size_t acceptedTracksPerBatch=1000, batchOrdinal=0;
   using SnapshotPtr=::telescope::GeometryAlignmentService::SnapshotPtr;
-  struct VersionBatch {
-    std::weak_ptr<const ::telescope::GeometryAlignmentService::Snapshot> snapshot;
-    std::size_t ordinal{};
-    std::string stem;
-    std::unique_ptr<MilleRecordOutput> writer;
-    nlohmann::json events=nlohmann::json::array();
-  };
+  using VersionBatch = versioned::VersionBatch;
   std::map<std::uint64_t,VersionBatch> openBatches;
   EventAuditJournal eventJournal;
   nlohmann::json batchIdentity;
 
   void publishBatch(std::uint64_t version, VersionBatch& batch) {
-    batch.writer->finish();
-    batch.writer.reset();
-    const auto partial=batch.stem+".partial.dat";
-    if(eic::telescope::streaming::mille::inspectMilleFile(partial,true)!=batch.events.size())
-      throw std::runtime_error("Versioned Mille output record count mismatch");
-    const bool complete=batch.events.size()==acceptedTracksPerBatch;
-    const auto binary=batch.stem+(complete?".mille.dat":".incomplete.mille.dat");
-    const auto receipt=batch.stem+(complete?".complete.json":".incomplete.json");
-    const auto pendingReceipt=receipt+".partial";
-    std::filesystem::create_hard_link(partial,binary);
-    save(pendingReceipt,{{"schema","telescope-versioned-mille-batch-v1"},
-      {"version",version},{"batch_sequence",batch.ordinal},{"pede_eligible",complete},
-      {"accepted_tracks",batch.events.size()},{"mille",binary},
-      {"model_sha256",TELESCOPE_MILLE_MODEL_SHA},{"identity",batchIdentity},{"events",batch.events}});
-    std::filesystem::create_hard_link(pendingReceipt,receipt);
-    std::filesystem::remove(pendingReceipt);
-    std::filesystem::remove(partial);
+    versioned::publish(batch, acceptedTracksPerBatch,
+                       {{"schema","telescope-versioned-mille-batch-v1"},
+                        {"version",version},{"identity",batchIdentity}});
   }
 
   VersionBatch& versionedBatch(const SnapshotPtr& snapshot) {

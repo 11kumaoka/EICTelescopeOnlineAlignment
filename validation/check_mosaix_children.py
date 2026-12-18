@@ -32,7 +32,7 @@ def hit_window(layer, adjacent):
     return 2 + layer % 2 if adjacent else 2
 
 
-def write_fixture(directory, adjacent=False):
+def write_fixture(directory, adjacent=False, *, pixel_source=pixels, tile=0):
     directory.mkdir()
     sources = []
     for layer in range(6):
@@ -50,10 +50,10 @@ def write_fixture(directory, adjacent=False):
                 start = 65500 + 11 * layer + 12 * tf
                 ps = tf * 600_000_000
                 put(ps, TRIGGER_HEADER.pack(2, start % 65536, tf + 1, start + 1, layer * 17))
-                if pixels(tf, layer):
-                    put(ps + 200_000_000, data_record(0, start + hit_window(layer, adjacent), tf,
-                                                     pixels(tf, layer),
-                                                     PROFILE, tag_offset=0))
+                addresses = pixel_source(tf, layer)
+                if addresses:
+                    put(ps + 200_000_000, data_record(tile, start + hit_window(layer, adjacent), tf,
+                                                     addresses, PROFILE, tag_offset=0))
             put(3_100_000_000, HEARTBEAT_HEADER.pack(3, 0, 6, start + 3))
         sources.append(dict(layer=layer, chip=name, file=path.name, index=index.name,
                             sha256=digest(path), index_sha256=digest(index)))
@@ -169,6 +169,21 @@ def verify_tracking(output, children):
                     or any(len(state['residualMM']) != 2 for state in states)
                     or not all(x is not None and isfinite(x) for x in values)):
                 raise ValueError(f'Invalid ACTS audit for TF {tf}: {track}')
+        selected = []
+        decisions = []
+        for track in resolved:
+            layers = [decode(child['recHits'][i]['cellID'])[0] for i in track['hitIndices']]
+            if track['outliers']:
+                decisions.append('outlier')
+            elif len(layers) != 6:
+                decisions.append('measurementCount')
+            elif len(set(layers)) != 6:
+                decisions.append('duplicateLayer')
+            else:
+                decisions.append('accepted')
+                selected.append(track)
+        if record['alignmentTracks'] != selected or record['alignmentDecisions'] != decisions:
+            raise ValueError(f'Incorrect alignment selection or changed ACTS state: {record}')
         if tf == 3:
             if tracks or resolved:
                 raise ValueError('Three-layer candidate passed the four-measurement CKF cut')
@@ -184,12 +199,9 @@ def verify_tracking(output, children):
 
 def publish_correction(mailbox, compact, config):
     expected = dict(base_geometry_sha256=digest(compact), alignment_config_sha256=digest(config))
-    active = json.loads((mailbox / 'active.json').read_text())
-    if active['identity'] != expected or active['version'] != 0:
-        raise ValueError('Wrong initial MOSAIX alignment identity')
     candidate = mailbox / 'fixture.tmp'
     write_json(candidate, dict(schema='telescope-validated-alignment-v1', validated=True,
-                              run_id=active['run_id'], parent_version=0, identity=expected,
+                              run_id='direct-mxcr', parent_version=0, identity=expected,
                               corrections=[dict(volume_id=encode(4, 0, 0, 0),
                                                 translation_mm=[0, 0.005, 0],
                                                 rotation_vector_rad=[0, 0, 0])]))
@@ -223,7 +235,7 @@ def main():
     parser.add_argument('--compare-mxtf', action='store_true',
                         help='Replay the same input through ETFB and MXTF and compare both worker counts')
     parser.add_argument('--mxtf-endpoint', default='tcp://127.0.0.1:5569')
-    parser.add_argument('--mailbox', action='store_true', help='Use a fixture candidate in the live mailbox')
+    parser.add_argument('--mailbox', action='store_true', help='Check that a legacy SVT-shaped fixture cannot bypass MOSAIX approval')
     args = parser.parse_args()
     if args.compare_mxtf and (not args.aligned_provider or args.mailbox):
         parser.error('--compare-mxtf uses --acts --aligned-provider with a fixed alignment boundary')
@@ -266,10 +278,9 @@ def check_path(args, output, export, geometry, compact, eic_env, endpoint=None):
     print(f'{mode}: {len(parents)} parents, {sum(len(row[4]) for row in parents)} raw hits')
     if args.aligned_provider:
         eic_env['LD_PRELOAD'] = str(args.aligned_provider.resolve(strict=True))
-    alignment_start = (0 if args.mailbox else 2) if args.aligned_provider else None
+    alignment_start = (len(parents) if args.mailbox else 2) if args.aligned_provider else None
     if args.mailbox:
-        alignment_config = output / 'alignment-fixture.json'
-        write_json(alignment_config, dict(detector='MOSAIX', scope='validated-candidate fixture'))
+        alignment_config = Path('calibration/alignment/config/mosaix_yz.json').resolve()
     baseline = None
     for threads in (1, 4):
         target = output / f'threads-{threads}'
@@ -285,6 +296,12 @@ def check_path(args, output, export, geometry, compact, eic_env, endpoint=None):
             parameters.append('-PMosaixSplitting:eventAlignment=1')
             if args.mailbox:
                 mailbox = target / 'alignment-mailbox'
+                if not args.acts:
+                    plugins.append('MosaixTracking')
+                    parameters.append('-Pacts:MaterialMap=')
+                plugins.append('MosaixMille')
+                parameters.extend(['-Ptelescope_zmq_source:mosaix_simulation=1',
+                                   '-PMosaixMille:versioned=1', f'-PMosaixMille:output={target}/mille'])
                 parameters.extend([f'-Ptelescope_zmq_source:alignment_mailbox={mailbox}',
                                    f'-PMosaixSplitting:alignmentConfig={alignment_config}'])
             else:
@@ -296,8 +313,8 @@ def check_path(args, output, export, geometry, compact, eic_env, endpoint=None):
             on_ready=(lambda: publish_correction(mailbox, compact, alignment_config)) if args.mailbox else None)
         if args.mailbox:
             active = json.loads((mailbox / 'active.json').read_text())
-            if (active['version'], active['first_sequence']) != (1, 0):
-                raise ValueError('MOSAIX mailbox candidate was not activated')
+            if active['version'] != 0 or not (mailbox/'rejection-0.json').exists():
+                raise ValueError('Legacy candidate bypassed simulation approval')
         children = verify(target, parents, geometry, alignment_start, bool(endpoint), args.adjacent_windows)
         tracks = verify_tracking(target, children) if args.acts else []
         # The global ordinal depends on JANA dispatch order. Keep all other

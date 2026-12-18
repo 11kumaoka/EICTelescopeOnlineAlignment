@@ -7,7 +7,7 @@ const {once} = require('node:events');
 const {setTimeout: wait} = require('node:timers/promises');
 const {chromium} = require('playwright');
 
-const [step3a, step3b, legacy, fixtures, output] = process.argv.slice(2);
+const [step3a, step3b, legacy, fixtures, output, ...online] = process.argv.slice(2);
 if (!output) throw Error('Expected STEP3A_CHECK STEP3B_SNAPSHOTS HIT_SNAPSHOTS FIXTURES NEW_OUTPUT');
 fs.mkdirSync(output);
 const read = dir => JSON.parse(fs.readFileSync(path.join(dir, 'latest.json')));
@@ -40,7 +40,7 @@ function stats({count:n, sum, sum_squares:sq}) {
   const mean = sum/n;
   const delta = Math.max(0, sq - sum*mean);
   const se = n > 1 ? Math.sqrt(delta / (n*(n-1))).toFixed(4) : 'N/A';
-  return [String(n), mean.toFixed(4) + ' ± ' + se, Math.sqrt(delta/n).toFixed(4)];
+  return [n.toLocaleString('en-US'), mean.toFixed(4) + ' ± ' + se, Math.sqrt(delta/n).toFixed(4)];
 }
 
 const select = (page, name, value) => page.selectOption('#active select[name=' + name + ']', value);
@@ -48,16 +48,27 @@ const heading = page => page.locator('#active .align-heading span').allTextConte
 const cells = page => page.locator('#active .align-detail tr').evaluateAll(rows =>
   rows.slice(1).map(row => Array.from(row.cells, c => c.textContent)));
 const points = (page, version) => page.locator('#active .version-chart g[data-version="' + version + '"]');
-async function real(page, directory, name) {
+async function real(page, directory, name, integrated=false) {
   const run = read(directory).track_summary['42'];
   assert.equal(await page.inputValue('#active select[name=version]'), '0');
   assert.equal(await page.locator('#active .version-chart svg').count(), 6);
-  for (const key of ['0','1']) {
+  if (integrated) {
+    assert(Object.keys(run).length >= 2);
+    for (const [tab, count] of Object.entries({correlations:10, hits:6, quality:2, tracks:17})) {
+      await page.click('[data-tab='+tab+']');
+      const plots = page.locator('#active .sheet.'+tab+' .plot svg.root_canvas:visible');
+      await plots.first().waitFor();
+      assert.equal(await plots.count(), count);
+      await capture(page, name+'-'+tab);
+    }
+    await page.click('[data-tab=alignment]');
+  }
+  for (const key of integrated ? Object.keys(run) : ['0','1']) {
     await select(page,'version',key);
     const g = run[key];
-    assert.equal(g.tracks, key === '0' ? 3 : 165);
+    if (!integrated) assert.equal(g.tracks, key === '0' ? 3 : 165);
     const ratio = stats(g.chi2_ndf);
-    assert.deepEqual(await heading(page), ['Resolved tracks ' + g.tracks,
+    assert.deepEqual(await heading(page), ['Resolved tracks ' + g.tracks.toLocaleString('en-US'),
       'Mean χ²/NDF ' + ratio[1] + ' · n = ' + ratio[0]]);
     assert.deepEqual(await cells(page), g.residual_x_um.map((x,i) =>
       ['L' + i, ...stats(x), ...stats(g.residual_y_um[i])]));
@@ -143,6 +154,10 @@ async function synthetic(browser) {
       assert.equal(await page.locator('#active article').count(),18);
       console.log('Legacy hit-only snapshot passed');
     });
+    for (const dir of online) {
+      const name = path.basename(path.dirname(dir));
+      await visit(browser,dir,page => real(page,dir,name,true));
+    }
     await synthetic(browser);
     assert.deepEqual(errors, []);
     console.log('Alignment dashboard passed');

@@ -1,6 +1,9 @@
 #include "MosaixHitReconstruction.h"
 #include "MosaixCellID.h"
 
+#include <algorithms/geo.h>
+#include <DDRec/CellIDPositionConverter.h>
+#include <Evaluator/DD4hepUnits.h>
 #include <array>
 #include <map>
 #include <numeric>
@@ -97,24 +100,26 @@ void MosaixHitReconstruction::process(const Input& input, const Output& output,
     }
     links.members[slot].push_back(i);
   }
+  const auto converter = algorithms::GeoSvc::instance().cellIDPositionConverter();
+  links.centroidsMM.reserve(links.members.size());
   for (const auto& members : links.members) {
     // First input is the deterministic representative for surface lookup,
     // window, covariance and the standard EDM relation. Count each pixel
     // center once even when the readout repeats a RawHit. No charge weights.
     auto rec = pixels.at(members.front()).clone();
-    if (members.size() > 1) {
-      std::array<double, 3> sum{};
-      size_t count = 0;
-      for (const auto i : members) {
-        if (!distinct[i]) continue;
-        const auto p = pixels.at(i).getPosition();
-        sum[0] += p.x;
-        sum[1] += p.y;
-        sum[2] += p.z;
-        ++count;
-      }
-      rec.setPosition({float(sum[0] / count), float(sum[1] / count), float(sum[2] / count)});
+    std::array<double, 3> center{};
+    size_t count = 0;
+    for (const auto i : members) {
+      if (!distinct[i]) continue;
+      const auto p = converter->position(raw_hits->at(i).getCellID());
+      center[0] += p.x() / dd4hep::mm;
+      center[1] += p.y() / dd4hep::mm;
+      center[2] += p.z() / dd4hep::mm;
+      ++count;
     }
+    for (auto& coordinate : center) coordinate /= count;
+    links.centroidsMM.push_back(center);
+    rec.setPosition({float(center[0]), float(center[1]), float(center[2])});
     rec_hits->push_back(rec);
   }
 }
