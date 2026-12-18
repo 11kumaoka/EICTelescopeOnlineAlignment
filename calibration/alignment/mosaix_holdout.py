@@ -145,19 +145,24 @@ def paired(before, after, clean):
     return report
 
 
-def evaluate(folder, args, active, candidate, stream, clean, n):
+def evaluate(folder, args, active, candidate, stream, clean, n, *, target=None):
     config = copy.deepcopy(read(args.base_config))
     initial = folder/'initial.xml'
     geometry(config).write_xml(initial, acts_metadata=True)
     if digest(initial) != active['identity']['base_geometry_sha256']:
         raise ValueError('Wrong reconstruction compact')
+    base = copy.deepcopy(config)
     if active['version']:
         append_move(config, active['cumulative_mm'])
     fingerprint = digest(stream)
     before = replay(folder/'before', config, stream, n, args)
-    moves = {str(i): [0., 0., 0.] for i in range(1, 5)}
-    for e in candidate['estimates']:
-        moves[str(e['layer'])]['XYZ'.index(e['axis'])] = e['value']
+    if target is not None:
+        # Reconstruct each absolute version from the same immutable startup compact.
+        config, moves = base, target['cumulative_mm']
+    else:
+        moves = {str(i): [0., 0., 0.] for i in range(1, 5)}
+        for e in candidate['estimates']:
+            moves[str(e['layer'])]['XYZ'.index(e['axis'])] = e['value']
     append_move(config, moves)
     after = replay(folder/'after', config, stream, n, args)
     for name in ('before', 'after'):

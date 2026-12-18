@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "../alignment/AlignedDD4hepDetectorElement.h"
 
 #include <JANA/JEventSource.h>
@@ -78,6 +80,14 @@ private:
   Parameter<std::string> m_qualityPolicy{this, "mosaix_quality_policy", "",
       "Opt in to simulation quality approval with this pinned JSON policy"};
   std::string m_policyHash;
+  bool m_managed = false;
+  struct SavedGeometry {
+    telescope::SensorTransforms transforms;
+    nlohmann::json cumulative;
+    std::string hash;
+  };
+  std::vector<SavedGeometry> m_history;
+  void restoreMosaix(const nlohmann::json& request, telescope::SensorTransforms& transforms);
   std::filesystem::path m_mailboxPath, m_batchesPath;
   nlohmann::json m_active, m_approved;
   uint64_t m_rejections = 0;

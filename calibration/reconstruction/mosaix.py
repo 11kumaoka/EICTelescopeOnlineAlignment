@@ -2,6 +2,7 @@
 from collections import Counter
 import json
 import subprocess
+import time
 from tempfile import TemporaryDirectory
 
 from calibration.reconstruction.operations import environment
@@ -10,7 +11,8 @@ from research_common import digest, write_json
 from validation.check_direct_mxcr import wait_ready
 
 
-def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=(), live=None):
+def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=(), live=None,
+                source_plugin='TelescopeStreaming', frames_per_second=0):
     ready = directory/'ready.json'
     env = environment(build)
     env['LD_PRELOAD'] = str(provider)
@@ -18,7 +20,7 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
         endpoint = f'ipc://{tmp}/closure'
         # Schedule the boundary after EOS so all events have the immutable v0 geometry.
         command = ['eicrecon', '-Pplugins_to_ignore=default', f'-Pnthreads={workers}',
-                   '-Pplugins=log,TelescopeStreaming,dd4hep,evaluator,acts,algorithms_init,beam,'
+                   f'-Pplugins=log,{source_plugin},dd4hep,evaluator,acts,algorithms_init,beam,'
                    'MosaixSplitting,MosaixTracking,MosaixMille',
                    f'-Pdd4hep:xml_files={directory}/reconstruction.xml', '-Pacts:MaterialMap=',
                    '-Pmosaix_seed_tracks=1', '-PMosaixSplitting:eventAlignment=1',
@@ -40,6 +42,16 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
                 wait_ready(ready, proc)
                 if live:
                     live(proc, sender)
+                elif frames_per_second:
+                    with stream.open('rb') as data, subprocess.Popen(sender, stdin=subprocess.PIPE) as tx:
+                        for i, row in enumerate(data, 1):
+                            tx.stdin.write(row)
+                            if i % 10 == 0:
+                                tx.stdin.flush()
+                                time.sleep(10/frames_per_second)
+                        tx.stdin.close()
+                        if tx.wait(timeout=120):
+                            raise RuntimeError('Paced replay failed')
                 else:
                     with stream.open('rb') as data:
                         subprocess.run(sender, stdin=data, check=True, timeout=600)

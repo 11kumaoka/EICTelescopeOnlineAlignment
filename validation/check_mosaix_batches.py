@@ -41,6 +41,7 @@ def run(args, folder, threads, size, timeout=120):
     with subprocess.Popen(command) as proc:
         try:
             reconstruct(args.build, args.provider, folder, stream, count, 15, workers=threads,
+                        frames_per_second=args.frames_per_second,
                         extra=['-PMosaixMille:versioned=1', f'-PMosaixMille:acceptedTracksPerBatch={size}'])
             deadline = time.monotonic()+120
             for receipt in (folder/'mille').glob('*.complete.json'):
@@ -160,6 +161,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('build', 'provider', 'step3', 'output'):
         parser.add_argument('--'+name, required=True, type=lambda x: Path(x).resolve())
+    parser.add_argument('--frames-per-second', type=int, default=0)
     parser.add_argument('--small', action='store_true')
     args = parser.parse_args()
     args.output.mkdir()

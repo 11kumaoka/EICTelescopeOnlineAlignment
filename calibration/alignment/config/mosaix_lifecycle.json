@@ -1,0 +1,16 @@
+{
+  "consecutive": 2,
+  "min_pairs": 1000,
+  "max_error_mm": 0.0004,
+  "max_correction_bound_mm": 0.0025,
+  "max_bias_um": 0.65,
+  "max_chi2_ndf": 1.25,
+  "max_bias_se_um": 0.12,
+  "max_post_chi_se": 0.010,
+  "max_chi_se": 0.004,
+  "max_remaining_bias_gain_um": 0.40,
+  "max_remaining_chi_gain": 0.010,
+  "degradation_z": 3.0,
+  "min_bias_loss_um": 0.15,
+  "min_chi_loss": 0.005
+}

@@ -322,6 +322,7 @@ public:
       for (const auto& [volume, sensor] : sensors) {
         const auto center = sensor.surface->center(context->geometry);
         positions.push_back({{"volume",volume},{"layer",sensor.layer},{"tile",sensor.tile},
+                             {"transform",matrix(sensor.surface->localToGlobalTransform(context->geometry).matrix())},
                              {"center_mm",{center.x(),center.y(),center.z()}}});
       }
       versioned::replaceJson(directory / ("v"+std::to_string(context->version)+".surfaces.json"),

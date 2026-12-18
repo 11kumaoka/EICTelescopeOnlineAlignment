@@ -516,51 +516,123 @@ void TelescopeZmqEventSource::publishMosaixState(uint64_t sequence) {
   if (!m_policyHash.empty()) m_active["quality_policy_sha256"] = m_policyHash;
   m_active["first_sequence"] = sequence;
   m_active["snapshot_sha256"] = telescope::mosaixSnapshot(m_alignmentIdentity, m_alignmentVersion, m_liveTransforms);
+  if (m_managed) {
+    // Complete absolute overrides plus the immutable base compact define the whole geometry.
+    m_history.push_back({m_liveTransforms, m_active.at("cumulative_mm"),
+                         m_active.at("snapshot_sha256").get<std::string>()});
+    if (m_active.contains("restore_version")) {
+      m_active["rollback_unix_ns"] = m_active.at("applied_unix_ns");
+      m_active["rollback_sequence"] = sequence;
+    }
+  }
   replaceJson(m_mailboxPath/("v"+std::to_string(m_alignmentVersion)+".json"), m_active);
   replaceJson(m_mailboxPath/"active.json", m_active);
 }
 
+void TelescopeZmqEventSource::restoreMosaix(const nlohmann::json& request,
+                                            telescope::SensorTransforms& transforms) {
+  using Json = nlohmann::json;
+  if (!m_managed || !m_alignmentVersion || request.at("parent_version") != m_alignmentVersion ||
+      request.at("policy_sha256") != m_policyHash || request.at("applied") != false ||
+      !request.at("restore_version").is_number_unsigned())
+    throw std::invalid_argument("Invalid rollback parent or policy");
+  for (auto key : {"run_id","run_number","identity","snapshot_sha256"})
+    if (request.at(key) != m_active.at(key))
+      throw std::invalid_argument("Stale rollback identity");
+  const auto target = request.at("restore_version").get<uint64_t>();
+  const auto& saved = m_history.at(target);
+  const auto report = m_mailboxPath/("post-v"+std::to_string(m_alignmentVersion)+".json");
+  const auto evidence = Json::parse(std::ifstream(report));
+  auto original = request;
+  original.erase("post_sha256");
+  if (target >= m_alignmentVersion || request.at("restore_snapshot_sha256") != saved.hash ||
+      telescope::mosaixSnapshot(m_alignmentIdentity, target, saved.transforms) != saved.hash ||
+      request.at("post_sha256") != telescope::alignmentFileDigest(report.string()) ||
+      evidence.at("rollback") != original || evidence.at("state") != "degraded" ||
+      evidence.at("last_good_version") != target || evidence.at("sufficient") != true ||
+      evidence.at("degradation").empty() || m_active.at("parent_version") != target)
+    throw std::invalid_argument("Unverified rollback evidence");
+  if (target != 0) {
+    const auto prior = m_mailboxPath/("post-v"+std::to_string(target)+".json");
+    const auto good = Json::parse(std::ifstream(prior));
+    if (good.at("confirmed") != true || good.at("snapshot_sha256") != saved.hash ||
+        good.at("version") != target || evidence.at("prior_sha256") != telescope::alignmentFileDigest(prior.string()))
+      throw std::invalid_argument("Unconfirmed restore point");
+  }
+  transforms = saved.transforms;
+  m_approved = request;
+  m_approved["parent_snapshot_sha256"] = request.at("snapshot_sha256");
+  m_approved["cumulative_mm"] = saved.cumulative;
+}
+
 void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
   if (m_mailboxPath.empty()) return;
+#ifdef MOSAIX_ROLLBACK_TEST_ONLY
+  // Only the separately built test plugin can simulate a displaced layer.
+  if (m_managed && m_alignmentVersion == 1 && std::filesystem::exists(m_mailboxPath/"test-displacement")) {
+    auto displaced = m_liveTransforms;
+    for (int tile=0; tile<12; ++tile)
+      displaced.at(eic::telescope::streaming::mosaixCellID(2,tile,0,0)).translation().y() += .006;
+    if (!m_alignment->schedule(1, 2, sequence, displaced)) throw JException("Fault fixture failed");
+    m_approved = {{"schema","isolated-test-displacement"},{"parent_version",1},
+                  {"parent_snapshot_sha256",m_active.at("snapshot_sha256")}};
+    for (auto key : {"identity","run_id","run_number","cumulative_mm"}) m_approved[key] = m_active.at(key);
+    auto& y = m_approved["cumulative_mm"]["2"][1];
+    y = y.get<double>() + .006;
+    m_liveTransforms = std::move(displaced);
+    m_alignmentVersion = 2;
+    return;
+  }
+#endif
   const auto candidatePath = m_mailboxPath / ("parent-" + std::to_string(m_alignmentVersion) + ".json");
   std::ifstream input(candidatePath);
   if (!input) return;
   auto transforms = m_liveTransforms;
   try {
     const auto candidate = nlohmann::json::parse(input);
-    if (GetLevel() == JEventLevel::Timeslice) {
-      m_approved = telescope::verifyMosaixApproval(candidate, m_active, m_mailboxPath,
-                                                  m_batchesPath, *m_allowWarnings, m_policyHash);
-    } else if (candidate.at("schema") != "telescope-validated-alignment-v1" ||
-        candidate.at("run_id") != *m_runId || candidate.at("validated") != true ||
-        candidate.at("identity") != m_alignmentIdentity ||
-        !candidate.at("parent_version").is_number_unsigned() ||
-        candidate.at("parent_version") != m_alignmentVersion)
-      throw std::invalid_argument("Invalid candidate identity");
-    const auto& corrections = candidate.at("corrections");
-    if (!corrections.is_array() || corrections.empty())
-      throw std::invalid_argument("Missing sensor corrections");
-    const auto geometry = algorithms::ActsSvc::instance().acts_geometry_provider();
-    std::set<std::uint64_t> seen;
-    for (const auto& correction : corrections) {
-      const auto volume = correction.at("volume_id").get<std::uint64_t>();
-      if (GetLevel() == JEventLevel::Timeslice && (volume & 255U) != kMosaixSystem)
-        throw std::invalid_argument("Candidate correction is outside MOSAIX");
-      const auto shift = correction.at("translation_mm").get<std::array<double,3>>();
-      const auto rotation = correction.at("rotation_vector_rad").get<std::array<double,3>>();
-      const Eigen::Map<const Acts::Vector3> t(shift.data()), r(rotation.data());
-      const auto* element = dynamic_cast<const telescope::AlignedDD4hepDetectorElement*>(
-          geometry->surfaceMap().at(volume)->surfacePlacement());
-      if (!element || !seen.insert(volume).second || !t.allFinite() ||
-          !r.allFinite() || !std::isfinite(r.norm()))
-        throw std::invalid_argument("Invalid candidate sensor correction");
-      auto& transform = transforms.try_emplace(volume, element->nominalTransform()).first->second;
-      transform.translation() += t;
-      if (r.norm() != 0.) {
-        transform.linear() = (Eigen::AngleAxisd(r.norm(), r.normalized()) * transform.linear()).eval();
+    if (m_managed && candidate.at("schema") == "mosaix-rollback-v1") {
+      restoreMosaix(candidate, transforms);
+    } else {
+      if (GetLevel() == JEventLevel::Timeslice) {
+        if (m_managed && m_alignmentVersion) {
+          const auto post = nlohmann::json::parse(std::ifstream(
+              m_mailboxPath/("post-v"+std::to_string(m_alignmentVersion)+".json")));
+          if (post.at("confirmed") != true || post.at("snapshot_sha256") != m_active.at("snapshot_sha256"))
+            throw std::invalid_argument("Parent not confirmed after application");
+        }
+        m_approved = telescope::verifyMosaixApproval(candidate, m_active, m_mailboxPath,
+                                                    m_batchesPath, *m_allowWarnings, m_policyHash);
+      } else if (candidate.at("schema") != "telescope-validated-alignment-v1" ||
+          candidate.at("run_id") != *m_runId || candidate.at("validated") != true ||
+          candidate.at("identity") != m_alignmentIdentity ||
+          !candidate.at("parent_version").is_number_unsigned() ||
+          candidate.at("parent_version") != m_alignmentVersion)
+        throw std::invalid_argument("Invalid candidate identity");
+      const auto& corrections = candidate.at("corrections");
+      if (!corrections.is_array() || corrections.empty())
+        throw std::invalid_argument("Missing sensor corrections");
+      const auto geometry = algorithms::ActsSvc::instance().acts_geometry_provider();
+      std::set<std::uint64_t> seen;
+      for (const auto& correction : corrections) {
+        const auto volume = correction.at("volume_id").get<std::uint64_t>();
+        if (GetLevel() == JEventLevel::Timeslice && (volume & 255U) != kMosaixSystem)
+          throw std::invalid_argument("Candidate correction is outside MOSAIX");
+        const auto shift = correction.at("translation_mm").get<std::array<double,3>>();
+        const auto rotation = correction.at("rotation_vector_rad").get<std::array<double,3>>();
+        const Eigen::Map<const Acts::Vector3> t(shift.data()), r(rotation.data());
+        const auto* element = dynamic_cast<const telescope::AlignedDD4hepDetectorElement*>(
+            geometry->surfaceMap().at(volume)->surfacePlacement());
+        if (!element || !seen.insert(volume).second || !t.allFinite() ||
+            !r.allFinite() || !std::isfinite(r.norm()))
+          throw std::invalid_argument("Invalid candidate sensor correction");
+        auto& transform = transforms.try_emplace(volume, element->nominalTransform()).first->second;
+        transform.translation() += t;
+        if (r.norm() != 0.) {
+          transform.linear() = (Eigen::AngleAxisd(r.norm(), r.normalized()) * transform.linear()).eval();
+        }
+        if (!transform.matrix().allFinite())
+          throw std::invalid_argument("Non-finite candidate transform");
       }
-      if (!transform.matrix().allFinite())
-        throw std::invalid_argument("Non-finite candidate transform");
     }
   } catch (const std::exception& error) {
     if (GetLevel() == JEventLevel::Timeslice) {
@@ -608,8 +680,10 @@ void TelescopeZmqEventSource::Open() {
           throw JException("MOSAIX mailbox requires explicit simulation mode and versioned Mille");
         m_batchesPath = std::filesystem::absolute(params.GetParameterValue<std::string>("MosaixMille:output"));
         m_alignmentIdentity = telescope::mosaixIdentity(*GetApplication(), true);
-        if (!(*m_qualityPolicy).empty())
+        if (!(*m_qualityPolicy).empty()) {
           m_policyHash = telescope::alignmentFileDigest(*m_qualityPolicy);
+          m_managed = nlohmann::json::parse(std::ifstream(*m_qualityPolicy)).contains("lifecycle");
+        }
       } else {
         m_alignmentIdentity = telescope::runAlignmentIdentity(*GetApplication());
       }

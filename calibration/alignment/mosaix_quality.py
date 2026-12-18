@@ -97,6 +97,8 @@ def assess(args, job):
         active = read(args.mailbox/'active.json')
         policy_hash = digest(args.policy)
         rules = policy(args.policy)
+        if 'lifecycle' in rules and getattr(args, 'managed_policy', None) != policy_hash:
+            raise ValueError('Managed runs require the lifecycle worker')
         record.update(policy=rules, policy_sha256=policy_hash)
         checks['policy'] = active.get('quality_policy_sha256') == policy_hash == digest(args.policy)
         checks['active_snapshot'] = (not active.get('eos') and active['version'] == parent and
@@ -127,7 +129,8 @@ def assess(args, job):
         checks['disjoint'] = False
         clean, inputs = disjoint(args.training, args.holdout)
         record['inputs'] = inputs
-        checks['disjoint'] = (inputs['training_run'] == fit['run_number'] and
+        checks['disjoint'] = (inputs['holdout_sha256'] == getattr(args, 'reserved_hash', inputs['holdout_sha256']) and
+                              inputs['training_run'] == fit['run_number'] and
                               inputs['training_sha256'] == read(args.batches.parent/'replay.json')['sha256'])
         require(checks)
         record['holdout_started_unix_ns'] = time.time_ns()
@@ -170,6 +173,8 @@ def main():
         parser.add_argument('--'+name, type=lambda p: Path(p).resolve(), default=default, required=not default)
     parser.add_argument('--once', action='store_true')
     args = parser.parse_args()
+    if 'lifecycle' in policy(args.policy):
+        parser.error('Use calibration.alignment.mosaix_lifecycle for managed runs')
     while True:
         for result in sorted((args.mailbox/'jobs').glob('v*-batch-*/result.json')):
             if (result.parent/'quality').exists():
