@@ -17,6 +17,17 @@ def frames(path):
             if line.strip() == f'EOS {index}' and not stream.read().strip():
                 return
             data = json.loads(line)
+            if 'timeframe_id' in data:
+                # Same private JSONL consumed by MosaixMxtfSender, before wire encoding.
+                if data['timeframe_id'] != index or data.get('active_layer_mask', 63) != 63:
+                    raise ValueError('Invalid six-plane MXTF training frame')
+                layers = [[] for _ in range(6)]
+                for layer, tile, col, row, window in data['hits']:
+                    if not 0 <= layer < 6 or not 0 <= window < 12:
+                        raise ValueError('Invalid periodic MXTF hit')
+                    layers[layer].append((tile, col, row))
+                yield data['run'], index, layers
+                continue
             frame = data['frame']
             if frame['index'] != index or len(frame['layers']) != 6:
                 raise ValueError('Invalid simulation frame')

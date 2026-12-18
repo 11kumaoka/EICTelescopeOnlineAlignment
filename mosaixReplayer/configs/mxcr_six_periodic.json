@@ -1,0 +1,16 @@
+{
+  "schema": "mosaix-six-periodic-v1",
+  "clock_hz": 40000000,
+  "sync_interval_cycles": 2000,
+  "trigger_interval_windows": 12,
+  "heartbeat_first": 20002,
+  "heartbeat_interval": 20000,
+  "info_high": 1,
+  "field": 0,
+  "flags": 0,
+  "sequence_modulus": 256,
+  "status_period": 240,
+  "assumptions": {"seed": 12345},
+  "layers": [0, 1, 2, 3, 4, 5],
+  "gtas": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+}

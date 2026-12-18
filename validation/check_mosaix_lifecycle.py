@@ -16,11 +16,22 @@ from validation.check_mosaix_batches import worker, check_files
 from validation.check_mosaix_closure import frame
 
 
-def prepare(root):
+def prepare(root, mxtf=False, pool=None):
     inputs = root/'inputs'
     inputs.mkdir()
-    for name in ('training.jsonl','startup.xml','base.json'):
-        shutil.copyfile(Path('result/step5c/inputs')/name, inputs/name)
+    if mxtf:
+        from validation.check_mosaix_closure import CASES, reconstruction_config, reconstruction_geometry
+        shutil.copyfile(root/'full/built/frames.jsonl', inputs/'training.jsonl')
+        publish(inputs/'base.json', reconstruction_config(CASES['combined']))
+        reconstruction_geometry(CASES['combined'], inputs/'startup.xml')
+        if pool:
+            samples = read(pool)
+            verify_pool(inputs/'training.jsonl', samples)
+            publish(inputs/'samples.json', samples)
+            return
+    else:
+        for name in ('training.jsonl','startup.xml','base.json'):
+            shutil.copyfile(Path('result/step5c/inputs')/name, inputs/name)
     samples = []
     roles = ['quality','post','quality','convergence','quality','convergence',
              'post','quality','convergence','post']
@@ -47,6 +58,8 @@ def prepare(root):
     assert len(samples) == len(roles)
     verify_pool(inputs/'training.jsonl', samples)
     publish(inputs/'samples.json', samples)
+    if mxtf:
+        return
     # Repeated probes are only used in the dedicated rollback fixture.
     events = read(Path('result/step3/large/digi/digitization_qa.json'))['events']
     with (inputs/'probes.jsonl').open('x') as out:
@@ -171,7 +184,7 @@ def exercise(args):
                         child.terminate()
 
     reconstruct(args.build, Path('result/libalgorithms_tracking.so').resolve(), root, stream, 7200, 15,
-                workers=args.workers, extra=params, live=live, monitor=args.monitor,
+                workers=args.workers, extra=params, live=live, monitor=args.monitor, mxtf=args.mxtf,
                 source_plugin='MosaixRollbackTestSource' if fault else 'TelescopeStreaming')
 
 
@@ -229,14 +242,20 @@ if __name__ == '__main__':
     parser.add_argument('--mode', choices=['prepare','convergence','rollback'], required=True)
     parser.add_argument('--workers', type=int, choices=(1,4), default=4)
     parser.add_argument('--short-post', action='store_true')
+    parser.add_argument('--pool', type=Path, help='Reuse a frozen evaluation manifest for MXTF preparation')
+    parser.add_argument('--mxtf', action='store_true', help='Use six-plane periodic MXTF training input')
     parser.add_argument('--monitor', action='store_true', help='Compare ROOT statistics with the tracking audit')
     parser.add_argument('--verify-only', action='store_true')
     args = parser.parse_args()
     if args.short_post and args.mode != 'convergence':
         parser.error('--short-post requires convergence')
+    if args.pool and not (args.mxtf and args.mode == 'prepare'):
+        parser.error('--pool requires --mxtf --mode prepare')
+    if args.mxtf and args.mode == 'rollback':
+        parser.error('The isolated rollback probes require the original training format')
     args.root = args.root.resolve()
     if args.mode == 'prepare':
-        prepare(args.root)
+        prepare(args.root, args.mxtf, args.pool)
     else:
         args.build = Path('build/step1').resolve()
         args.output = args.output.resolve()

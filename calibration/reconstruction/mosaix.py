@@ -12,7 +12,7 @@ from validation.check_direct_mxcr import wait_ready
 
 
 def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=(), live=None,
-                source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False):
+                source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False, mxtf=False):
     ready = directory/'ready.json'
     env = environment(build)
     env['LD_PRELOAD'] = str(provider)
@@ -31,6 +31,9 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
                    f'-Pmosaix_tracking_audit:output={directory}/tracks.jsonl',
                    f'-PMosaixMille:output={directory}/mille',
                    f'-PMosaixTracking:MosaixCKF:Chi2CutOff={cut}', *extra, 'mosaix-tf-ack:'+endpoint]
+        if mxtf:
+            command.insert(-1, '-Ptelescope_zmq_source:run_number=42')
+            command[-1] = 'mosaix-mxtf-ack:' + endpoint
         if monitor:
             command[3] += ',MosaixChildAudit,MosaixMonitoring'
             command[-1:-1] = [f'-Pmosaix_child_audit:output={directory}/children.jsonl',
@@ -41,11 +44,16 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
             command = [arg for arg in command if not arg.startswith((
                 '-Ptelescope_zmq_source:alignment_volume=', '-Ptelescope_zmq_source:alignment_first_sequence=',
                 '-Ptelescope_zmq_source:run_id=closure'))]
-        sender = [str(build/'streaming_zeromq/MosaixTimeframeSender'), endpoint, '42']
+        binary = 'MosaixMxtfSender' if mxtf else 'MosaixTimeframeSender'
+        sender = [str(build/'streaming_zeromq'/binary), endpoint, '42']
         write_json(directory/'replay.json', dict(receiver=command, sender=sender, sha256=digest(stream)))
         with subprocess.Popen(command, env=env, cwd=directory, stdout=log, stderr=subprocess.STDOUT) as proc:
             try:
                 wait_ready(ready, proc)
+                if mxtf:
+                    from mosaixReplayer.mxtf import receiver_width
+                    if receiver_width(json.loads(ready.read_text()), endpoint, 42) != 50_000_000:
+                        raise ValueError('Expected 50 us MXTF windows')
                 if live:
                     live(proc, sender)
                 elif frames_per_second:
