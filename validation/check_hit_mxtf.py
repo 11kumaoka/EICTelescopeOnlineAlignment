@@ -68,7 +68,7 @@ def launch(out, name, args, env=None):
                 proc.kill()
 
 
-def run(out, build, speed):
+def run(out, build, speed, *, receiver_command=None):
     Geometry().write_xml(out / 'geometry.xml', acts_metadata=True)
     env = os.environ | {k: f'{build}:{os.getenv(k, "")}' for k in ('LD_LIBRARY_PATH', 'JANA_PLUGIN_PATH')}
     ready = out / 'ready.json'
@@ -90,7 +90,7 @@ def run(out, build, speed):
                'mosaix-mxtf-ack:tcp://127.0.0.1:*']
     py = [sys.executable, '-B', '-m']
     with ExitStack() as stack:
-        eic = stack.enter_context(launch(out, 'eic', command, env))
+        eic = stack.enter_context(launch(out, 'eic', receiver_command or command, env))
         wait_ready(ready, eic)
         endpoint = json.loads(ready.read_text())['bound_endpoint']
         builder = stack.enter_context(launch(out, 'builder', py + [
