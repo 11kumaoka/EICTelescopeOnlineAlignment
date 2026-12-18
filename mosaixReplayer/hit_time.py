@@ -150,6 +150,11 @@ class Calibration:
                                        support_ms=(self.stop-self.start)*self.cfg.window_ps/1e9,
                                        compute_s=compute, elapsed_s=elapsed), **fields)
         self.result.setdefault('offsets', None)
+        self.result['intervals'] = dict(zip(('calibration', 'validation'),
+                                            self.cfg.intervals(self.start)))
+        offsets = self.result['offsets']
+        self.result['offsets_us'] = (None if offsets is None else
+                                     {i: d*self.cfg.window_ps/1e6 for i, d in offsets.items()})
         return self.result
 
     def poll(self):
@@ -193,8 +198,14 @@ class Calibration:
         arrival = self.now() if received_at is None else received_at
         if not self.started <= arrival <= self.now():
             raise ValueError('Expected a monotonic arrival time within this attempt')
-        for obs in clock.feed(record):
-            self.observe(obs, profile=clock.profile)
+        try:
+            for obs in clock.feed(record):
+                self.observe(obs, profile=clock.profile)
+        except BufferError:
+            # LocalClock already audited the overflow and blocked its epoch.
+            if not clock.blocked:
+                raise
+            return self._finish('invalid_clock', overflow_layer=clock.layer)
         if record.kind == 3:
             return self.advance(clock, heartbeat_at=arrival)
         return self.poll()

@@ -1,7 +1,6 @@
 """Validate hit-time calibration on trigger-free simulated MXCR. Truth stays in this driver."""
 import argparse
 from collections import defaultdict
-from dataclasses import replace
 from io import BytesIO
 import json
 from pathlib import Path
@@ -65,22 +64,28 @@ def streams(layers, seed, beam, noise, efficiency, hot, suppress):
 def replay(cfg, inputs, paced):
     clocks = {i: LocalClock(i, lambda row: None) for i in cfg.layers}
     job = Calibration(cfg)
+    if job.stop + max(c.lag for c in clocks.values()) > HZ:
+        raise ValueError('Requested support exceeds the one-second simulation')
     for i, raw in inputs:
         for record in iter_records(BytesIO(raw)):
-            job.feed(clocks[i], record)
-    if paced:
-        time.sleep(max(0., 1.-(time.monotonic()-job.started)))
+            if job.feed(clocks[i], record) is not None:
+                break
+        if job.result is not None:
+            break
+    if paced and job.poll() is None:
+        time.sleep(max(0., min(1., cfg.timeout_s)-(time.monotonic()-job.started)))
     # The complete batch arrives together. Measure the wait before decoding pending DATA.
     arrived = time.monotonic()
     heartbeat = next(iter_records(BytesIO(HEARTBEAT_HEADER.pack(3, 0, 0, HZ+1))))
     for clock in clocks.values():
-        job.feed(clock, heartbeat, received_at=arrived)
+        if job.feed(clock, heartbeat, received_at=arrived) is not None:
+            break
     if job.result is None:
         raise RuntimeError('Insufficient heartbeat coverage for selected calibration intervals')
     result = job.result
     result['local_clock'] = {i: dict(c.stats) for i, c in clocks.items()}
     for c in clocks.values():
-        if c.stats['ignored_trigger'] or c.stats['unresolved']:
+        if c.stats['ignored_trigger'] or (c.stats['unresolved'] and result['status'] != 'invalid_clock'):
             raise AssertionError(c.stats)
     return result
 
@@ -115,36 +120,62 @@ def main():
     p.add_argument('--output', required=True, type=Path)
     p.add_argument('--seed', type=int, default=1729)
     p.add_argument('--timeout', type=float, default=5.)
+    p.add_argument('--case', choices=CASES, action='append', help='Repeat for a subset')
+    p.add_argument('--reference-layer', type=int, help='Default 0, or 2 in the four-plane case')
+    p.add_argument('--radius', type=int, default=512, help='Reference search half-width in Windows')
+    p.add_argument('--calibration-ms', type=int, default=100)
+    p.add_argument('--min-pairs', type=int, default=20)
     p.add_argument('--no-plots', action='store_true')
     args = p.parse_args()
+    configs = {}
+    for name in args.case or CASES:
+        reference = args.reference_layer
+        if reference is None:
+            reference = 2 if name == 'four' else 0
+        try:
+            cfg = CalibrationConfig(layers=(0, 1, 2, 4) if name == 'four' else tuple(range(6)),
+                                    reference=reference, radius=args.radius, timeout_s=args.timeout,
+                                    calibration_ms=args.calibration_ms, min_pairs=args.min_pairs)
+        except ValueError as exc:
+            p.error(f'{name}: {exc}')
+        configs[name] = cfg
+
     out = args.output
     out.mkdir()
     summary = {}
-    for name, params in CASES.items():
-        cfg = CalibrationConfig(timeout_s=args.timeout)
-        if name == 'four':
-            cfg = replace(cfg, layers=(0, 1, 2, 4), reference=2)
+    failures = []
+    comparison = {}
+    for name, cfg in configs.items():
+        params = CASES[name]
         inputs = list(streams(cfg.layers, args.seed, *params))
-        result = replay(cfg, inputs, name == 'ideal')
+        try:
+            result = replay(cfg, inputs, name == 'ideal')
+        except ValueError as exc:
+            p.error(str(exc))
+        if name in ('hot', 'suppressed'):
+            comparison[name] = result.get('phases')
         expected = {i: TRUTH[i]-TRUTH[cfg.reference] for i in cfg.layers} if params[0] else None
         actual = result['offsets']
         errors = {i: actual[i]-expected[i] for i in cfg.layers} if actual and expected else None
+        in_range = bool(expected) and max(map(abs, expected.values())) <= cfg.radius
+        passed = (actual == (expected if in_range else None)
+                  and result['status'] == ('synchronized' if in_range else 'ambiguous'))
         result['simulation'] = dict(seed=args.seed, beam_hz=params[0], noise_hz=params[1],
                                     efficiency=params[2], hot_probability=.4 if params[3] else 0.,
                                     suppression=params[4], paced=name == 'ideal',
-                                    expected=expected, error=errors)
+                                    expected=expected, error=errors, passed=passed)
         (out/f'{name}.json').write_text(json.dumps(result, indent=2)+'\n')
-        summary[name] = {k: result[k] for k in ('simulation', 'status', 'offsets', 'timing', 'failed_pairs')}
+        summary[name] = {k: v for k, v in result.items() if k not in ('phases', 'local_clock')}
         print(name, result['status'], actual, result['timing'], flush=True)
-        if actual != expected or result['status'] != ('synchronized' if expected else 'ambiguous'):
-            raise AssertionError((name, result['failed_pairs']))
-        if name == 'hot':
-            dense = result['phases']
-        if name == 'suppressed' and dense != result['phases']:
-            raise AssertionError('Suppression changed correlation histograms')
-        if not args.no_plots:
+        if not passed:
+            failures.append(name)
+        if not args.no_plots and 'phases' in result:
             plot(out, name, result)
     (out/'summary.json').write_text(json.dumps(summary, indent=2)+'\n')
+    if failures:
+        raise SystemExit(f'Calibration checks failed: {failures}. See {out}/summary.json')
+    if len(comparison) == 2 and comparison['hot'] != comparison['suppressed']:
+        raise AssertionError('Suppression changed correlation histograms')
 
 
 if __name__ == '__main__':

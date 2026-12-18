@@ -102,12 +102,35 @@ class HitTimeTests(unittest.TestCase):
                 self.assertIsNone(job.feed(clock, read(heartbeat(job.stop))))
                 job.feed(clock, read(heartbeat(job.stop+clock.lag)))
             self.assertEqual(job.result['offsets'], self.offsets)
+            self.assertEqual(job.result['offsets_us'], {i: d*50 for i, d in self.offsets.items()})
             for layer, d in self.offsets.items():
                 obs = SimpleNamespace(layer=layer, window=start+d, epoch=0)
                 self.assertEqual(job.corrected_window(obs), start)
                 obs.epoch = 1
                 with self.assertRaises(ValueError):
                     job.corrected_window(obs)
+
+    def test_clock_overflow_cannot_confirm_partial_data(self):
+        job = Calibration(self.cfg)
+        clock = LocalClock(0, lambda row: None, max_records=1)
+        self.assertIsNone(job.feed(clock, read(packet(1))))
+        result = job.feed(clock, read(packet(2)))
+        self.assertEqual((result['status'], result['overflow_layer']), ('invalid_clock', 0))
+        self.assertIsNone(result['offsets_us'])
+        self.assertIs(job.feed(clock, read(heartbeat(job.stop+10))), result)
+
+    def test_distinct_timing_and_deadline(self):
+        now = [5.]
+        job = Calibration(self.cfg, now=lambda: now[0])
+        now[0] = 6.5
+        for i in self.cfg.layers:
+            job.feed(LocalClock(i, self.fail), read(heartbeat(job.stop+4)), received_at=6.)
+        timing = job.result['timing']
+        self.assertEqual(timing['anchor_wait_s'], 1.)
+        self.assertEqual(timing['physical_ms'], 25)
+        self.assertEqual(timing['elapsed_s'], 1.5)
+        self.assertEqual(timing['compute_s'], 0.)
+        self.assertEqual(job.result['intervals']['validation'], self.cfg.intervals(0)[1])
 
     def test_idle_timeout_and_clock_reset(self):
         now = [0.]
@@ -117,6 +140,8 @@ class HitTimeTests(unittest.TestCase):
         self.assertIsNone(job.feed(clock, read(heartbeat(20))))
         now[0] = self.cfg.timeout_s
         self.assertEqual(job.poll()['status'], 'timeout')
+        self.assertEqual(job.result['intervals']['calibration'], (24, 524))
+        self.assertIsNone(job.result['offsets_us'])
         self.assertIsNone(job.result['offsets'])
         with self.assertRaises(RuntimeError):
             job.corrected_window(None)
