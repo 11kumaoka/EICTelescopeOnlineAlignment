@@ -3,7 +3,8 @@
 ## 運転経路と対応範囲
 
 - [MOSAIX Run Control](MOSAIX_RUN_CONTROL.md) は外部 MXTF Sender を待ち受ける
-  EICrecon 用 CLI。Geometry は v0 固定で、Mille Batch を保存する。Operator Stop 時は
+  EICrecon 用 CLI と [Web GUI](MOSAIX_RUN_CONTROL.md#web-gui) を提供する。
+  Geometry は v0 固定で、Mille Batch を保存する。Operator Stop 時は
   受付済み TF の処理完了と外部ストリームの完了を分けて確認する。
 - 下記の独立プロセス試験では Pede と品質評価を起動し、運転中に Geometry を更新する。
   [可変基準層と Y/Z/Rx の検証](MOSAIX_REFERENCES.md)、

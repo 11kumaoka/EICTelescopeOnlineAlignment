@@ -1,8 +1,9 @@
-# MOSAIX Run Control — Step 2c
+# MOSAIX Run Control — Step 3
 
 対象は MXTF ACK v3 入力の EICrecon の Configure、Start、状態参照、外部 EOS または Operator Stop による終了と出力検証。既存 SVT の
 [Run Control](RUN_CONTROL.md) と API、設定、保存領域を分離する。
-Sender、Builder、Pede、品質評価、Web Server は管理しない。
+[Web GUI の起動と運転手順](#web-gui) からも同じ CLI の Run を操作できる。
+管理対象は EICrecon のみ。Sender、Builder、NestDAQ、Pede、Monitoring Dashboard は独立して運用する。
 
 ## 操作
 
@@ -364,3 +365,89 @@ bash environment/run.sh python3 -B -m validation.check_mosaix_verify result/step
 Geometry と Batch、ラベル、未完成 Batch の分離、旧 v0 Run の再検証を試験する。
 Monitoring 改善時は旧・新 Snapshot の項目とビンの対応、Unfolder 改善時は子 0 件・複数件、
 順序逆転、Event ID の連続性、Worker 数による差の有無を再確認する。
+
+## Web GUI
+
+### 常駐 Docker と起動手順
+
+リポジトリ直下で実行する。Step 1c と同じビルドと実行環境が必要。
+同じ Docker 内で Web Server と CLI を動かす。Web Server を PID 1 にせず、
+Supervisor の存続を確保する。ホストのブラウザには localhost の同一ポートだけを公開する。
+
+```bash
+image=eicweb/eic_xl@sha256:67c914295a92396040c3051360d70786df9c1ee8458264ad0b83cd1a8ccf3d05
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+mkdir -p result/.environment
+cid=$(docker run -d --rm --init --platform linux/amd64 \
+  -p 127.0.0.1:8091:8091 -e TESTBENCH_IMAGE="$image" \
+  -e MILLEPEDE_PREFIX=/work/external/current \
+  --mount "type=bind,source=$common,target=$common,readonly" \
+  -v "$PWD:/work" -w /work/result/.environment "$image" sleep infinity)
+echo "$cid"
+docker exec -it "$cid" bash -lc 'cd /work && exec python3 -Bu -m calibration.mosaix_run_api --docker-published --port 8091 --output result/mosaix-runs'
+```
+
+[Run Control を開く](http://127.0.0.1:8091/)。Web Server のみを再起動する場合は、
+Web Server の端末で Ctrl+C を押し、同じ cid で最後の docker exec を再実行する。
+ブラウザ終了・再読み込み・サーバー再起動では Stop を要求しない。
+Docker 自体の終了は実行中の全プロセスを停止する。全 Run の終了と検証を確認するまでコンテナを維持する。
+CLI との併用は上記の inside 配列で同じ cid を指定する。別のコンテナからは Receiver の実行を確認できず Stop が無効になる。
+
+* 既定の bind は 127.0.0.1。--docker-published はコンテナ内で全インターフェースに bind するため、
+  上記の localhost ポート転送と信頼できる Docker ネットワークでのみ使う。ユーザー認証・TLS は提供しない。
+  ローカル利用者と同じ権限を持つクライアントを信頼する構成。外部公開しない。
+* --output と --geometry は繰り返し指定できる。GUI から選べる出力先と Geometry JSON の許可リストになる。
+  既定は result/mosaix-runs と geometry/mosaix/development.json。
+  既存の CLI Run は配置された出力先を --output に含める。再処理は既存 CLI の --reprocess-of を使用する。
+* --dashboard は既存 Dashboard の URL。既定は http://127.0.0.1:8080/ 。
+  [Monitoring の手順](MOSAIX_HIT_MONITORING.md) で対象 Run の snapshots を指定し、リンク先で Run ID を照合する。
+  Web GUI は Dashboard の対象 Run を切り替えない。
+* Receiver Endpoint はコンテナから見たアドレス。例の 127.0.0.1 は同一コンテナの Sender 用。
+  Web ポートで MXTF は受信しない。上流の起動、送信、停止は別途行う。
+
+### シフターの操作
+
+1. New Run で Run Number、Geometry と Pose、Endpoint、Active Layers、Workers、
+   Clustering、Unfolder、Tracking、Alignment、Monitoring、Output Directory を選ぶ。
+   6 層 Geometry で 5 層を読むときは非読出し層だけを外し、Reference Layer と最小ヒット数を確認する。
+   Active Layers は入力の期待マスクであり、Sender の設定は変更しない。
+2. Configure で設定を確定する。履歴から同じ Run を選択できる。
+   Start 後は starting から running になり Receiver 準備完了と表示されるまで送信を待つ。
+3. Stop では対象 Run ID を確認する。受付応答は非同期。stopping → draining → verifying の間は
+   終了処理中で、短い状態はポーリング間隔内に通過する場合がある。外部 EOS の場合は Stop 操作不要。
+   Drain 期限超過時は強制終了せず Step 2b の異常時手順に従う。
+4. completed / failed と終了理由、自動検証、出力先を確認する。Verify は確定済み Run の再検証。
+   Verify history を展開して個別判定と保存先を確認する。incomplete の場合はログとプロセスを確認する。
+
+### CLI との対応
+
+| HTTP | 処理 |
+|---|---|
+| GET /api/options | 出力先・Geometry 候補、既定値、Dashboard URL |
+| GET /api/{index}/runs | 出力先の履歴と status() |
+| GET /api/{index}/runs/{id} | status()、監査進捗、終了時検証と再検証履歴 |
+| POST /api/{index}/configure | JSON を一時ファイル経由で configure() に渡す |
+| POST /api/{index}/runs/{id}/start | 固定引数の既存 CLI から start(detach=True) を実行 |
+| POST /api/{index}/runs/{id}/stop | confirm に同一 Run ID を要求し stop() を呼ぶ |
+| POST /api/{index}/runs/{id}/verify | verify() の結果を返す |
+
+index は --output の指定順に 0 起点。POST は application/json と X-Mosaix ヘッダー値 1 を要求する。
+Web 側に独立した Run 状態は保存しない。表示上の stopping は stop.json または stop_requested、
+draining は boundary.json または draining / finalizing / drain_timeout に対応する。
+運転中は transport.log の書き込み済み行を差分集計する。Queue は queued と emitted の差で、
+処理中の親 TF は含まない。バッファ反映前の未取得値は「—」を表示する。低レート・短い Run では
+終了まで未取得のことがある。受付境界、入力終了、Drain の記録と終了時監査で最終件数を確認する。
+運転中のカウンターは識別子監査の合格を意味しない。
+
+### 試験
+
+```bash
+bash environment/run.sh python3 -B -m unittest -v validation.test_mosaix_web
+# 上記 Docker で Web Server のみ停止し、同じ公開ポートを試験側に渡す
+node validation/check_mosaix_web.cjs "$cid" 8091 result/web-check-new result/step2c/stop
+```
+
+Chrome 結合試験はホストの Google Chrome、Node.js、Playwright、Docker CLI を使う。
+新規出力先と Step 2b Stop 結合試験の出力先（Run 305 を含む）を指定する。
+専用コンテナで実施し、Simulation と実測の入力は Step 1c と同じ場所に置く。
+外部 Sender は試験ドライバーが起動する。5 層の試験は 6 層 Simulation の L5 を除き、mask=31 を送る。
