@@ -85,6 +85,11 @@ def replay(folder, config, stream, n, args):
     model.write_xml(folder/'reconstruction.xml', acts_metadata=True)
     reconstruct(args.build, args.provider, folder, stream, n, 15)
     _, stats = audit(folder, n)
+    return read_tracks(folder, model, n, stats)
+
+
+def read_tracks(folder, model, n, stats):
+    """Project recorded residuals into global Y/Z for a static snapshot."""
     basis = {}
     for s in read(folder/'mille/surfaces.json'):
         rot = model.tile_pose(s['layer'], s['tile']).rotation
