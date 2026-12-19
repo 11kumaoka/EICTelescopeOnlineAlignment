@@ -1,4 +1,5 @@
 // MOSAIX PhysicsEvent tracking using the existing telescope ACTS factories.
+#include "MosaixActsToTracks_factory.h"
 #include "MosaixAlignmentTrackSelection_factory.h"
 #include "../factories/tracking/CKFTracking_factory.h"
 #include "../factories/tracking/TrackerMeasurementFromHits_factory.h"
@@ -139,6 +140,15 @@ extern "C" void InitPlugin(JApplication* app) {
       "MosaixAmbiguitySolver", {"MosaixActsStates", "MosaixActsTracks"},
       {"MosaixResolvedActsStates", "MosaixResolvedActsTracks"},
       {.maximum_shared_hits=2, .n_measurements_min=4}, app));
+  // Persist all resolved tracks independently of the Mille selection.
+  app->Add(new JOmniFactoryGeneratorT<eicrecon::telescope::MosaixActsToTracks_factory>(
+      "MosaixActsToTracks", {"MosaixMeasurements", "MosaixSeeds", "MosaixResolvedActsStates",
+                             "MosaixResolvedActsTracks", "TelescopeAlignment"},
+      {"MosaixTrajectories", "MosaixTrackParameters", "MosaixTracks",
+#if EDM4EIC_BUILD_VERSION >= EDM4EIC_VERSION(8, 7, 0)
+       "MosaixTrackLinks",
+#endif
+      }, app));
   app->Add(new JOmniFactoryGeneratorT<eicrecon::telescope::MosaixAlignmentTrackSelection_factory>(
       "MosaixAlignmentTrackSelection",
       {"MosaixResolvedActsTracks", "MosaixResolvedActsStates", "MosaixMeasurements"},

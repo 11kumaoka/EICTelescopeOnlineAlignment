@@ -40,10 +40,10 @@ def run_mxtf(build, output, workers, plugins, params, env, *, send=None):
                 receiver.kill()
 
 
-def replay(build, provider, root, kind, workers, monitor, *, extra=(), send=None, aligned=True):
+def replay(build, provider, root, kind, workers, monitor, *, extra=(), send=None, aligned=True, extra_plugins=()):
     out = root / f"{kind}-{workers}-{'on' if monitor else 'off'}"
     plugins = ["dd4hep", "evaluator", "acts", "algorithms_init", "beam", "MosaixSplitting",
-               "MosaixChildAudit", "MosaixTracking"]
+               "MosaixChildAudit", "MosaixTracking", *extra_plugins]
     env = {key: f"{build}:{os.getenv(key, '')}" for key in ("LD_LIBRARY_PATH", "JANA_PLUGIN_PATH")}
     if aligned:
         env["LD_PRELOAD"] = str(provider)

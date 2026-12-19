@@ -12,6 +12,7 @@ from calibration.alignment.mosaix_lifecycle import verify_pool
 from calibration.alignment.mosaix_quality import WARNING
 from calibration.reconstruction.mosaix import reconstruct
 from research_common import digest
+from validation.mosaix_stream import transport, check_stream
 from validation.check_mosaix_batches import worker, check_files
 from validation.check_mosaix_closure import frame
 
@@ -99,6 +100,12 @@ def exercise(args):
               '-Ptelescope_zmq_source:mosaix_simulation=1',
               '-Ptelescope_zmq_source:allow_simulation_warning=1']
 
+    if args.stream_podio:
+        params += ['-PMosaixSplitting:MosaixHitReconstruction:enableClustering=1',
+                   '-Pmosaix_child_audit:check_seeds=1']
+
+        params += [f'-Pstage:output={root}/done.txt', '-Pstage:fit=1']
+
     def live(proc, sender):
         cmd = worker(root, args.build, 1000)
         cmd[cmd.index('--jobs')+1] = str(box/'jobs')
@@ -106,21 +113,40 @@ def exercise(args):
                 '--mailbox', str(box), '--batches', str(root/'mille'), '--policy', str(root/'policy.json'),
                 '--training', str(stream), '--base-config', str(inputs/'base.json')]
         with subprocess.Popen(cmd) as fit, subprocess.Popen(gate) as quality, \
-                subprocess.Popen(sender, stdin=subprocess.PIPE) as tx:
+                transport(args, sender) as command, subprocess.Popen(command, stdin=subprocess.PIPE) as tx:
             publish(root/'workers.json', dict(pede=cmd, quality=gate, eicrecon_pid=proc.pid,
-                                              quality_pid=quality.pid, fit_pid=fit.pid))
-            data = stream.read_bytes().splitlines(keepends=True)
+                                              quality_pid=quality.pid, fit_pid=fit.pid, sender_pid=tx.pid))
+            data = None if args.stream_podio else stream.read_bytes().splitlines(keepends=True)
             index = 0
+            peaks = dict(eic_kib=0, replayer_kib=0)
 
             def wait(condition):
+                from validation.check_direct_mxcr import peak_kib
                 deadline = time.monotonic()+240
-                while not condition():
-                    if (time.monotonic() > deadline or any(p.poll() is not None for p in (proc, fit, quality))):
+                transient_reads = 0
+                while True:
+                    # A bind mount can briefly expose inconsistent bytes across
+                    # a status-file replacement. Never accept a partial receipt.
+                    try:
+                        if condition():
+                            return
+                        transient_reads = 0
+                    except json.JSONDecodeError:
+                        transient_reads += 1
+                        if transient_reads >= 5:
+                            raise
+                    if args.stream_podio:
+                        peaks['eic_kib'] = max(peaks['eic_kib'], peak_kib(proc.pid))
+                        peaks['replayer_kib'] = max(peaks['replayer_kib'], peak_kib(tx.pid))
+                    if (time.monotonic() > deadline or any(p.poll() is not None for p in (proc, fit, quality, tx))):
                         raise RuntimeError(f'Timed out or worker exited at TF {index}')
                     time.sleep(.05)
 
             def send(stop):
                 nonlocal index
+                if args.stream_podio:
+                    tx.stdin.write(f'{stop}\n'.encode())
+                    index = stop
                 while index < stop:
                     tx.stdin.write(data[index])
                     index += 1
@@ -167,7 +193,9 @@ def exercise(args):
                     publish(box/'resume-v1.json', dict(version=1, snapshot_sha256=active['snapshot_sha256']))
                     wait(lambda: state() == 'collecting')
                     publish(root/'resumed.json', read(box/'lifecycle.json'))
-                tx.stdin.write(data[7200])
+                if args.stream_podio:
+                    publish(root/'memory.json', peaks)
+                tx.stdin.write(b'EOS\n' if args.stream_podio else data[7200])
                 tx.stdin.close()
                 if tx.wait(timeout=60) or proc.wait(timeout=120):
                     raise RuntimeError('Stream failed')
@@ -184,7 +212,7 @@ def exercise(args):
                         child.terminate()
 
     reconstruct(args.build, Path('result/libalgorithms_tracking.so').resolve(), root, stream, 7200, 15,
-                workers=args.workers, extra=params, live=live, monitor=args.monitor, mxtf=args.mxtf,
+                workers=args.workers, extra=params, live=live, stage_timer=args.stream_podio, monitor=args.monitor, mxtf=args.mxtf,
                 source_plugin='MosaixRollbackTestSource' if fault else 'TelescopeStreaming')
 
 
@@ -245,8 +273,15 @@ if __name__ == '__main__':
     parser.add_argument('--pool', type=Path, help='Reuse a frozen evaluation manifest for MXTF preparation')
     parser.add_argument('--mxtf', action='store_true', help='Use six-plane periodic MXTF training input')
     parser.add_argument('--monitor', action='store_true', help='Compare ROOT statistics with the tracking audit')
+    parser.add_argument('--hit-planes', type=Path, help='Trigger-free simulation directory for --stream-podio')
+    parser.add_argument('--stream-podio', action='store_true',
+                        help='Run six independent plane streams via TempTF and standard PODIO output')
     parser.add_argument('--verify-only', action='store_true')
     args = parser.parse_args()
+    if args.hit_planes and not args.stream_podio:
+        parser.error('--hit-planes requires --stream-podio')
+    if args.stream_podio and (not args.monitor or not args.mxtf or args.mode != 'convergence' or args.short_post):
+        parser.error('--stream-podio requires --monitor --mxtf --mode convergence without --short-post')
     if args.short_post and args.mode != 'convergence':
         parser.error('--short-post requires convergence')
     if args.pool and not (args.mxtf and args.mode == 'prepare'):
@@ -265,3 +300,5 @@ if __name__ == '__main__':
         if args.monitor:
             from validation.check_mosaix_integration import verify_monitor
             verify_monitor(args.output)
+        if args.stream_podio:
+            check_stream(args)

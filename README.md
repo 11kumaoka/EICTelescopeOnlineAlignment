@@ -52,6 +52,10 @@ Candidates remain unapproved and are never activated automatically.
 
 ## MOSAIX beamtest
 
+Start with the [MOSAIX Testbeam installation and streaming guide](docs/MOSAIX_TESTBEAM.md)
+for both synchronization modes, the independent processes, automatic alignment,
+[standard PODIO ROOT output](docs/MOSAIX_PODIO.md) and worker comparisons.
+
 Use the [integrated beamtest runbook](docs/MOSAIX_BEAMTEST_REPLAYER.md)
 for six-layer Geometry, KEK beam simulation, MXCR replay and parent TF
 validation in EICrecon. For an existing export, see the

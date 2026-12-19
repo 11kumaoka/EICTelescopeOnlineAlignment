@@ -3,6 +3,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <chrono>
+#include <fstream>
 #include <iostream>
 #include <limits>
 
@@ -37,7 +39,13 @@ MosaixTimeframe parse(const nlohmann::json &doc) {
 
 int main(int argc, char **argv) {
   try {
-    if (argc != 3) throw std::runtime_error("usage: MosaixMxtfSender ENDPOINT STREAM_ID");
+    if (argc != 3 && argc != 4)
+      throw std::runtime_error("usage: MosaixMxtfSender ENDPOINT STREAM_ID [ACK_LOG]");
+    std::ofstream audit;
+    if (argc == 4) {
+      audit.exceptions(std::ios::failbit | std::ios::badbit);
+      audit.open(argv[3]);
+    }
     eic::telescope::streaming::transport::MosaixZmqSender sender(argv[1], std::stoull(argv[2]));
     std::ios::sync_with_stdio(false);
     std::string line;
@@ -45,9 +53,14 @@ int main(int argc, char **argv) {
     while (std::getline(std::cin, line)) {
       if (line == "EOS " + std::to_string(count)) {
         sender.endStream();
+        if (audit.is_open()) audit.close();
         return 0;
       }
       sender.send(parse(nlohmann::json::parse(line)));
+      if (audit.is_open()) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        audit << count << ' ' << std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() << '\n';
+      }
       ++count;
     }
     throw std::runtime_error("missing builder EOS");

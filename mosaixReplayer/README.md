@@ -1,5 +1,7 @@
 # MOSAIX RAW Replayer
 
+[統合版の起動手順と同期方式の選択](../docs/MOSAIX_TESTBEAM.md)
+
 ## Status and scope
 
 Updated 2026-12-12. The MOSAIX development chain connects saved KEK beam,
@@ -13,6 +15,12 @@ See [MXCR DATA, FileSink pilot and ROOT export](docs/mxcr.md) for the measured
 prefix and the six-source pilot configuration.
 
 For the integrated workflow, see [MOSAIX Beamtest simulation and MXCR replay](../docs/MOSAIX_BEAMTEST_REPLAYER.md).
+
+For trigger-free MXCR, see [local Window recovery](docs/mxcr-local-time.md),
+[hit-based inter-plane time calibration](docs/hit-time.md),
+[initial buffering and ordered release](docs/hit-buffer.md), and
+[fixed-width hit timeframes](docs/hit-tf.md).
+See [hit correlation over ZeroMQ](docs/hit-mxtf.md) for the integrated MXTF and EICrecon run.
 
 ## Run the timing reference
 

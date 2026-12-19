@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from heapq import heappop, heappush
 
 from .mxcr import decode
+from .mxcr_local_time import unwrap_candidates
 
 MODULUS = 65536
 SCHEMA = 'mosaix-parent-mxcr-v1'
@@ -28,11 +29,6 @@ class Policy:
         if (self.wait_ms > self.timeout_ms or not self.timeout_ms or not self.max_buffered
                 or self.counter_lag_windows >= MODULUS or self.progress_windows >= MODULUS):
             raise ValueError('Invalid MXCR receipt or counter policy')
-
-
-def unwrap_candidates(window16, lower, upper):
-    first = lower + (window16 - lower) % MODULUS
-    return first, max(0, (upper - first) // MODULUS + 1)
 
 
 class WindowResolver:

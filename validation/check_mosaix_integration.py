@@ -8,6 +8,8 @@ from pathlib import Path
 import ROOT
 import numpy as np
 
+from calibration.reconstruction.mosaix import podio_options
+from validation.check_mosaix_podio import verify as verify_podio
 from calibration.alignment.mille import records as mille_records
 from geometry.mosaix import Geometry, encode
 from research_common import prefix, write_json
@@ -63,7 +65,7 @@ def replay(args, name, workers, enabled, frames, dynamic=False, measured=False):
     else:
         reconstruction_geometry({4: (5, 0)}, xml)
     plugins = ['dd4hep', 'evaluator', 'acts', 'algorithms_init', 'beam', 'MosaixSplitting',
-               'MosaixChildAudit', 'MosaixTracking', 'MosaixMonitoring', 'MosaixMille']
+               'MosaixChildAudit', 'MosaixTracking', 'MosaixMonitoring', 'MosaixMille', 'podio']
     env = {'LD_LIBRARY_PATH': f'{prefix()}/lib:{args.build}:{os.getenv("LD_LIBRARY_PATH", "")}',
            'JANA_PLUGIN_PATH': f'{args.build}:{os.getenv("JANA_PLUGIN_PATH", "")}',
            'LD_PRELOAD': str(args.provider)}
@@ -78,7 +80,9 @@ def replay(args, name, workers, enabled, frames, dynamic=False, measured=False):
               '-Ptelescope_zmq_source:alignment_global_y_mm=0.005']
     if measured:
         params += ['-PMosaixMille:versioned=1', '-PMosaixMille:acceptedTracksPerBatch=1']
+    params += podio_options(root)
     run_mxtf(args.build, root, workers, plugins, params, env, send=sender(frames))
+    verify_podio(root)
     verify_monitor(root)
     children, tracks = [records(root, n) for n in ('children', 'tracks')]
     journal = sorted(map(json.loads, (root/'mille/events.jsonl').read_text().splitlines()),

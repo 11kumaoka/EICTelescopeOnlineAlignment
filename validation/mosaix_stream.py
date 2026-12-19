@@ -1,0 +1,110 @@
+"""Independent MXCR replayer and TempTF processes for the periodic alignment test."""
+from contextlib import contextmanager
+import json
+import subprocess
+import sys
+
+from research_common import write_json, digest
+from validation.check_direct_mxcr import endpoints, wait_ready
+
+
+@contextmanager
+def transport(args, sender):
+    if not args.stream_podio:
+        yield sender
+        return
+
+    root = args.output
+    config = root/'planes.json'
+    directory = root/'builder'
+    layers = [dict(layer=i, endpoint=addr, gta_to_logical_tile=list(range(12)))
+              for i, addr in enumerate(endpoints())]
+    source = args.hit_planes or args.root/'full/mxcr'
+    if args.hit_planes:
+        for row in layers:
+            row.update(active_gta=list(range(12)), zero_suppression=True)
+    sources = [dict(layer=i, endpoint=row['endpoint'], method='connect', chip=f'sim-plane{i}',
+                    file=str(source.resolve()/f'plane{i}.mxcr')) for i, row in enumerate(layers)]
+    mode = 'hit-correlation' if args.hit_planes else 'periodic-trigger'
+    write_json(config, dict(layers=layers, sources=sources, sync_mode=mode))
+    python = [sys.executable, '-B', '-m']
+    replayer = python + ['validation.replay_periodic_planes', str(config)]
+    # Simulated files are in time order. The six closing triggers suffice at
+    # each controlled pause, including the last one before transport EOS.
+    cmd = python + ['mosaixReplayer.direct_mxcr_zmq', '--input-config', str(config),
+                    '--output-dir', str(directory), '--mxtf-sender', sender[0],
+                    '--output-endpoint', sender[1], '--run-number', sender[2],
+                    '--mxtf-ready', str(root/'ready.json'), '--idle-ms', '600000',
+                    '--profile-stream']
+    if args.hit_planes:
+        cmd += ['--sync-mode', mode, '--hit-lag-windows', '0', '--calibration-timeout-ms', '300000']
+    else:
+        cmd += ['--progress-windows', '0', '--timeout-ms', '5000']
+    with subprocess.Popen(cmd) as builder:
+        try:
+            wait_ready(directory/'ready.json', builder)
+            write_json(root/'transport.json', dict(builder=cmd, builder_pid=builder.pid, replayer=replayer))
+            yield replayer
+            if builder.wait(timeout=60):
+                raise RuntimeError('TempTF failed')
+        finally:
+            if builder.poll() is None:
+                builder.terminate()
+
+
+def check_stream(args):
+    from validation.check_mosaix_podio import verify
+    root = args.output
+    summary = json.loads((root/'builder/summary.json').read_text())
+    assert summary['frames'] == 7200 and summary['clean_input']
+    if args.hit_planes:
+        assert summary['sync_mode'] == 'hit-correlation' and list(summary['offsets'].values()) == [0]*6
+    else:
+        assert summary['counters']['publication_grace'] == 7200
+    assert summary['payload_encoding'] == 'mxtf-flatbuffers'
+    # The frozen sample is only a reference for quality and byte-stream checks.
+    reference = args.root/'inputs/training.jsonl'
+    with (root/'builder/wire.jsonl').open() as parents, reference.open() as expected:
+        for i, line in enumerate(parents):
+            frame, ref = json.loads(line), json.loads(next(expected))
+            assert frame['timeframe_id'] == ref['timeframe_id'] == i
+            assert frame['hits'] == ref['hits'], i
+        assert expected.read() == 'EOS 7200\n'
+    stats = verify(root)
+    assert stats['v0'] and stats['v1']
+    stats['reference_sha256'] = digest(reference)
+    write_json(root/'podio.json', dict(stats))
+
+
+def compare_streams(first, second):
+    """Compare the full audit by stable identity, ignoring scheduling and file order."""
+    from validation.check_mosaix_batches import check_files
+    from validation.check_mosaix_monitoring_tracking import records
+
+    def load(root, name):
+        return json.loads((root/name).read_text())
+
+    assert load(first, 'podio.json') == load(second, 'podio.json')
+    boundary = load(first, 'proof.json')['boundaries']
+    assert boundary == load(second, 'proof.json')['boundaries']
+    for version in range(len(boundary)):
+        name = f'mailbox/v{version}.json'
+        assert load(first, name)['snapshot_sha256'] == load(second, name)['snapshot_sha256']
+    for name in ('children', 'tracks'):
+        a, b = (records(root, name) for root in (first, second))
+        for row, other in zip(a, b, strict=True):
+            if name == 'children':
+                version = max(i for i, start in enumerate(boundary) if start <= row['tfID'])
+                assert row['alignmentVersion'] == version
+                row.pop('physicsEventNumber')
+                other.pop('physicsEventNumber')
+            assert row == other, (name, row['tfID'], row['eventID'])
+        print(name, len(a), 'identical')
+    a, b = (check_files(root)[0] for root in (first, second))
+    assert a == b and len(a) == load(first, 'podio.json')['selected']
+    print('Mille', len(a), 'identical')
+
+
+if __name__ == '__main__':
+    from pathlib import Path
+    compare_streams(*map(Path, sys.argv[1:]))

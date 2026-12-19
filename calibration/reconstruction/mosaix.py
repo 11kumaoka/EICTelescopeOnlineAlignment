@@ -11,8 +11,19 @@ from research_common import digest, write_json
 from validation.check_direct_mxcr import wait_ready
 
 
+# Fixed EIC image (EDM4eic >= 8.7). All relation targets belong to the child frame.
+PODIO_COLLECTIONS = ('EventHeader', 'MosaixRawHits', 'MosaixRecHits', 'MosaixMeasurements',
+                     'MosaixSeeds', 'MosaixSeedParameters', 'MosaixTrajectories',
+                     'MosaixTrackParameters', 'MosaixTracks', 'MosaixTrackLinks')
+
+
+def podio_options(directory):
+    return [f'-Ppodio:output_file={directory}/reconstructed.root',
+            '-Ppodio:output_collections=' + ','.join(PODIO_COLLECTIONS)]
+
+
 def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=(), live=None,
-                source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False, mxtf=False):
+                source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False, mxtf=False, stage_timer=False):
     ready = directory/'ready.json'
     env = environment(build)
     env['LD_PRELOAD'] = str(provider)
@@ -34,6 +45,10 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
         if mxtf:
             command.insert(-1, '-Ptelescope_zmq_source:run_number=42')
             command[-1] = 'mosaix-mxtf-ack:' + endpoint
+        command[3] += ',podio'
+        command[-1:-1] = podio_options(directory)
+        if stage_timer:
+            command[3] += ',MosaixStageTimer'
         if monitor:
             command[3] += ',MosaixChildAudit,MosaixMonitoring'
             command[-1:-1] = [f'-Pmosaix_child_audit:output={directory}/children.jsonl',
