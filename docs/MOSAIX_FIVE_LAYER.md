@@ -28,6 +28,40 @@ For live streams supply only the five active input endpoints. No wire-schema
 change is required. Leave the existing reference layer 0 and integration time
 unchanged. Do not start the sixth replayer or pass its endpoint to the builder.
 
+## Optional hardware Plane 00/01 exchange
+
+If the streams from hardware Plane 00 and Plane 01 were assigned to the wrong
+physical sensor positions, keep the six-plane Geometry unchanged and create a
+new receiver configuration with the explicit option:
+
+```sh
+python3 -B -m mosaixReplayer.five_layer_config \
+  --input-config "$OLD_INPUT" --send-config "$OLD_SEND" \
+  --swap-planes-0-1 --output-dir result/five-layer-swap01
+```
+
+For live MXCR input omit `--send-config`. Here `OLD_INPUT` and `OLD_SEND` are
+original, unmapped configurations; generated output directories must be new.
+The `input.json` identifies which original hardware `source_plane` belongs to
+which logical `layer`. The mapping is Plane 00 -> Layer 1, Plane 01 -> Layer 0,
+Plane 02/03/04 -> Layer 2/3/4; Plane 05 remains disabled. The input rows are
+sorted by logical layer; all original hardware endpoints, GTA mappings and
+readout options follow the hardware stream. The replay manifest still uses
+original physical plane IDs, chip names and file paths. No raw bytes are edited.
+
+Supply the generated `input.json` to the existing direct MXCR builder command
+and use the unchanged logical alignment configuration (references 0 and 4).
+Both synchronization modes consume the same logical assignments, and MXTF
+still has active_layer_mask=31. The ordinary helper invocation without
+`--swap-planes-0-1` retains the original identity mapping. Do not run the helper
+again on an already remapped input. Start a new run without reusing alignment
+corrections or monitoring snapshots from the previous mapping.
+
+This option acts before MXTF serialization. If NestDAQ sends MXTF directly
+without this builder, apply the same input mapping in NestDAQ instead; this
+helper does not change MXTF already received by EICrecon. Do not also swap the
+monitoring labels or the Geometry, since this would apply the correction twice.
+
 ## EICrecon and Alignment
 
 Rebuild from the new checkout. All usual EICrecon parameters/plugins and PODIO
