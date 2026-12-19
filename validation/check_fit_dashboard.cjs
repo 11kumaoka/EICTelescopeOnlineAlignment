@@ -40,6 +40,34 @@ async function real(page) {
   assert.equal(data.runs.length,2);
   const groups = data.runs[0].versions;
   assert.deepEqual(groups.map(g=>g.rows.length),[2,4]);
+  const history = page.locator('.chi2-history');
+  const audit = new Map(fs.readFileSync(path.join(run, 'tracks.jsonl'), 'utf8').trim().split('\n')
+    .map(line => JSON.parse(line)).map(e => [e.tfID + '/' + e.eventID, e.alignmentTracks]));
+  const sets = [], means = [];
+  for (const g of groups) {
+    let total = 0, count = 0;
+    for (const b of g.rows.filter(b => b.count === g.size)) {
+      const receipt = read(path.join(run, 'mille', 'v'+g.version+'-batch-'+b.sequence+'.complete.json'));
+      const sum = receipt.events.reduce((s,e) =>
+        s + audit.get(e.tf_id + '/' + e.event_number)[e.track_index].chi2, 0);
+      assert(Math.abs(b.chi2_sum - sum) < 1e-7);
+      sets.push(sum);
+      total += sum;
+      count += b.count;
+    }
+    means.push(total / count);
+  }
+  assert.equal(await history.locator('[data-geometry-change]').count(), 1);
+  for (const [i, values] of [means, sets].entries()) {
+    const labels = await history.locator('svg').nth(i).locator('title').allTextContents();
+    assert.equal(labels.length, values.length);
+    values.forEach((v,j) => assert(labels[j].includes(v.toFixed(4))));
+  }
+  await history.screenshot({path:path.join(output, 'chi2.png')});
+  await history.locator('svg').last().locator('[data-point="2"] circle').click();
+  assert.equal(await page.textContent('.fit-detail code'), groups[1].rows[1].id);
+  await history.locator('svg').first().locator('[data-point="0"] circle').click();
+  assert.equal(await select.inputValue(), '0');
   for (const g of groups) {
     await select.selectOption(String(g.version));
     const rows = page.locator('.fit-list tr[data-status]');
@@ -134,6 +162,10 @@ async function replay(browser) {
     await capture(page,'synthetic-rx');
     copy(result);
     await state('fitted_with_warnings');
+    assert.equal(await page.locator('.chi2-history circle').count(),0);
+    copy('tracks.jsonl');
+    await page.waitForSelector('.chi2-history circle');
+    assert.equal(await page.locator('.chi2-history circle').count(),2);
     assert.match(await page.textContent('.fit-list'),/Not applied/);
     copy('mailbox/v1.json');
     await page.waitForFunction(()=>document.querySelector('.fit-list').textContent.includes('Applied → v1'));

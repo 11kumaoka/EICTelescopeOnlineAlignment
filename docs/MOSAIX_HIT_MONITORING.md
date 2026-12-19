@@ -788,6 +788,27 @@ Fit run は Run ID と Run number の組で選ぶ。各組につき 1 ディレ�
 Fit run の切り替えは上段の Fit 表示にだけ作用する。
 `--alignment-run` を省略すると従来の Snapshot 表示のみになる。
 
+### Alignment に使った Track の χ²
+
+上段の 2 図は選択中の Fit run 全体を表示する。Geometry の選択を変えても
+全履歴が残る。点をクリックすると該当する Geometry または Batch の詳細に移る。
+
+- **Mean χ² per track** の横軸は Alignment iteration。初期 Geometry を 0 とし、
+  適用・復元による Geometry version を使う。Pede 内部の反復回数は数えない。
+  各版で Fit が完了した全セットの χ² 合計を採用 Track の総数で割る。
+- **Total χ² per track set** は Geometry version 順、版内の Batch sequence 順に
+  完全なセットを 1 から通し番号で並べ、各セットの χ² 合計を示す。
+  破線は記録された Geometry version の切り替わり。実機の移動そのものは自動検出しない。
+  セット間で本数が違う場合、点にマウスを置いて平均値と本数を確認する。
+- Mille の complete receipt の tf_id、event_number、track_index を同じ Run の
+  tracks.jsonl の tfID、eventID、alignmentTracks の配列添字に対応付け、
+  ACTS の chi2 を使う。下段の resolved tracks の χ²/NDF とは母集団と定義が異なる。
+  fitted と fitted_with_warnings が対象で、補正の適用有無は問わない。
+  収集中・不完全なセットは除外し、保留・失敗した完全セットの番号は空ける。
+  監査データが揃わない場合、該当セットの合計とその版の平均を保留する。
+
+### Fit の詳細
+
 - **Geometry** は入力版。初期表示は最新の版。選択した版の点か Batch 行を
   クリックすると、完全な Batch ID と 6 層の提案値・統計誤差を確認できる。
   選択中の版と Batch はデータ更新時も維持する。

@@ -159,7 +159,8 @@ function alignmentView(meta, enabled) {
 }
 
 // Use numeric spacing, and break the line across missing versions or measurements.
-function versionChart(title, lines, last, inspect, {counts, batchSize, rollback, display = decimal} = {}) {
+function versionChart(title, lines, last, inspect, {counts, batchSize, rollback, display = decimal,
+    xLabel, xTick, segments = [], focus = false} = {}) {
   const card = element('div', undefined, 'version-chart');
   card.append(element('strong', title));
   function svg(tag, attrs, text) {
@@ -168,19 +169,33 @@ function versionChart(title, lines, last, inspect, {counts, batchSize, rollback,
     if (text !== undefined) node.textContent = text;
     return node;
   }
-  const axis = batchSize ? 'Batch end · alignment tracks' : rollback ? 'Geometry version' : 'Alignment version';
-  const tick = v => batchSize ? format((v + 1) * batchSize) : 'v' + v;
+  const axis = xLabel ?? (batchSize ? 'Batch end · alignment tracks' : rollback ? 'Geometry version' : 'Alignment version');
+  const tick = xTick ?? (v => batchSize ? format((v + 1) * batchSize) : 'v' + v);
   const graph = svg('svg', {viewBox:'0 0 450 188', role:'img', 'aria-label': title + ' by ' + axis});
   card.append(graph);
   const x = v => last ? (batchSize || rollback ? 82 + v / last * 318 : 60 + v / last * 365) : 240;
   if (rollback) for (const v of rollback) {
     graph.append(svg('rect', {x:x(v)-16, y:7, width:32, height:138, fill:'#fff0de', 'data-rollback':v}));
   }
-  let low = 0, high = 0, size = 0;
+  for (const {start, end, version} of segments) {
+    const left = start ? x(start - .5) : 54;
+    const right = end === last ? 432 : x(end + .5);
+    if (start) graph.append(svg('path', {d:'M' + left + ' 4V144', stroke:'#b15b1d',
+      'stroke-dasharray':'4 3', 'data-geometry-change':version}));
+    if (right - left > 16 + String(version).length * 8)
+      graph.append(svg('text', {x:(left + right) / 2, y:12, fill:layerColors[version % layerColors.length]},
+        'v' + version));
+  }
+  let low = focus ? Infinity : 0, high = 0, size = 0;
   for (const line of lines) for (const p of line.points) {
     low = Math.min(low, p.y - (p.error ?? 0));
     high = Math.max(high, p.y + (p.error ?? 0));
     ++size;
+  }
+  if (focus && size) {
+    const pad = Math.max((high - low) * .15, high * .01, 1e-6);
+    low = Math.max(0, low - pad);
+    high += pad;
   }
   if (high === low) {
     high = 1;
@@ -193,7 +208,7 @@ function versionChart(title, lines, last, inspect, {counts, batchSize, rollback,
     for (let k = 0; k <= ticks; ++k) {
       const value = low + (high - low) * k / ticks;
       graph.append(svg('path', {d:'M54 ' + y(value) + 'H432', stroke:'#dce5ee'}),
-        svg('text', {x:47, y:y(value)+4, 'text-anchor':'end'}, Number(value.toPrecision(3))));
+        svg('text', {x:47, y:y(value)+4, 'text-anchor':'end'}, Number(value.toPrecision(focus ? 5 : 3))));
     }
   } else graph.append(svg('text', {x:240, y:85}, 'N/A'));
   if (last !== undefined) {
@@ -210,17 +225,17 @@ function versionChart(title, lines, last, inspect, {counts, batchSize, rollback,
     let prev;
     for (const p of points) {
       const cx = x(p.v) + (p.offset ?? 0), cy = y(p.y);
-      if (!batchSize && prev && p.v === prev.v + 1)
-        graph.append(svg('line', {x1:x(prev.v) + (prev.offset ?? 0), y1:y(prev.y), x2:cx, y2:cy, stroke:color, 'stroke-width':1.8}));
-      const point = svg('g', {[batchSize ? 'data-batch' : 'data-version']:p.v, 'data-series':label});
+      if (!batchSize && prev && p.v === prev.v + 1 && !p.breakBefore)
+        graph.append(svg('line', {x1:x(prev.v) + (prev.offset ?? 0), y1:y(prev.y), x2:cx, y2:cy, stroke:p.color ?? color, 'stroke-width':1.8}));
+      const point = svg('g', {[xLabel ? 'data-point' : batchSize ? 'data-batch' : 'data-version']:p.v, 'data-series':label});
       const error = p.error === undefined ? '' : ' ± ' + decimal(p.error);
-      point.append(svg('title', {}, label + ' · ' + tick(p.v) + ' · ' + display(p.y) + error +
+      point.append(svg('title', {}, (p.label ?? label) + ' · ' + tick(p.v) + ' · ' + display(p.y) + error +
         (p.n === undefined ? '' : ' · n = ' + p.n)));
       if (p.error !== undefined) {
         const top = y(p.y + p.error), bottom = y(p.y - p.error);
         point.append(svg('path', {d:`M${cx} ${top}V${bottom} M${cx-4} ${top}h8 M${cx-4} ${bottom}h8`, stroke:color}));
       }
-      point.append(svg('circle', {cx, cy, r:4, fill:color, stroke:'white'}));
+      point.append(svg('circle', {cx, cy, r:4, fill:p.color ?? color, stroke:'white'}));
       point.onclick = () => inspect(p.v);
       markers.push(point);
       prev = p;
