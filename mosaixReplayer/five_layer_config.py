@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 ACTIVE = list(range(5))
+SWAP_01 = {0: 1, 1: 0, 2: 2, 3: 3, 4: 4}
 
 
 def select_rows(config, key):
@@ -16,8 +17,10 @@ def select_rows(config, key):
     return [dict(by_layer[i]) for i in ACTIVE]
 
 
-def make(input_path, output, send_path=None):
+def make(input_path, output, send_path=None, *, swap_planes_0_1=False):
     inputs = json.loads(input_path.read_text())
+    if 'plane_to_layer' in inputs or any('source_plane' in r for r in inputs['layers']):
+        raise ValueError('Use the original unmapped receiver configuration; do not apply mapping twice')
     inputs['layers'] = select_rows(inputs, 'layers')
     inputs['active_layers'] = ACTIVE
     sends = None
@@ -31,6 +34,16 @@ def make(input_path, output, send_path=None):
             for field in ('file', 'index'):
                 if field in src:
                     src[field] = str((send_path.parent / src[field]).resolve())
+    if swap_planes_0_1:
+        # Keep each physical input's endpoint, GTA permutation, readout mode and
+        # any timing options together. Only its logical layer assignment changes.
+        # Keep Replayer sources in physical-ID order: they send intact MXCR bytes.
+        for row in inputs['layers']:
+            physical = row['layer']
+            row['source_plane'] = physical
+            row['layer'] = SWAP_01[physical]
+        inputs['layers'].sort(key=lambda row: row['layer'])
+        inputs['plane_to_layer'] = {str(plane): layer for plane, layer in SWAP_01.items()}
     output.mkdir(parents=True, exist_ok=False)
     (output / 'input.json').write_text(json.dumps(inputs, indent=2) + '\n')
     if sends is not None:
@@ -41,6 +54,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--input-config', type=Path, required=True)
     parser.add_argument('--send-config', type=Path)
+    parser.add_argument('--swap-planes-0-1', action='store_true',
+                        help='Map hardware Plane 00 to Layer 1 and Plane 01 to Layer 0')
     parser.add_argument('--output-dir', type=Path, required=True)
     args = parser.parse_args()
-    make(args.input_config, args.output_dir, args.send_config)
+    make(args.input_config, args.output_dir, args.send_config, swap_planes_0_1=args.swap_planes_0_1)
