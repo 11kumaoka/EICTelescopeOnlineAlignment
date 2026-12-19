@@ -1,8 +1,10 @@
 """Read back a closed MOSAIX run in a separate ROOT process."""
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
 
+from calibration.mosaix_tf_audit import Audit
 from calibration.mosaix_run_control import _digest, _inspect, _read, _receipt, _save, PODIO_COLLECTIONS
 
 
@@ -11,7 +13,7 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def podio(run, number):
+def podio(run, number, audit):
     import ROOT
     from podio import root_io
 
@@ -22,8 +24,20 @@ def podio(run, number):
         require(set(frame.getAvailableCollections()) == set(PODIO_COLLECTIONS), "PODIO collections")
         header = frame.get("EventHeader")
         require(header.size() == 1 and header.at(0).getRunNumber() == number, "EventHeader run number")
+        meta = json.loads(str(frame.get_parameter("MosaixPhysicsEvent")))
+        audit.check_run(meta["run"])
+        n = frame.get("MosaixTracks").size()
+        audit.child("podio", meta["inputSequence"], meta["tfID"], meta["eventID"], tracks=n)
         events += 1
-        tracks += frame.get("MosaixTracks").size()
+        tracks += n
+    # With no PhysicsEvent the pinned writer closes a metadata-only file.
+    # Do not let an unreadable or unrelated ROOT file pass as an empty run.
+    if not events:
+        with ROOT.TFile.Open(str(run / "reconstructed.root")) as f:
+            require(not f.TestBit(ROOT.TFile.kRecovered) and f.Get("podio_metadata"),
+                    "Missing PODIO metadata or recovered file")
+            tree = f.Get("events")
+            require(not tree or tree.GetEntries() == 0, "Unexpected PODIO events")
     return events, tracks
 
 
@@ -41,7 +55,7 @@ def monitoring(run, manifest, count, events, tracks):
         if events:
             block = summary[str(manifest["config"]["run_number"])]["0"]
             require((block["events"], block["tracks"]) == (events, tracks), "Monitoring tracks")
-    if manifest["config"]["monitoring"]["snapshots"]:
+    if count and manifest["config"]["monitoring"]["snapshots"]:
         index = _read(run / "snapshots/latest.json")
         require(index["run_id"] == run.name and index["timeframes"] == count
                 and index["track_summary"] == summary, "Final snapshot mismatch")
@@ -51,13 +65,14 @@ def monitoring(run, manifest, count, events, tracks):
             require(json.loads(str(f.Get("snapshot_metadata").GetString())) == index, "Snapshot ROOT")
 
 
-def alignment(run, config, events, tracks):
+def alignment(run, config, events, tracks, audit):
     folder = run / "mille"
     selected = rows = 0
     with (folder / "events.jsonl").open() as journal:
         for line in journal:
             row = json.loads(line)
             require(row["run"] == config["run_number"] and row["version"] == 0, "Alignment event")
+            audit.child("mille", row["sequence"], row["tf"], row["event"], selected=len(row["tracks"]))
             selected += len(row["tracks"])
             rows += 1
     require(rows == events, "Alignment journal count")
@@ -83,13 +98,16 @@ def alignment(run, config, events, tracks):
 def verify(run):
     state = _inspect(run)
     require(state["state"] == "verifying" and state["exit_code"] == 0, "Run not ready for verification")
-    count = _receipt(run, state, "eos")["data_messages_emitted"]
+    eos = _receipt(run, state, "eos")
     manifest = state["manifest"]
     config = manifest["config"]
-    events, tracks = podio(run, config["run_number"])
-    monitoring(run, manifest, count, events, tracks)
-    batches = alignment(run, config, events, tracks)
-    return dict(timeframes=count, events=events, tracks=tracks, **batches)
+    with closing(Audit(eos, config["run_number"])) as audit:
+        audit.load(run)
+        events, tracks = podio(run, config["run_number"], audit)
+        monitoring(run, manifest, audit.count, events, tracks)
+        batches = alignment(run, config, events, tracks, audit)
+        return dict(timeframes=audit.count, events=events, tracks=tracks, **batches,
+                    tf_audit=audit.finish(), ack_identity_verified=True)
 
 
 if __name__ == "__main__":

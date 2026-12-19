@@ -394,12 +394,19 @@ def _supervise(run, state, manifest, log):
         state.update(supervisor=_process(os.getpid()), namespace=_namespace())
         _save(run / "state.json", state)
         runtime = _environment()
+        # Runtime instrumentation is independent of the frozen physics settings.
+        runtime["audit_parameters"] = {
+            "telescope_zmq_source:mxtf_audit": str(run / "transport.log"),
+            "MosaixTimeframeSplitter:parent_audit": str(run / "parents.jsonl"),
+            "MosaixMonitoring:audit": str(run / "monitored.txt"),
+        }
         _save(run / "runtime.json", runtime)
         env = environment(REPO / "build/step1")
         env["LD_PRELOAD"] = str(PROVIDER)
         if not runtime["eicrecon"] or runtime["eicrecon"] != _read(run / "environment.json")["eicrecon"]:
             raise ValueError("EICrecon executable missing or changed")
-        cmd = [runtime["eicrecon"], *(f"-P{k}={v}" for k, v in manifest["parameters"].items()),
+        parameters = manifest["parameters"] | runtime["audit_parameters"]
+        cmd = [runtime["eicrecon"], *(f"-P{k}={v}" for k, v in parameters.items()),
                manifest["resource"]]
         with subprocess.Popen(cmd, env=env, cwd=run, stdin=subprocess.DEVNULL,
                               stdout=log, stderr=subprocess.STDOUT) as child:

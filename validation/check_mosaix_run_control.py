@@ -68,14 +68,26 @@ def exercise(root, number, workers, measured, frames):
     data = frames.read_bytes()
     if measured:
         data = data.rstrip() + f"\nEOS {len(data.splitlines())}\n".encode()
-    subprocess.run([REPO / "build/step1/streaming_zeromq/MosaixMxtfSender", endpoint, "73"],
+    peer_log = root / f"{number}.sender-acks"
+    subprocess.run([REPO / "build/step1/streaming_zeromq/MosaixMxtfSender", endpoint, "73", peer_log],
                    input=data, check=True, timeout=120)
     final = wait(run, "completed")
     assert final["reason"] == "external_eos" and final["exit_code"] == 0
     assert _read(run / "termination.json")["reason"] == "external_eos"
     report = _read(run / "verification.json")
-    assert report["passed"] and not report["ack_identity_verified"] and report["events"]
-    if measured:
+    assert report["passed"] and report["ack_identity_verified"]
+    audit = report["tf_audit"]
+    assert audit["receiver_ack_verified"] and not audit["sender_ack_verified"]
+    assert audit["completed"] == audit["ack"] == report["timeframes"] == len(data.splitlines()) - 1
+    assert audit["stream_id"] == 73
+    # Independent evidence from MosaixMxtfSender after REQ received the matching ACK.
+    assert [int(line.split()[0]) for line in peer_log.read_text().splitlines()] == list(range(audit["ack"]))
+    if number in (201, 202):
+        assert report["events"] == 0 and audit["zero_child_tfs"] == audit["completed"]
+        assert (run / "reconstructed.root").stat().st_size > 0
+    elif measured:
+        assert report["events"] and any(json.loads(line)["children"] > 1
+                                        for line in (run / "parents.jsonl").read_text().splitlines())
         assert report["tracks"] == report["selected"] == 0
     else:
         assert report["tracks"] and report["complete_batches"] and report["partial_tracks"]
@@ -83,6 +95,8 @@ def exercise(root, number, workers, measured, frames):
     print(number, workers, report, flush=True)
     audits = sorted(map(json.loads, (run / "tracks.jsonl").read_text().splitlines()),
                     key=lambda row: (row["tfID"], row["eventID"]))
+    audit.pop("finish_order_inversions")
+    audit.pop("repeated_acks")
     return {k: v for k, v in report.items() if k != "run_id"}, audits
 
 
@@ -98,3 +112,10 @@ if __name__ == "__main__":
         one, four = [exercise(output, 100 + 10 * measured + w, w, measured, frames) for w in (1, 4)]
         assert one[0] == four[0], (one[0], four[0])
         assert one[1] == four[1], "Worker-dependent track audit"
+    for number, frames in ((201, []), (202, [[], [[0, 0, 10, 10, 1]]])):
+        source = output / f"{number}.jsonl"
+        with source.open("x") as f:
+            for seq, hits in enumerate(frames):
+                print(json.dumps(dict(timeframe_id=seq, hits=hits)), file=f)
+            print("EOS", len(frames), file=f)
+        exercise(output, number, 4, False, source)

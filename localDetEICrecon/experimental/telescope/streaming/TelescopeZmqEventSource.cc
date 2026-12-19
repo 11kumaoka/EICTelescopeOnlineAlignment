@@ -4,6 +4,7 @@
 
 #include "MosaixTimeframeConversion.h"
 #include "MosaixZmqTransport.h"
+#include "MosaixQueueCommit.h"
 #include "TelescopeTimeframeSerialization.h"
 #include "TelescopeZmqTransport.h"
 
@@ -308,6 +309,48 @@ void insertFrameIntoEvent(
 
 } // namespace
 
+// A single run owns one stream. MXTF v3 enforces timeframeId == sequence.
+// Buffer compact records and flush on EOS/close; no per-TF history is retained.
+class TelescopeZmqEventSource::Journal {
+  std::mutex mutex;
+  std::unique_ptr<FILE, decltype(&std::fclose)> out;
+  uint64_t streamId{}, emitted{}, finished{};
+  bool closed{};
+  void write(const char* stage, uint64_t stream, uint64_t seq, uint64_t tf) {
+    if (std::fprintf(out.get(), "%s %ju %ju %ju\n", stage, uintmax_t(stream),
+                     uintmax_t(seq), uintmax_t(tf)) < 0)
+      throw JException("Cannot write MXTF audit");
+  }
+  void flush() {
+    if (std::fflush(out.get()) != 0) throw JException("Cannot flush MXTF audit");
+  }
+public:
+  explicit Journal(const std::string& path) : out(std::fopen(path.c_str(), "wx"), &std::fclose) {
+    if (!out) throw JException("Cannot create MXTF journal");
+  }
+  void record(const char* stage, uint64_t stream, uint64_t seq, uint64_t tf) {
+    std::lock_guard lock(mutex);
+    write(stage, stream, seq, tf);
+  }
+  void emit(uint64_t stream, uint64_t seq, uint64_t tf) {
+    std::lock_guard lock(mutex);
+    streamId = stream;
+    ++emitted;
+    write("emitted", stream, seq, tf);
+  }
+  void finish(uint64_t tf) {
+    std::lock_guard lock(mutex);
+    write("finished", streamId, tf, tf);
+    ++finished;
+    if (closed && finished == emitted) flush();
+  }
+  void closeInput() {
+    std::lock_guard lock(mutex);
+    closed = true;
+    flush();
+  }
+};
+
 class TelescopeZmqEventSource::ReceiverWorker {
 public:
   enum class ItemKind { data, endOfStream, error };
@@ -320,8 +363,8 @@ public:
   };
 
   ReceiverWorker(std::string endpoint,
-                 eic::telescope::streaming::transport::TransportOptions options, bool mxtf)
-      : m_endpoint(std::move(endpoint)), m_options(std::move(options)),
+                 eic::telescope::streaming::transport::TransportOptions options, bool mxtf, Journal* journal)
+      : m_journal(journal), m_endpoint(std::move(endpoint)), m_options(std::move(options)),
         m_capacity(m_options.highWaterMark > 0
                        ? static_cast<std::size_t>(m_options.highWaterMark)
                        : 1U) {
@@ -402,6 +445,11 @@ private:
     std::unique_ptr<Receiver> receiver;
     try {
       receiver = std::make_unique<Receiver>(m_endpoint, m_options);
+      if constexpr (std::is_same_v<Receiver, MosaixZmqReceiver>) {
+        if (m_journal) receiver->onRepeatedAck([this](uint64_t stream, uint64_t seq) {
+          m_journal->record("reack", stream, seq, seq);
+        });
+      }
       {
         std::lock_guard lock(m_mutex);
         m_boundEndpoint = receiver->boundEndpoint();
@@ -425,7 +473,7 @@ private:
         QueuedItem item;
         try {
           if constexpr (std::is_same_v<Receiver, MosaixZmqReceiver>) {
-            auto decoded = receiver->receiveNext();
+            auto decoded = receiver->receivePending();
             // Queue only the decoded hits and transport identity.
             item.message = std::move(decoded.wire);
             std::vector<std::uint8_t>().swap(item.message.payload);
@@ -438,6 +486,21 @@ private:
         }
         const bool isEnd = item.message.kind == StreamMessageKind::endOfStream;
         item.kind = isEnd ? ItemKind::endOfStream : ItemKind::data;
+        if constexpr (std::is_same_v<Receiver, MosaixZmqReceiver>) {
+          if (!isEnd) {
+            const auto stream = item.message.streamId;
+            const auto seq = item.message.sequence;
+            const auto tf = item.timeframe->timeframeId;
+            if (!commitMosaixData([&] { return enqueue(std::move(item)); },
+                                  [&] { receiver->acknowledgeLast(); },
+                                  [&](const char* stage) {
+                                    if (m_journal) m_journal->record(stage, stream, seq, tf);
+                                  })) break;
+            continue;
+          }
+          // Publish EOS to JANA only if the transport reply succeeded.
+          receiver->acknowledgeLast();
+        }
         if (!enqueue(std::move(item)) || isEnd) {
           break;
         }
@@ -469,6 +532,7 @@ private:
     }
   }
 
+  Journal* m_journal;
   std::string m_endpoint;
   eic::telescope::streaming::transport::TransportOptions m_options;
   std::size_t m_capacity;
@@ -496,6 +560,7 @@ TelescopeZmqEventSource::TelescopeZmqEventSource(
       throw JException("SVT alignment requires an event-level source");
     SetLevel(JEventLevel::Timeslice);
   }
+  if (m_mxtf) EnableFinishEvent();
   SetTypeName("TelescopeZmqEventSource");
   SetPrefix("telescope_zmq_source");
   SetCallbackStyle(CallbackStyle::ExpertMode);
@@ -780,7 +845,9 @@ void TelescopeZmqEventSource::Open() {
   try {
     if (m_mxtf)
       eic::telescope::streaming::validateMosaixConversionOptions({*m_runNumber, *m_windowPs});
-    m_receiver = std::make_unique<ReceiverWorker>(m_endpoint, options, m_mxtf);
+    if (m_mxtf && !(*m_auditFile).empty())
+      m_journal = std::make_unique<Journal>(*m_auditFile);
+    m_receiver = std::make_unique<ReceiverWorker>(m_endpoint, options, m_mxtf, m_journal.get());
   } catch (const std::exception &error) {
     throw JException("ZeroMQ受信threadの開始に失敗しました: " +
                      std::string(error.what()));
@@ -832,8 +899,14 @@ void TelescopeZmqEventSource::Open() {
                         << LOG_END;
 }
 
+void TelescopeZmqEventSource::FinishEvent(JEvent &event) {
+  if (m_journal && event.GetLevel() == JEventLevel::Timeslice)
+    m_journal->finish(event.GetEventNumber());
+}
+
 void TelescopeZmqEventSource::Close() {
   m_receiver.reset();
+  if (m_journal) m_journal->closeInput();
   LOG_INFO(GetLogger()) << "ZeroMQ JEventSourceを終了しました" << LOG_END;
 }
 
@@ -1007,6 +1080,8 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
         << ", event=" << event.GetEventNumber()
         << ", run=" << event.GetRunNumber()
         << ", RawTrackerHits=" << rawHitObjects << LOG_END;
+    if (m_journal)
+      m_journal->emit(received.streamId, received.sequence, item->timeframe->timeframeId);
     return Result::Success;
   } catch (const std::exception &error) {
     throw JException("ZeroMQ timeframeのJEvent変換に失敗しました: " +

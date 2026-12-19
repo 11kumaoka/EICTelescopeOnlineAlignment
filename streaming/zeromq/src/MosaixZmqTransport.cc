@@ -36,6 +36,12 @@ MosaixZmqReceiver::MosaixZmqReceiver(std::string_view endpoint,
     : receiver(endpoint, acknowledged(options, true)) {}
 
 ReceivedMosaixMessage MosaixZmqReceiver::receiveNext() {
+  auto message = receivePending();
+  acknowledgeLast();
+  return message;
+}
+
+ReceivedMosaixMessage MosaixZmqReceiver::receivePending() {
   ReceivedMosaixMessage result{receiver.receiveNext(), std::nullopt};
   const auto &wire = result.wire;
   if (wire.kind == StreamMessageKind::data) {
@@ -45,7 +51,6 @@ ReceivedMosaixMessage MosaixZmqReceiver::receiveNext() {
     result.timeframe = deserializeMosaixCommonTimeframe(wire.payload);
     checkId(*result.timeframe, wire.sequence);
   }
-  receiver.acknowledgeLast();
   return result;
 }
 

@@ -484,6 +484,7 @@ public:
   std::uint16_t version{};
   std::uint64_t streamId{};
   std::uint64_t expectedSequence{};
+  RepeatObserver repeatObserver;
   Header lastAcknowledgedHeader{};
   std::vector<std::uint8_t> lastAcknowledgedPayload;
   bool hasLastAcknowledgedMessage{};
@@ -567,6 +568,8 @@ ReceivedStreamMessage TimeframeReceiver::receiveNext() {
         }
         sendAcknowledgement(m_impl->socket, message.header.streamId,
                             message.header.sequence);
+        if (m_impl->repeatObserver)
+          m_impl->repeatObserver(message.header.streamId, message.header.sequence);
         continue;
       }
 
@@ -656,6 +659,10 @@ ReceivedStreamMessage TimeframeReceiver::receiveNext() {
     m_impl->failed = true;
     throw;
   }
+}
+
+void TimeframeReceiver::onRepeatedAck(RepeatObserver observer) {
+  m_impl->repeatObserver = std::move(observer);
 }
 
 void TimeframeReceiver::acknowledgeLast() {

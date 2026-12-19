@@ -1,4 +1,5 @@
 #include "MosaixZmqTransport.h"
+#include "MosaixQueueCommit.h"
 #include "MosaixTimeframe_generated.h"
 
 #include <zmq.hpp>
@@ -115,6 +116,45 @@ struct Peer {
   }
 };
 
+void queueBoundary() {
+  const auto data = serializeMosaixCommonTimeframe({0, {}});
+  for (int fault = 0; fault < 5; ++fault) {
+    Peer peer;
+    peer.send(header(1, 3, 0, data.size()), data);
+    auto pending = peer.receiver.receivePending();
+    peer.req.set(zmq::sockopt::rcvtimeo, 80);
+    zmq::message_t reply;
+    std::vector<MosaixTimeframe> queue;
+    std::vector<std::string> stages;
+    auto commit = [&] {
+      return commitMosaixData([&] {
+        require(!peer.req.recv(reply), "ACK while waiting for queue capacity");
+        if (fault == 1) return false;
+        if (fault == 2) throw std::runtime_error("queue failure");
+        queue.push_back(std::move(*pending.timeframe));
+        return true;
+      }, [&] {
+        require(queue.size() == 1, "no ownership at ACK");
+        if (fault == 3) throw std::runtime_error("send failure");
+        peer.receiver.acknowledgeLast();
+      }, [&](const char* stage) {
+        stages.emplace_back(stage);
+        if (fault == 4 && stages.back() == "ack") throw std::runtime_error("journal failure");
+      });
+    };
+    if (fault == 4) rejects(commit, "journal failure");
+    else if (fault >= 2) rejects(commit, fault == 2 ? "queue failure" : "send failure");
+    else require(commit() == (fault == 0), "wrong admission result");
+    if (!fault || fault == 4) peer.ack(0);
+    else require(!peer.req.recv(reply), "unexpected wire ACK");
+    if (!fault || fault >= 3) {
+      require(queue.size() == 1 && queue.front().timeframeId == 0, "lost registered TF");
+      require(stages == std::vector<std::string>{"queued", "accepted", fault == 3 ? "ack_failed" : "ack"},
+              "bad audit order");
+    } else require(queue.empty() && stages.empty(), "accepted without registration");
+  }
+}
+
 void wireTests() {
   const auto data = serializeMosaixCommonTimeframe({0, {}});
   Peer{}.reject(data, 255, 0, "payload encoding");
@@ -145,6 +185,11 @@ void wireTests() {
       peer.reject(serializeMosaixCommonTimeframe({0, {{1, 2, 3, 4, 5}}}), 3, 0,
                   "内容の異なる再送");
     } else {
+      int repeats = 0;
+      peer.receiver.onRepeatedAck([&](auto id, auto seq) {
+        require(id == stream && seq == 0, "wrong repeat identity");
+        ++repeats;
+      });
       peer.send(h, data);
       auto next = std::async(std::launch::async, [&] { return peer.receiver.receiveNext(); });
       peer.ack(0);
@@ -152,13 +197,18 @@ void wireTests() {
       require(next.get().wire.kind == StreamMessageKind::endOfStream,
               "duplicate delivered twice");
       peer.ack(1);
+      require(repeats == 1, "missing repeat ACK audit");
     }
   }
 }
 } // namespace
 
-int main() {
+int main(int argc, char**) {
   try {
+    if (argc > 1) {
+      queueBoundary();
+      return 0;
+    }
     roundTrip();
     wireTests();
   } catch (const std::exception &e) {

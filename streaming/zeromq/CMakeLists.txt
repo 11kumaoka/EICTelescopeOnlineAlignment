@@ -55,6 +55,7 @@ if(BUILD_TESTING)
   add_executable(MosaixZmqTransportTest tests/MosaixZmqTransportTest.cc)
   target_link_libraries(MosaixZmqTransportTest PRIVATE MosaixZmqTransport)
   add_test(NAME MosaixZmqTransportTest COMMAND MosaixZmqTransportTest)
+  add_test(NAME MosaixQueueBoundaryTest COMMAND MosaixZmqTransportTest queue)
 
   add_executable(TelescopeZmqTransportTest
     tests/TelescopeZmqTransportTest.cc)

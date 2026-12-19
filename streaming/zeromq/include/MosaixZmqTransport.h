@@ -35,6 +35,12 @@ public:
   // ACK confirms validated reception only, never EICrecon reconstruction.
   // A validation failure leaves the request unacknowledged and ends the stream.
   ReceivedMosaixMessage receiveNext();
+  // A queued consumer must take ownership before replying to a DATA request.
+  ReceivedMosaixMessage receivePending();
+  void acknowledgeLast() { receiver.acknowledgeLast(); }
+  void onRepeatedAck(TimeframeReceiver::RepeatObserver observer) {
+    receiver.onRepeatedAck(std::move(observer));
+  }
 
 private:
   TimeframeReceiver receiver;

@@ -1,4 +1,4 @@
-# MOSAIX Run Control — Step 1c
+# MOSAIX Run Control — Step 2a
 
 対象は MXTF ACK v3 入力の EICrecon の Configure、Start、状態参照、外部 EOS 終了と出力検証。既存 SVT の
 [Run Control](RUN_CONTROL.md) と API、設定、保存領域を分離する。
@@ -126,7 +126,7 @@ Receiver を適切なインターフェースに bind する。外部にポー�
 | starting | 起動権を取得。receiver 記録の存在だけでは受信準備を保証しない |
 | running | プロセス生成後に ready.json の schema、PID、Run ID、番号、endpoint、MXTF、ACK v3 が一致 |
 | verifying | EICrecon が終了コード0で終了し、外部 EOS 記録を確認。別プロセスで ROOT 読み戻し中 |
-| completed | PODIO、Monitoring、Alignment の検証に成功 |
+| completed | TF 識別子、子イベント、PODIO、Monitoring、Alignment の検証に成功 |
 | failed | 実行失敗、受信記録不一致、EOS 不足、出力検証失敗など |
 | incomplete | Configure 未完了、監督プロセス消失、または受信プロセスを確認できない状態 |
 
@@ -139,8 +139,8 @@ PID だけを使った操作や、無通信時間による異常判定はしな�
 
 termination.json は終了コードと終了理由、verification.json は読み戻したイベント数、
 トラック数、Mille の採用数・完全バッチ数・残数を記録する。外部 EOS は既存の
-Receiver が発行した eos.json を照合する。ACK 識別子ごとの突合は未実施で、
-ack_identity_verified=false として区別する。未完成 Mille バッチは採用済みの
+Receiver が発行した eos.json を照合する。Receiver の ACK 送信と TF 完了の対応は
+以下の監査で確認する。未完成 Mille バッチは採用済みの
 残りとして保存し、完全バッチとは区別する。Pede によるフィットや Geometry の
 自動切替は行わない。
 
@@ -148,10 +148,79 @@ ack_identity_verified=false として区別する。未完成 Mille バッチは
 
 ```bash
 bash environment/run.sh python3 -B -m validation.check_mosaix_run_control \
-  result/step1c-new --simulation result/e2e/small/built/frames.jsonl \
+  result/step2a-new --simulation result/e2e/small/built/frames.jsonl \
   --measured result/step1a/frames.jsonl
 ```
 
 出力先は新規ディレクトリを指定する。Simulation は EOS 行付き、実測は TF のみの
 JSONL を使う。テストドライバが別プロセスの既存 MosaixMxtfSender に入力を渡す。
 Run Control 自身には送信機能を持たせない。
+
+## Step 2a の TF 監査
+
+固定 EIC イメージで `cmake --build build/step1 -j2` を再実行する。
+Step 1b/1c の frozen manifest の物理設定を維持し、Start 時に監査用パラメータを
+runtime.json の audit_parameters に追加する。旧版プラグインで必要な記録が
+得られない場合は正常完了としない。過去の completed Run は当時の判定を維持する。
+
+### 受付と ACK
+
+従来は MosaixZmqReceiver::receiveNext が復号・検証・ACK を終えてから
+ReceiverWorker が FIFO の空きを待っていた。現在の EICrecon の MXTF 経路では
+receivePending で検証済み DATA を受け取り、容量制限付き FIFO への登録に成功した
+時点を受理とする。FIFO が満杯の間は ACK を保留する。送信と JANA 側の取り出しは
+並行できる。登録拒否・例外では ACK を送らない。送信が失敗しても登録済み項目を
+取り消さず、受信エラーをその後ろに置いて Run を失敗させる。正常 EOS を代替生成しない。
+
+既存の ETZ1 v3 では REQ 側が ACK 待ちタイムアウト時に同じ要求を再送する。
+REP 側は直前に ACK した DATA とヘッダ・全ペイロードが同じ場合だけ再 ACK する。
+再配送はしない。同じ Sequence の異なる内容、飛び番号、Stream ID 変更、
+Sequence と TF ID の不一致は拒否する。既存の単体 Receiver と SVT で使用する
+受信 API は維持した。EOS は DATA 件数に含めない。
+
+### 記録の読み方
+
+| 記録 | 判定に使う情報 |
+| --- | --- |
+| transport.log | 1行に段階、Stream ID、Sequence、TF ID。queued と accepted は同じ登録成功を示す。ack は初回送信成功、reack は再送への応答、ack_failed は初回送信失敗 |
+| emitted / finished（同ログ） | JEventSource::Emit 成功時と JANA の親 Timeslice の FinishEvent 通知。処理順は任意 |
+| parents.jsonl | Unfolder が判定した inputSequence、tfID、必要な子の数。子 0 件も記録 |
+| monitored.txt | 親の Run Number、TF ID、Alignment Version |
+| children.jsonl / tracks.jsonl | 子の識別子、Tracking と Alignment 選別結果 |
+| mille/events.jsonl | 子ごとの採用記録。採用 0 件でも子を照合 |
+| reconstructed.root | 標準 PODIO を再読込し、MosaixPhysicsEvent の inputSequence、tfID、eventID と Track 数を照合 |
+
+1 Run に 1 Stream、Sequence は 0 から連続し、MXTF の TF ID は Sequence と
+等しい。EOS にある Stream ID を全行で共有し、この制約を検査した上で Sequence
+を一時 DB のキーとする。Stream ID のない下流の記録は同じ Run 内の親に結合する。
+子はさらに eventID を使う。入力の総数だけで合否を決めない。各段階で重複を拒否し、
+EOS Sequence 未満の全 TF を照合する。親ごとに必要な子の数を N とし、
+各子の全段階に 0 から N−1 までの ID が一度ずつ現れることを確認する。
+最後に監視 ROOT、Snapshot、Mille バッチと終了コードを含めて正常終了を判定する。
+
+子が 0 件の TF も親の監視、Unfolder 記録、FinishEvent が必要。
+Run 全体で Physics Event が 0 件なら固定版の標準 Writer は podio_metadata のみの
+ROOT を生成する。0 TF では Snapshot の発行契機がないので latest.json を要求しない。
+monitoring.root の検証は常に実施する。
+
+verification.json の tf_audit に各段階の照合件数、子 0 件の TF 数、再 ACK 回数、
+完了順が直前より小さくなった回数を記録する。ack_identity_verified と
+receiver_ack_verified は Receiver 側の確認。Sender 側の受信は Run Control からは
+観測できないため sender_ack_verified=false とする。結合試験では独立の Sender が
+ACK 検証後に残した *.sender-acks を試験側で全件照合する。
+
+### 適用範囲と試験
+
+Receiver 内には全履歴を保持せず、監査ログはバッファ付きで出力する。
+終了後の検証は一時 SQLite DB（ページキャッシュ目標 4 MiB）を使用する。
+ディスク使用量は TF と子の数に比例する。正常 EOS 時の監査であり、
+プロセス強制終了や電源断後の永続 Queue・再実行保証、Operator Stop、Drain は対象外。
+
+```bash
+ctest --test-dir build/step1 -R 'MosaixQueueBoundaryTest|MosaixZmqTransportTest' --output-on-failure
+python3 -B -m unittest -v validation.test_mosaix_tf_audit
+```
+
+境界試験では実際の REQ/REP と同じ登録・応答処理を使い、登録拒否、登録例外、
+ACK 送信例外、ACK 直後の監査例外を注入する。結合試験には実測の複数子 TF、
+空 TF、ヒットありで子 0 件、DATA なしの外部 EOS を含む。

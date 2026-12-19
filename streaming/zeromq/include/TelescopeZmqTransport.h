@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -128,6 +129,8 @@ public:
   const std::string &boundEndpoint() const;
   ReceivedStreamMessage receiveNext();
   void acknowledgeLast();
+  using RepeatObserver = std::function<void(std::uint64_t, std::uint64_t)>;
+  void onRepeatedAck(RepeatObserver observer);
   ReceivedTimeframe receiveSingleTimeframe();
 
 private:
