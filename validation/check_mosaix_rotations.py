@@ -15,11 +15,11 @@ from validation.check_mosaix_closure import CASES, reconstruction_config
 from validation.check_mosaix_mille import ray
 
 
-def startup(mode, angle):
-    config = reconstruction_config(CASES['combined'] if mode in ('full', 'yzrx') else {})
+def startup(mode, angle, single_layer=None):
+    config = reconstruction_config(CASES['combined'] if single_layer is None and mode in ('full', 'yzrx') else {})
     for layer, axis in model({'mode': mode}).values():
         move = config['updates'][0].setdefault(str(layer), dict(translation_mm=[0.]*3, rotation_vector_rad=[0.]*3))
-        if axis.startswith('R'):
+        if axis.startswith('R') and single_layer in (None, layer):
             move['rotation_vector_rad']['XYZ'.index(axis[-1].upper())] = (-1)**layer * angle
     return config
 
@@ -73,7 +73,7 @@ def derivatives(folder, config):
 def run(args, mode, mrad):
     root = args.output/f'{mode}-{mrad:g}'
     root.mkdir(parents=True)
-    config = startup(mode, mrad/1000)
+    config = startup(mode, mrad/1000, args.single_layer)
     geometry(config).write_xml(root/'reconstruction.xml', acts_metadata=True)
     params = ['-PMosaixMille:versioned=1', '-PMosaixMille:acceptedTracksPerBatch=1000',
               f'-PMosaixSplitting:alignmentConfig={Path("calibration/alignment/config").resolve()}/mosaix_{mode}.json']
@@ -113,6 +113,7 @@ if __name__ == '__main__':
     parser.add_argument('--stream', type=Path, default=Path('result/step5c/inputs/training.jsonl'))
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--build', type=Path, default=Path('build/step1'))
+    parser.add_argument('--single-layer', type=int, choices=range(1, 5))
     parser.add_argument('--cut', type=float, default=15.)
     parser.add_argument('--frames', type=int, default=2100)
     parser.add_argument('--modes', nargs='+', default=['Rx','Ry','Rz','yzrx','full'])

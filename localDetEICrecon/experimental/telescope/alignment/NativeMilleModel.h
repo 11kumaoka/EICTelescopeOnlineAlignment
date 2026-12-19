@@ -9,7 +9,12 @@
 
 #include <algorithms/tracking/ActsGeometryProvider.h>
 #include <Eigen/Cholesky>
+#include <stdexcept>
 namespace eicrecon::telescope {
+struct NonFiniteDerivative : std::runtime_error {
+  NonFiniteDerivative() : std::runtime_error("Non-finite native measurement derivatives") {}
+};
+
 struct NativeEquation {
   Acts::Vector2 prediction;
   Acts::Matrix<2,4> local;

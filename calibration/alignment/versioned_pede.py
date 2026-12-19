@@ -48,6 +48,17 @@ def independent_solution(binary, labels, count, mosaix):
     return expected, normal
 
 
+def normalized_spectrum(normal):
+    # Normalize profiled design columns to unit norm, removing mm/rad scale.
+    norm = np.sqrt(np.diag(normal))
+    if not np.all(np.isfinite(norm) & (norm > 0)):
+        raise ValueError("Unobservable parameter")
+    eigenvalues = np.linalg.eigvalsh(normal / np.outer(norm, norm))
+    if eigenvalues[0] <= 0:
+        raise ValueError("Non-positive normalized information")
+    return dict(eigenvalues=eigenvalues.tolist(), condition_number=float(eigenvalues[-1]/eigenvalues[0]))
+
+
 def pede_errors(normal, identity):
     # Keep the original translation-only cross-check and its fixture contract.
     if identity.get("mode", "yz") == "yz":
@@ -120,6 +131,7 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
         sigma = np.sqrt(covariance.diagonal())
         eigenvalues = np.linalg.eigvalsh(normal)
         extra = dict(rank=int(np.linalg.matrix_rank(normal)), binary_sha256=before,
+                     normalized_normal=normalized_spectrum(normal),
                      normal_eigenvalues=eigenvalues.tolist(), data_only_errors=sigma.tolist(),
                      condition_number=float(np.linalg.cond(normal)),
                      correlation=(covariance/np.outer(sigma, sigma)).tolist(),

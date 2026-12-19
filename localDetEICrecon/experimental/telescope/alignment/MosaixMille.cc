@@ -78,7 +78,7 @@ struct Row {
 
 class MosaixMilleProcessor final : public JEventProcessor {
   std::filesystem::path directory;
-  bool diagnostics;
+  bool diagnostics, auditFailures;
   size_t batchSize;
   std::optional<uint64_t> run;
 #ifdef TELESCOPE_MILLE_ZMQ
@@ -266,8 +266,8 @@ class MosaixMilleProcessor final : public JEventProcessor {
   }
 
 public:
-  MosaixMilleProcessor(std::string path, bool audit, size_t size)
-      : directory(std::filesystem::absolute(path)), diagnostics(audit), batchSize(size) {
+  MosaixMilleProcessor(std::string path, bool audit, size_t size, bool failures)
+      : directory(std::filesystem::absolute(path)), diagnostics(audit), auditFailures(failures), batchSize(size) {
 #ifndef TELESCOPE_MILLE_ZMQ
     if (batchSize) throw std::runtime_error("Batch mode requires TELESCOPE_BUILD_ZMQ_TRANSPORT");
 #endif
@@ -323,6 +323,7 @@ public:
     if (batchSize && state.snapshotHash.empty()) {
       if (identity.is_null()) {
         identity = ::telescope::mosaixIdentity(*GetApplication(), false);
+        if (auditFailures) identity["derivative_failure_audit"] = true;
         runId = GetApplication()->GetJParameterManager()->GetParameterValue<std::string>("telescope_zmq_source:run_id");
       }
       state.snapshotHash = ::telescope::mosaixSnapshot(identity, context->version, (*snapshot)->correction);
@@ -342,7 +343,20 @@ public:
         throw std::runtime_error("MOSAIX surface does not apply the assigned correction");
     for (const auto track : container) {
       Json report = {{"track", track.index()}};
-      writeTrack(track, *measurements, *geometry, *context, metadata, report);
+      try {
+        writeTrack(track, *measurements, *geometry, *context, metadata, report);
+      } catch (const NonFiniteDerivative&) {
+        // All equations are evaluated before opening a record. No partial write.
+#ifdef TELESCOPE_MILLE_ZMQ
+        if (auditFailures && batchSize && accepted) {
+          ++state.rejected["nonFiniteDerivative"];
+          --accepted;
+          entry["nonFiniteDerivative"].push_back(track.index());
+          continue;
+        }
+#endif
+        throw;
+      }
 #ifdef TELESCOPE_MILLE_ZMQ
       if (batchSize) {
         auto& current = state.current;
@@ -389,10 +403,13 @@ extern "C" void InitPlugin(JApplication* app) {
   bool diagnostics = false;
   app->SetDefaultParameter("MosaixMille:output", path, "New directory for versioned MOSAIX Mille files");
   app->SetDefaultParameter("MosaixMille:diagnostics", diagnostics, "Include native equations in events.jsonl");
+  bool auditFailures = false;
+  app->SetDefaultParameter("MosaixMille:auditDerivativeFailures", auditFailures,
+                           "Diagnostic batches only: count and exclude non-finite derivative tracks");
   bool versioned = false;
   int size = 1000;
   app->SetDefaultParameter("MosaixMille:versioned", versioned, "Seal batches while streaming");
   app->SetDefaultParameter("MosaixMille:acceptedTracksPerBatch", size, "Selected tracks per sealed file");
   if (size <= 0) throw std::runtime_error("Expected a positive MOSAIX batch size");
-  app->Add(new eicrecon::telescope::MosaixMilleProcessor(path, diagnostics, versioned ? size : 0));
+  app->Add(new eicrecon::telescope::MosaixMilleProcessor(path, diagnostics, versioned ? size : 0, auditFailures));
 }
