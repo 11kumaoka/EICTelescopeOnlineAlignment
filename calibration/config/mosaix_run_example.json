@@ -1,0 +1,13 @@
+{
+  "run_number": 42,
+  "geometry": {"config": "geometry/mosaix/development.json", "pose": "nominal"},
+  "endpoint": "tcp://127.0.0.1:5555",
+  "active_layers": [0, 1, 2, 3, 4, 5],
+  "workers": 4,
+  "clustering": true,
+  "unfolder": {"min_track_hits": 3, "search_window_range": 1},
+  "tracking": {"chi2_cut_off": 15},
+  "alignment": {"accepted_tracks_per_batch": 1000, "diagnostics": false},
+  "monitoring": {"reference_layer": 0, "snapshots": true},
+  "output_directory": "result/mosaix-runs"
+}

@@ -5,6 +5,7 @@
 
 #include "MosaixTimeframeConversion.h"
 #include "MosaixZmqTransport.h"
+#include "MosaixQueueCommit.h"
 #include "TelescopeTimeframeSerialization.h"
 #include "TelescopeZmqTransport.h"
 
@@ -23,7 +24,11 @@
 #include <podio/CollectionBase.h>
 #include <podio/Frame.h>
 
+#include <sys/file.h>
 #include <cerrno>
+#ifdef MOSAIX_STOP_TEST_ONLY
+#include "StopTestBarrier.h"
+#endif
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
@@ -309,9 +314,61 @@ void insertFrameIntoEvent(
 
 } // namespace
 
+// A single run owns one stream. MXTF v3 enforces timeframeId == sequence.
+// Buffer compact records and flush on EOS/close; no per-TF history is retained.
+class TelescopeZmqEventSource::Journal {
+  std::mutex mutex;
+  std::unique_ptr<FILE, decltype(&std::fclose)> out;
+  uint64_t streamId{}, emitted{}, finished{};
+  bool closed{};
+  std::filesystem::path control;
+  void drained() {
+    flush();
+    if (!control.empty())
+      writeNewJson(control / "drained.json", {{"pid", ::getpid()}, {"finished", finished},
+        {"monotonic_ns", std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()}});
+  }
+  void write(const char* stage, uint64_t stream, uint64_t seq, uint64_t tf) {
+    if (std::fprintf(out.get(), "%s %ju %ju %ju\n", stage, uintmax_t(stream),
+                     uintmax_t(seq), uintmax_t(tf)) < 0)
+      throw JException("Cannot write MXTF audit");
+  }
+  void flush() {
+    if (std::fflush(out.get()) != 0) throw JException("Cannot flush MXTF audit");
+  }
+public:
+  explicit Journal(const std::string& path) : out(std::fopen(path.c_str(), "wx"), &std::fclose) {
+    if (!out) throw JException("Cannot create MXTF journal");
+  }
+  void record(const char* stage, uint64_t stream, uint64_t seq, uint64_t tf) {
+    std::lock_guard lock(mutex);
+    write(stage, stream, seq, tf);
+  }
+  void emit(uint64_t stream, uint64_t seq, uint64_t tf) {
+    std::lock_guard lock(mutex);
+    streamId = stream;
+    ++emitted;
+    write("emitted", stream, seq, tf);
+  }
+  void finish(uint64_t tf) {
+    std::lock_guard lock(mutex);
+    write("finished", streamId, tf, tf);
+    ++finished;
+    if (closed && finished == emitted) drained();
+  }
+  void closeInput(const std::string& directory) {
+    std::lock_guard lock(mutex);
+    control = directory;
+    closed = true;
+    if (finished == emitted) drained();
+    else flush();
+  }
+};
+
 class TelescopeZmqEventSource::ReceiverWorker {
 public:
-  enum class ItemKind { data, endOfStream, error };
+  enum class ItemKind { data, endOfStream, operatorStop, error };
 
   struct QueuedItem {
     ItemKind kind{ItemKind::data};
@@ -321,11 +378,17 @@ public:
   };
 
   ReceiverWorker(std::string endpoint,
-                 eic::telescope::streaming::transport::TransportOptions options, bool mxtf)
-      : m_endpoint(std::move(endpoint)), m_options(std::move(options)),
+                 eic::telescope::streaming::transport::TransportOptions options, bool mxtf, Journal* journal,
+                 const std::string& control)
+      : m_control(control), m_journal(journal), m_endpoint(std::move(endpoint)), m_options(std::move(options)),
         m_capacity(m_options.highWaterMark > 0
                        ? static_cast<std::size_t>(m_options.highWaterMark)
                        : 1U) {
+    if (!m_control.empty()) {
+      if (!mxtf || !m_journal) throw JException("Operator Stop requires audited MXTF");
+      m_gate.reset(std::fopen((m_control / "admission.lock").c_str(), "r+"));
+      if (!m_gate) throw JException("Cannot open MXTF admission lock");
+    }
     m_thread = std::thread(&ReceiverWorker::run, this, mxtf);
 
     std::unique_lock lock(m_mutex);
@@ -368,6 +431,60 @@ private:
     return m_stopRequested;
   }
 
+  struct AdmissionLock {
+    int fd;
+    explicit AdmissionLock(FILE* gate) : fd(::fileno(gate)) {
+      if (::flock(fd, LOCK_EX)) throw JException("MXTF admission lock failed");
+    }
+    ~AdmissionLock() { ::flock(fd, LOCK_UN); }
+  };
+
+  bool requested() const {
+    return m_gate && std::filesystem::exists(m_control / "stop.json");
+  }
+
+  // Sole producer. Wait outside the admission lock so Stop also works with
+  // a saturated FIFO. The last check and ownership transfer are indivisible
+  // with respect to the CLI's atomic publication of stop.json.
+  bool admit(QueuedItem item) {
+    if (!m_gate) return enqueue(std::move(item));
+    std::unique_lock lock(m_mutex);
+    while (!m_stopRequested && m_queue.size() >= m_capacity) {
+      if (requested()) return false;
+      m_spaceCondition.wait_for(lock, std::chrono::milliseconds(20));
+    }
+    if (m_stopRequested) return false;
+    {
+      AdmissionLock guard(m_gate.get());
+      if (requested()) return false;
+      m_stream = item.message.streamId;
+      m_queue.push_back(std::move(item));
+      ++m_accepted;
+    }
+    lock.unlock();
+    m_dataCondition.notify_one();
+    return true;
+  }
+
+  // This marker is internal to the FIFO, never a wire EOS. It occupies one
+  // extra control slot and cannot overtake DATA even when the FIFO is full.
+  void seal(QueuedItem terminal, bool rejected = false) {
+    const bool external = terminal.kind == ItemKind::endOfStream;
+    std::lock_guard lock(m_mutex);
+    AdmissionLock guard(m_gate.get());
+    if (external) m_stream = terminal.message.streamId;
+    const bool stopped = requested();
+    if (!external && !stopped) throw JException("Unrequested MXTF closure");
+    writeNewJson(m_control / "boundary.json",
+      {{"pid", ::getpid()}, {"run_id", m_control.filename().string()},
+       {"reason", stopped ? "operator_stop" : "external_eos"},
+       {"external_eos_received", external}, {"accepted", m_accepted},
+       {"stream_id", m_stream}, {"queued_at_close", m_queue.size()},
+       {"capacity", m_capacity}, {"unaccepted_data", rejected}});
+    m_queue.push_back(std::move(terminal));
+    m_dataCondition.notify_one();
+  }
+
   bool enqueue(QueuedItem item) {
     std::unique_lock lock(m_mutex);
     m_spaceCondition.wait(lock, [this] {
@@ -403,6 +520,11 @@ private:
     std::unique_ptr<Receiver> receiver;
     try {
       receiver = std::make_unique<Receiver>(m_endpoint, m_options);
+      if constexpr (std::is_same_v<Receiver, MosaixZmqReceiver>) {
+        if (m_journal) receiver->onRepeatedAck([this](uint64_t stream, uint64_t seq) {
+          m_journal->record("reack", stream, seq, seq);
+        });
+      }
       {
         std::lock_guard lock(m_mutex);
         m_boundEndpoint = receiver->boundEndpoint();
@@ -424,9 +546,14 @@ private:
     try {
       while (!stopRequested()) {
         QueuedItem item;
+        if (requested()) {
+          item.kind = ItemKind::operatorStop;
+          seal(std::move(item));
+          break;
+        }
         try {
           if constexpr (std::is_same_v<Receiver, MosaixZmqReceiver>) {
-            auto decoded = receiver->receiveNext();
+            auto decoded = receiver->receivePending();
             // Queue only the decoded hits and transport identity.
             item.message = std::move(decoded.wire);
             std::vector<std::uint8_t>().swap(item.message.payload);
@@ -439,6 +566,40 @@ private:
         }
         const bool isEnd = item.message.kind == StreamMessageKind::endOfStream;
         item.kind = isEnd ? ItemKind::endOfStream : ItemKind::data;
+        if constexpr (std::is_same_v<Receiver, MosaixZmqReceiver>) {
+          if (!isEnd) {
+            const auto stream = item.message.streamId;
+            const auto seq = item.message.sequence;
+            const auto tf = item.timeframe->timeframeId;
+            if (!commitMosaixData([&] { return admit(std::move(item)); },
+                                  [&] {
+#ifdef MOSAIX_STOP_TEST_ONLY
+                                    stopTestBarrier("before_ack", seq);
+#endif
+                                    receiver->acknowledgeLast();
+                                  },
+                                  [&](const char* stage) {
+                                    if (m_journal) m_journal->record(stage, stream, seq, tf);
+                                  })) {
+              if (!stopRequested()) {
+                QueuedItem end;
+                end.kind = ItemKind::operatorStop;
+                seal(std::move(end), true);
+              }
+              break;
+            }
+            continue;
+          }
+          // Publish EOS to JANA only if the transport reply succeeded.
+#ifdef MOSAIX_STOP_TEST_ONLY
+          stopTestBarrier("received_eos", 0);
+#endif
+          receiver->acknowledgeLast();
+          if (m_gate) {
+            seal(std::move(item));
+            break;
+          }
+        }
         if (!enqueue(std::move(item)) || isEnd) {
           break;
         }
@@ -470,6 +631,11 @@ private:
     }
   }
 
+  std::filesystem::path m_control;
+  std::unique_ptr<FILE, decltype(&std::fclose)> m_gate{nullptr, &std::fclose};
+  uint64_t m_accepted{};
+  nlohmann::json m_stream = nullptr;
+  Journal* m_journal;
   std::string m_endpoint;
   eic::telescope::streaming::transport::TransportOptions m_options;
   std::size_t m_capacity;
@@ -497,6 +663,7 @@ TelescopeZmqEventSource::TelescopeZmqEventSource(
       throw JException("SVT alignment requires an event-level source");
     SetLevel(JEventLevel::Timeslice);
   }
+  if (m_mxtf) EnableFinishEvent();
   SetTypeName("TelescopeZmqEventSource");
   SetPrefix("telescope_zmq_source");
   SetCallbackStyle(CallbackStyle::ExpertMode);
@@ -807,7 +974,9 @@ void TelescopeZmqEventSource::Open() {
   try {
     if (m_mxtf)
       eic::telescope::streaming::validateMosaixConversionOptions({*m_runNumber, *m_windowPs});
-    m_receiver = std::make_unique<ReceiverWorker>(m_endpoint, options, m_mxtf);
+    if (m_mxtf && !(*m_auditFile).empty())
+      m_journal = std::make_unique<Journal>(*m_auditFile);
+    m_receiver = std::make_unique<ReceiverWorker>(m_endpoint, options, m_mxtf, m_journal.get(), *m_controlDir);
   } catch (const std::exception &error) {
     throw JException("ZeroMQ受信threadの開始に失敗しました: " +
                      std::string(error.what()));
@@ -859,8 +1028,14 @@ void TelescopeZmqEventSource::Open() {
                         << LOG_END;
 }
 
+void TelescopeZmqEventSource::FinishEvent(JEvent &event) {
+  if (m_journal && event.GetLevel() == JEventLevel::Timeslice)
+    m_journal->finish(event.GetEventNumber());
+}
+
 void TelescopeZmqEventSource::Close() {
   m_receiver.reset();
+  if (m_journal && !m_finished) m_journal->closeInput("");
   LOG_INFO(GetLogger()) << "ZeroMQ JEventSourceを終了しました" << LOG_END;
 }
 
@@ -872,6 +1047,9 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
     throw JException("ZeroMQ JEventSourceがOpenされていません");
   }
 
+#ifdef MOSAIX_STOP_TEST_ONLY
+  stopTestBarrier("before_pop", m_dataMessagesEmitted);
+#endif
   auto item = m_receiver->waitForItem(std::chrono::milliseconds(*m_timeoutMs));
   if (!item.has_value()) {
     return Result::FailureTryAgain;
@@ -887,14 +1065,15 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
       throw JException("ZeroMQ streamの受信に失敗しました: 不明な例外");
     }
   }
-  if (item->kind == ReceiverWorker::ItemKind::endOfStream) {
-    if (item->message.sequence != m_dataMessagesEmitted) {
+  const bool operatorEnd = item->kind == ReceiverWorker::ItemKind::operatorStop;
+  if (operatorEnd || item->kind == ReceiverWorker::ItemKind::endOfStream) {
+    if (!operatorEnd && item->message.sequence != m_dataMessagesEmitted) {
       throw JException(
           "ZeroMQ EOS sequenceとJEventへ変換済みDATA数が一致しません: sequence=" +
           std::to_string(item->message.sequence) + ", emitted=" +
           std::to_string(m_dataMessagesEmitted));
     }
-    if (!m_mailboxPath.empty() && !m_active.is_null()) {
+    if (!operatorEnd && !m_mailboxPath.empty() && !m_active.is_null()) {
       m_active["eos"] = true;
       replaceJson(m_mailboxPath/"active.json", m_active);
     }
@@ -910,7 +1089,7 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
                                       m_lastStreamId, m_lastDataSequence,
                                       m_lastEventNumber, m_lastRunNumber));
         }
-        if (!m_eosPath.empty()) {
+        if (!operatorEnd && !m_eosPath.empty()) {
           writeNewJson(
               m_eosPath,
               withPayloadCompatibility(GetLevel() == JEventLevel::Timeslice, m_mxtf,
@@ -929,7 +1108,15 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
                          std::string(error.what()));
       }
     }
+    if (!(*m_controlDir).empty())
+      writeNewJson(std::filesystem::path(*m_controlDir) / "input_end.json",
+                   {{"pid", ::getpid()}, {"emitted", m_dataMessagesEmitted}});
+    if (m_journal) m_journal->closeInput(*m_controlDir);
     m_finished = true;
+    if (operatorEnd) {
+      LOG_INFO(GetLogger()) << "Operator Stop: emitted " << m_dataMessagesEmitted << " MXTF" << LOG_END;
+      return Result::FailureFinished;
+    }
     LOG_INFO(GetLogger()) << "ZeroMQ streamのEOSを受信しました: stream_id="
                           << item->message.streamId
                           << ", sequence=" << item->message.sequence << LOG_END;
@@ -1046,6 +1233,8 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
         << ", event=" << event.GetEventNumber()
         << ", run=" << event.GetRunNumber()
         << ", RawTrackerHits=" << rawHitObjects << LOG_END;
+    if (m_journal)
+      m_journal->emit(received.streamId, received.sequence, item->timeframe->timeframeId);
     return Result::Success;
   } catch (const std::exception &error) {
     throw JException("ZeroMQ timeframeのJEvent変換に失敗しました: " +

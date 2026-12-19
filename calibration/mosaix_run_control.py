@@ -1,0 +1,692 @@
+"""Configure, supervise and inspect MOSAIX MXTF EICrecon runs."""
+import argparse
+from contextlib import contextmanager
+from datetime import datetime, timezone
+import fcntl
+import hashlib
+import io
+import ipaddress
+import json
+import math
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import subprocess
+import socket
+import sys
+import tempfile
+import time
+import uuid
+
+from calibration.reconstruction.mosaix import PODIO_COLLECTIONS
+from geometry.mosaix import Geometry, encode
+
+REPO = Path(__file__).resolve().parents[1]
+MAX_INT = 2**31 - 1
+RUN_ID = re.compile(r"run-([1-9][0-9]{0,9})-[0-9a-f]{32}")
+ARTIFACTS = {
+    "log": "eicrecon.log", "podio": "reconstructed.root",
+    "monitoring": "monitoring.root", "snapshots": "snapshots",
+    "alignment": "mille", "children": "children.jsonl", "tracks": "tracks.jsonl",
+    "ready": "ready.json", "progress": "progress.json", "eos": "eos.json",
+    "termination": "termination.json", "verification": "verification.json",
+}
+
+
+def _unique(pairs):
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON key")
+    return obj
+
+
+def _read(path):
+    if not path.is_file() or path.is_symlink():
+        raise ValueError(f"Expected a regular file: {path}")
+    value = json.loads(path.read_bytes(), object_pairs_hook=_unique)
+    json.dumps(value, allow_nan=False)
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected JSON object in {path}")
+    return value
+
+
+def _fields(obj, keys):
+    if type(obj) is not dict or set(obj) != set(keys.split()):
+        raise ValueError(f"Expected fields {keys}")
+
+
+def _integer(value, low=1, high=MAX_INT):
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"Expected integer in [{low}, {high}], got {value!r}")
+
+
+def _path(value):
+    if type(value) is not str or not value.strip() or any(c in value for c in '\r\n\0,'):
+        raise ValueError("Invalid path")
+    return (REPO / value).resolve()
+
+
+def _validate(c):
+    _fields(c, "run_number geometry endpoint active_layers workers clustering unfolder "
+            "tracking alignment monitoring output_directory")
+    _integer(c["run_number"])
+    _integer(c["workers"], 1, 256)
+    _fields(c["geometry"], "config pose")
+    _path(c["geometry"]["config"])
+    if type(c["geometry"]["pose"]) is not str:
+        raise ValueError("Invalid geometry pose")
+    endpoint = c["endpoint"]
+    match = isinstance(endpoint, str) and re.fullmatch(r"tcp://([0-9.]+|\*):([1-9][0-9]{0,4})", endpoint)
+    if not match or int(match[2]) > 65535:
+        raise ValueError("Expected tcp://IPv4:port or tcp://*:port")
+    if match[1] != "*":
+        addr = ipaddress.IPv4Address(match[1])
+        if addr.is_multicast or addr.is_reserved:
+            raise ValueError("Invalid bind address")
+    layers = c["active_layers"]
+    if type(layers) is not list or not 3 <= len(layers) <= 6:
+        raise ValueError("Expected 3 to 6 active layers for tracking")
+    for layer in layers:
+        _integer(layer, 0, 5)
+    if len(set(layers)) != len(layers):
+        raise ValueError("Duplicate active layer")
+    _fields(c["unfolder"], "min_track_hits search_window_range")
+    _integer(c["unfolder"]["min_track_hits"], 3, len(layers))
+    _integer(c["unfolder"]["search_window_range"], 0)
+    _fields(c["tracking"], "chi2_cut_off")
+    cut = c["tracking"]["chi2_cut_off"]
+    if type(cut) not in (int, float) or not 0 < cut < math.inf:
+        raise ValueError("Expected positive finite CKF cut")
+    _fields(c["alignment"], "accepted_tracks_per_batch diagnostics")
+    _integer(c["alignment"]["accepted_tracks_per_batch"])
+    _fields(c["monitoring"], "reference_layer snapshots")
+    ref = c["monitoring"]["reference_layer"]
+    _integer(ref, 0, 5)
+    if ref not in layers:
+        raise ValueError("Inactive monitoring reference")
+    for flag in (c["clustering"], c["alignment"]["diagnostics"], c["monitoring"]["snapshots"]):
+        if type(flag) is not bool:
+            raise ValueError("Expected boolean switch")
+    root = _path(c["output_directory"])
+    if any(RUN_ID.fullmatch(p.name) for p in (root, *root.parents)):
+        raise ValueError("Cannot nest outputs inside a Run Directory")
+    return root
+
+
+def _parameters(c, run):
+    # Values are resolved JANA parameters, never shell arguments.
+    files = {key: str(run / name) for key, name in ARTIFACTS.items()}
+    source = "telescope_zmq_source:"
+    return {
+        "plugins_to_ignore": "default",
+        "plugins": "log,TelescopeStreaming,dd4hep,evaluator,acts,algorithms_init,beam,"
+                   "MosaixSplitting,MosaixChildAudit,MosaixTracking,MosaixMille,MosaixMonitoring,podio",
+        "nthreads": c["workers"],
+        "dd4hep:xml_files": str(run / "geometry.xml"),
+        "acts:MaterialMap": "",
+        source + "run_id": run.name,
+        source + "run_number": c["run_number"],
+        **{source + key + "_file": files[key] for key in ("ready", "progress", "eos")},
+        "MosaixSplitting:MosaixHitReconstruction:enableClustering": int(c["clustering"]),
+        "mosaix_split_timeframes": 1,
+        **{"MosaixTimeframeSplitter:" + k: v for k, v in c["unfolder"].items()},
+        "mosaix_seed_tracks": 1,
+        "MosaixTracking:MosaixCKF:Chi2CutOff": c["tracking"]["chi2_cut_off"],
+        "mosaix_child_audit:output": files["children"],
+        "mosaix_tracking_audit:output": files["tracks"],
+        # Initialize the existing alignment context without scheduling a physical shift.
+        "MosaixSplitting:eventAlignment": 1,
+        source + "alignment_volume": encode(4, 0, 0, 0),
+        source + "alignment_first_sequence": str(2**64 - 1),
+        source + "alignment_global_y_mm": 0,
+        "MosaixMille:output": files["alignment"],
+        "MosaixMille:versioned": 1,
+        "MosaixMille:diagnostics": int(c["alignment"]["diagnostics"]),
+        "MosaixMille:acceptedTracksPerBatch": c["alignment"]["accepted_tracks_per_batch"],
+        "MosaixMonitoring:referenceLayer": c["monitoring"]["reference_layer"],
+        "MosaixMonitoring:trackEnabled": 1,
+        "MosaixMonitoring:snapshotEnabled": int(c["monitoring"]["snapshots"]),
+        "MosaixMonitoring:snapshotDirectory": files["snapshots"],
+        "MosaixMonitoring:output": files["monitoring"],
+        "podio:output_file": files["podio"],
+        "podio:output_collections": ",".join(PODIO_COLLECTIONS),
+    }
+
+
+def _digest(path):
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _environment():
+    git = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
+                         capture_output=True, text=True)
+    provider = REPO / "result/libalgorithms_tracking.so"
+    return dict(commit=git.stdout.strip() or None, image=os.getenv("TESTBENCH_IMAGE"),
+                python=platform.python_version(), platform=platform.platform(),
+                eicrecon=shutil.which("eicrecon"), mille_prefix=os.getenv("MILLEPEDE_PREFIX"),
+                provider_sha256=_digest(provider) if provider.is_file() else None,
+                controller_sha256=_digest(Path(__file__)))
+
+
+def _sync(directory):
+    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+@contextmanager
+def _lock(root, exclusive):
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def _save(path, value):
+    data = json.dumps(value, sort_keys=True, indent=2, allow_nan=False) + "\n"
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as tmp:
+        tmp.write(data)
+        tmp.flush()
+        os.fsync(tmp.fileno())
+    os.replace(tmp.name, path)
+    _sync(path.parent)
+
+
+def _inspect(run):
+    match = RUN_ID.fullmatch(run.name)
+    if not match or run.is_symlink() or not run.is_dir():
+        raise ValueError("Invalid Run Directory")
+    identity = dict(run_id=run.name, run_number=int(match[1]))
+    state_file = run / "state.json"
+    if not os.path.lexists(state_file):
+        return dict(**identity, state="incomplete")
+    state = _read(state_file)
+    if state.get("state") == "configured":
+        _fields(state, "run_id run_number state configured_at manifest_sha256")
+    elif state.get("state") not in ("starting", "running", "verifying", "completed", "failed", "incomplete"):
+        raise ValueError("Unknown run state")
+    datetime.fromisoformat(state["configured_at"] if isinstance(state["configured_at"], str) else "")
+    _integer(state["run_number"])
+    if any(state.get(k) != v for k, v in identity.items()):
+        raise ValueError("Invalid run state")
+    manifest = run / "manifest.json"
+    frozen = _read(manifest)
+    if _digest(manifest) != state.get("manifest_sha256") or frozen.get("run_id") != run.name:
+        raise ValueError("Run manifest mismatch")
+    for name in ("geometry.json", "geometry.xml", "environment.json"):
+        path = run / name
+        if path.is_symlink() or not path.is_file() or _digest(path) != frozen["sha256"][name]:
+            raise ValueError(f"Snapshot mismatch: {name}")
+    if state["state"] == "completed":
+        termination = _read(run / "termination.json")
+        report = _read(run / "verification.json")
+        if (termination.get("run_id") != run.name or termination.get("exit_code") != 0
+                or termination.get("reason") not in ("external_eos", "operator_stop")
+                or report.get("run_id") != run.name
+                or report.get("passed") is not True or state.get("exit_code") != 0):
+            raise ValueError("Invalid completion evidence")
+        if termination["reason"] == "operator_stop" or "drain_timed_out" in termination:
+            if (state.get("drain_timed_out") is not False or termination["drain_timed_out"]
+                    or report["termination_reason"] != termination["reason"]
+                    or report["external_stream_complete"] != (termination["reason"] == "external_eos")
+                    or not all(report.get(key) is True for key in (
+                        "accepted_tf_complete", "ack_identity_verified", "podio_verified",
+                        "monitoring_verified", "alignment_verified"))):
+                raise ValueError("Inconsistent drain verification")
+    return dict(**state, manifest=frozen)
+
+
+def status(output_directory, run_id):
+    root = _path(str(output_directory))
+    if not RUN_ID.fullmatch(run_id):
+        raise ValueError("Invalid Run ID")
+    with _lock(root, False):
+        run = root / run_id
+        result = _inspect(run)
+        if result["state"] in ("starting", "running", "verifying"):
+            try:
+                with _lock(run, False):
+                    # If the supervisor just finished, read its final publication.
+                    result = _inspect(run)
+                    if result["state"] in ("starting", "running", "verifying"):
+                        result.update(state="incomplete", reason="supervisor_lost")
+            except BlockingIOError:
+                result = _inspect(run)
+                _observe(result)
+        return result
+
+
+def configure(config_file, *, reprocess_of=None):
+    c = _read(Path(config_file))
+    root = _validate(c)
+    geometry = _read(_path(c["geometry"]["config"]))
+    try:
+        xml = Geometry(geometry, pose=c["geometry"]["pose"]).compact(acts_metadata=True)
+    except (TypeError, KeyError, IndexError, ArithmeticError) as exc:
+        raise ValueError("Invalid geometry") from exc
+    environment = _environment()
+    root.mkdir(parents=True, exist_ok=True)
+    if not root.stat().st_mode & 0o222:
+        raise PermissionError(root)
+    number = c["run_number"]
+    with _lock(root, True):
+        previous = {p.name for p in root.glob(f"run-{number}-*")}
+        if reprocess_of is None:
+            if previous:
+                raise FileExistsError(f"Run number {number} already reserved in {root}")
+        elif reprocess_of not in previous or _inspect(root / reprocess_of)["state"] not in (
+                "configured", "completed", "failed"):
+            raise ValueError("Expected an existing complete Configure for the same run number")
+        run = root / f"run-{number}-{uuid.uuid4().hex}"
+        run.mkdir(mode=0o700)
+        _sync(root)
+        _save(run / "geometry.json", geometry)
+        with (run / "geometry.xml").open("xb") as stream:
+            xml.write(stream, encoding="utf-8", xml_declaration=True)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _save(run / "environment.json", environment)
+        manifest = dict(schema=1, run_id=run.name, config=c, reprocess_of=reprocess_of,
+                        resource="mosaix-mxtf-ack:" + c["endpoint"],
+                        expected_active_layer_mask=sum(1 << i for i in c["active_layers"]),
+                        parameters=_parameters(c, run), artifacts=ARTIFACTS,
+                        sha256={n: _digest(run / n) for n in
+                                ("geometry.json", "geometry.xml", "environment.json")})
+        _save(run / "manifest.json", manifest)
+        # Commit marker written last. A crash leaves a visible, reserved incomplete run.
+        _save(run / "state.json", dict(run_id=run.name, run_number=number, state="configured",
+                                       configured_at=datetime.now(timezone.utc).isoformat(),
+                                       manifest_sha256=_digest(run / "manifest.json")))
+        return _inspect(run)
+
+
+IMAGE = "eicweb/eic_xl@sha256:67c914295a92396040c3051360d70786df9c1ee8458264ad0b83cd1a8ccf3d05"
+PROVIDER = REPO / "result/libalgorithms_tracking.so"
+
+
+def _namespace():
+    return dict(host=socket.gethostname(), pid_namespace=os.readlink("/proc/self/ns/pid"),
+                boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+
+
+def _process(pid):
+    proc = Path("/proc") / str(pid)
+    stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    if stat[0] == "Z":
+        raise ProcessLookupError(pid)
+    return dict(pid=pid, start_ticks=int(stat[19]), executable=os.readlink(proc / "exe"),
+                argv_sha256=_digest(proc / "cmdline"))
+
+
+def _observe(state):
+    if state["state"] not in ("starting", "running", "verifying"):
+        return
+    state["identity_verified"] = False
+    if not Path("/proc/self/ns/pid").exists() or state["namespace"] != _namespace():
+        state["observation"] = "different_namespace"
+        return
+    try:
+        # Rosetta exposes a different /proc/self/exe to the process itself.
+        owner = state["supervisor"]
+        if _process(owner["pid"])["start_ticks"] != owner["start_ticks"]:
+            raise ProcessLookupError("supervisor")
+        if state["state"] == "running" and _process(state["receiver"]["pid"]) != state["receiver"]:
+            raise ProcessLookupError("receiver")
+        state["identity_verified"] = True
+    except OSError:
+        state["observation"] = "process_unavailable"
+        if state["state"] == "running":
+            state.update(state="incomplete", reason="receiver_not_confirmed")
+
+
+def _validate_frozen(run, saved, *, replay=False):
+    m = saved["manifest"]
+    c = m["config"]
+    declared = _validate(c) / run.name
+    params = _parameters(c, declared)
+    if replay and (run / "barrier.ready").is_file():
+        # Archived integration-test runs use the instrumented source.
+        params["plugins"] = params["plugins"].replace("TelescopeStreaming", "MosaixStopTestSource")
+    if ((not replay and declared != run) or c["run_number"] != saved["run_number"]
+            or m["schema"] != 1 or m["parameters"] != params
+            or m["resource"] != "mosaix-mxtf-ack:" + c["endpoint"]
+            or m["expected_active_layer_mask"] != sum(1 << i for i in c["active_layers"])
+            or m["artifacts"] != ARTIFACTS):
+        raise ValueError("Inconsistent frozen parameters")
+    xml = io.BytesIO()
+    Geometry(_read(run / "geometry.json"), pose=c["geometry"]["pose"]).compact(
+        acts_metadata=True).write(xml, encoding="utf-8", xml_declaration=True)
+    if xml.getvalue() != (run / "geometry.xml").read_bytes():
+        raise ValueError("Geometry XML differs from frozen model")
+
+
+def _preflight(run, saved):
+    if saved["state"] != "configured":
+        raise ValueError("Only a configured run can start")
+    _validate_frozen(run, saved)
+    if {p.name for p in run.iterdir()} != {
+            "manifest.json", "geometry.json", "geometry.xml", "environment.json", "state.json"}:
+        raise FileExistsError("Run contains existing outputs or an earlier start attempt")
+    original = _read(run / "environment.json")
+    if (os.getenv("TESTBENCH_IMAGE") != IMAGE or original["image"] != IMAGE
+            or not Path("/.dockerenv").exists() or platform.machine() != "x86_64"):
+        raise ValueError("Use the pinned EIC Docker environment for configure and start")
+    if not PROVIDER.is_file() or original["provider_sha256"] != _digest(PROVIDER):
+        raise ValueError("Missing or changed aligned geometry provider")
+
+
+def _receipt(run, state, kind):
+    receipt = _read(run / (kind + ".json"))
+    endpoint = state["endpoint"].replace("tcp://*:", "tcp://0.0.0.0:")
+    expected = dict(schema=f"telescope-zmq-source-{kind}-v1", protocol="ack-v3",
+                    flatbuffer_identifier="MXTF", payload_encoding="mxtf-flatbuffers",
+                    pid=state["receiver"]["pid"], run_id=run.name, bound_endpoint=endpoint)
+    if kind == "ready":
+        expected["run_number"] = state["run_number"]
+    else:
+        _integer(receipt["eos_sequence"], 0, 2**64 - 1)
+        expected["data_messages_emitted"] = receipt["eos_sequence"]
+    if any(receipt.get(k) != v for k, v in expected.items()):
+        raise ValueError(f"Invalid {kind} receipt")
+    return receipt
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def stop(output_directory, run_id, *, drain_timeout=120.0):
+    """Submit once. Only the supervisor updates state.json."""
+    if not RUN_ID.fullmatch(run_id):
+        raise ValueError("Invalid Run ID")
+    if type(drain_timeout) not in (int, float) or not 0 < drain_timeout <= 86400:
+        raise ValueError("Drain timeout must be in (0, 86400] seconds")
+    root = _path(str(output_directory))
+    run = root / run_id
+    if run.is_symlink():
+        raise ValueError("Invalid Run Directory")
+    with (run / "admission.lock").open("r+") as gate:
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        request = run / "stop.json"
+        if request.exists():
+            return dict(_read(request), duplicate=True)
+        state = status(root, run_id)
+        if (run / "boundary.json").exists():
+            return dict(run_id=run_id, accepted=False, reason="input_already_closed")
+        if state["state"] != "running" or not state.get("identity_verified"):
+            raise ValueError("Stop requires the running receiver in its own container")
+        receipt = dict(run_id=run_id, pid=state["receiver"]["pid"], accepted=True,
+                       requested_at=_now(), drain_timeout_seconds=drain_timeout,
+                       deadline_ns=time.monotonic_ns() + int(drain_timeout * 1e9))
+        _save(request, receipt)
+        return dict(receipt, duplicate=False)
+
+
+def _watch_drain(run, state, child):
+    request = None
+    while True:
+        exited = child.poll() is not None
+        if request is None and (run / "stop.json").exists():
+            request = _read(run / "stop.json")
+            state["stop_requested_at"] = request["requested_at"]
+        if request:
+            phase = "stop_requested"
+            if (run / "boundary.json").exists():
+                phase = "draining"
+            drained = run / "drained.json"
+            if drained.exists():
+                end = _read(drained)["monotonic_ns"]
+                phase = "finalizing"
+            else:
+                end = time.monotonic_ns()
+            if end > request["deadline_ns"]:
+                state["drain_timed_out"] = True
+            if state.get("drain_timed_out"):
+                phase = "drain_timeout"
+            if phase != state.get("phase"):
+                state["phase"] = phase
+                _save(run / "state.json", state)
+        if exited:
+            return
+        time.sleep(.025)
+
+
+def _boundary(run, state):
+    """Validate the local cutoff independently of the optional wire EOS."""
+    boundary = _read(run / "boundary.json")
+    pid = state["receiver"]["pid"]
+    count = boundary["accepted"]
+    _integer(count, 0, 2**64 - 1)
+    if boundary["pid"] != pid or boundary["run_id"] != run.name:
+        raise ValueError("Wrong input boundary identity")
+    stopped = (run / "stop.json").exists()
+    if stopped:
+        request = _read(run / "stop.json")
+        if request["run_id"] != run.name or request["pid"] != pid or request["accepted"] is not True:
+            raise ValueError("Wrong stop request identity")
+    expected = "operator_stop" if stopped else "external_eos"
+    external = boundary["external_eos_received"]
+    if (boundary["reason"] != expected or type(external) is not bool
+            or external != (run / "eos.json").exists() or not (external or stopped)):
+        raise ValueError("Inconsistent termination evidence")
+    if external:
+        eos = _receipt(run, state, "eos")
+        if (count, boundary["stream_id"]) != (eos["eos_sequence"], eos["stream_id"]):
+            raise ValueError("External EOS disagrees with admission boundary")
+    for name, key in (("input_end", "emitted"), ("drained", "finished")):
+        evidence = _read(run / (name + ".json"))
+        if evidence["pid"] != pid or evidence[key] != count:
+            raise ValueError(f"Invalid {name} count or owner")
+    return boundary
+
+
+def _supervise(run, state, manifest, log):
+    from calibration.reconstruction.operations import environment
+
+    code = None
+    reason = "launch_failed"
+    boundary = None
+    detail = None
+    try:
+        state.update(supervisor=_process(os.getpid()), namespace=_namespace())
+        _save(run / "state.json", state)
+        (run / "admission.lock").touch(exist_ok=False)
+        runtime = _environment()
+        # Runtime instrumentation is independent of the frozen physics settings.
+        runtime["audit_parameters"] = {
+            "telescope_zmq_source:mxtf_control": str(run),
+            "telescope_zmq_source:mxtf_audit": str(run / "transport.log"),
+            "MosaixTimeframeSplitter:parent_audit": str(run / "parents.jsonl"),
+            "MosaixMonitoring:audit": str(run / "monitored.txt"),
+        }
+        _save(run / "runtime.json", runtime)
+        env = environment(REPO / "build/step1")
+        env["LD_PRELOAD"] = str(PROVIDER)
+        if not runtime["eicrecon"] or runtime["eicrecon"] != _read(run / "environment.json")["eicrecon"]:
+            raise ValueError("EICrecon executable missing or changed")
+        parameters = manifest["parameters"] | runtime["audit_parameters"]
+        cmd = [runtime["eicrecon"], *(f"-P{k}={v}" for k, v in parameters.items()),
+               manifest["resource"]]
+        with subprocess.Popen(cmd, env=env, cwd=run, stdin=subprocess.DEVNULL,
+                              stdout=log, stderr=subprocess.STDOUT) as child:
+            try:
+                state["receiver"] = _process(child.pid)
+                _save(run / "state.json", state)
+                while child.poll() is None:
+                    if (run / "ready.json").exists():
+                        try:
+                            _receipt(run, state, "ready")
+                        except (ValueError, OSError, KeyError) as exc:
+                            state.update(state="failed", reason="invalid_ready", error=str(exc))
+                            _save(run / "state.json", state)
+                            reason = "invalid_ready"
+                            raise
+                        receiver = _process(child.pid)
+                        if receiver["start_ticks"] != state["receiver"]["start_ticks"]:
+                            raise ProcessLookupError(child.pid)
+                        state.update(state="running", receiver=receiver, ready_at=_now())
+                        _save(run / "state.json", state)
+                        _watch_drain(run, state, child)
+                        break
+                    time.sleep(.05)
+            finally:
+                code = child.wait()
+        if code:
+            reason = "eicrecon_failed" if "ready_at" in state else "startup_failed"
+            raise ValueError(f"EICrecon exit {code}")
+        reason = "invalid_ready"
+        _receipt(run, state, "ready")
+        reason = "invalid_stop_boundary" if (run / "stop.json").exists() else "missing_or_invalid_eos"
+        boundary = _boundary(run, state)
+        reason = boundary["reason"]
+    except Exception as exc:
+        detail = str(exc)
+    termination = dict(run_id=run.name, exit_code=code, reason=reason, ended_at=_now(), error=detail,
+                       operator_stop_requested=(run / "stop.json").exists(),
+                       external_eos_received=(run / "eos.json").exists(),
+                       drain_timed_out=state.get("drain_timed_out", False))
+    _save(run / "termination.json", termination)
+    state.update(exit_code=code, reason=reason, ended_at=termination["ended_at"])
+    state.update(termination_reason=reason, external_eos_received=termination["external_eos_received"],
+                 operator_stop_requested=termination["operator_stop_requested"],
+                 drain_timed_out=termination["drain_timed_out"], external_stream_complete=False)
+    if boundary is not None:
+        state.update(state="verifying", phase="verifying")
+        _save(run / "state.json", state)
+        # Keep native ROOT failures isolated from the state writer.
+        try:
+            report = _run_verifier(run, automatic=True, log=log)
+            _save(run / "verification.json", report)
+            if report.get("run_id") != run.name:
+                raise ValueError("Wrong verification identity")
+            if state["drain_timed_out"]:
+                state["error"] = "Drain exceeded its deadline; see verification.json for late output checks"
+            elif report.get("passed") is not True:
+                raise ValueError("Output verification failed")
+            else:
+                state.update(state="completed", phase="verified",
+                             external_stream_complete=report["external_stream_complete"])
+        except Exception as exc:
+            state.update(state="failed", reason="verification_failed", error=str(exc))
+    else:
+        state.update(state="failed", error=detail)
+    if state["drain_timed_out"]:
+        state.update(state="failed", reason="drain_timeout", phase="drain_timeout")
+    _save(run / "state.json", state)
+    return state
+
+
+def start(output_directory, run_id, *, detach=False):
+    root = _path(str(output_directory))
+    if not RUN_ID.fullmatch(run_id):
+        raise ValueError("Invalid Run ID")
+    if detach and os.getpid() == 1:
+        raise ValueError("--detach needs a persistent container. Use foreground start as PID 1")
+    run = root / run_id
+    with _lock(run, True):
+        with _lock(root, True):
+            state = _inspect(run)
+            _preflight(run, state)
+            manifest = state.pop("manifest")
+            state.update(state="starting", started_at=_now(), endpoint=manifest["config"]["endpoint"],
+                         namespace=_namespace(), supervisor=_process(os.getpid()))
+            log = (run / "eicrecon.log").open("xb")
+            _save(run / "state.json", state)
+        with log:
+            if detach:
+                if os.fork():
+                    # The child publishes its own process identity after setsid.
+                    return {k: v for k, v in state.items() if k != "supervisor"}
+                os.setsid()
+                with open(os.devnull, "rb") as null:
+                    os.dup2(null.fileno(), 0)
+                for fd in (1, 2):
+                    os.dup2(log.fileno(), fd)
+                try:
+                    _supervise(run, state, manifest, log)
+                finally:
+                    os._exit(0)
+            return _supervise(run, state, manifest, log)
+
+
+def _run_verifier(run, *, automatic=False, log=subprocess.DEVNULL):
+    # Keep native ROOT failures and diagnostics away from the CLI JSON stream.
+    with tempfile.TemporaryFile() as output:
+        proc = subprocess.run([sys.executable, "-B", "-m", "calibration.mosaix_run_verify",
+                               str(run), str(output.fileno()), "auto" if automatic else "recheck"],
+                              cwd=REPO, pass_fds=(output.fileno(),), stdout=log, stderr=subprocess.STDOUT)
+        if proc.returncode:
+            return dict(run_id=run.name, passed=False, data_verified=False,
+                        error=f"Verifier process exited with {proc.returncode}")
+        output.seek(0)
+        return json.load(output)
+
+
+def verify(output_directory, run_id):
+    """Recheck a closed run without writing anywhere in its directory."""
+    root = _path(str(output_directory))
+    run = root / run_id
+    if not RUN_ID.fullmatch(run_id) or run.is_symlink() or not run.is_dir():
+        raise ValueError("Invalid Run Directory")
+    with _lock(run, False):
+        state = _read(run / "state.json")
+        if state["state"] not in ("completed", "failed"):
+            raise ValueError("Verify requires a terminal state")
+        report = _run_verifier(run)
+        history = root / "rechecks"
+        history.mkdir(exist_ok=True)
+        if history.is_symlink():
+            raise ValueError("Unsafe recheck directory")
+        path = history / (run_id + "-" + uuid.uuid4().hex + ".json")
+        report.update(original_state=state["state"], original_reason=state.get("reason"),
+                      verified_at=_now(), report_path=str(path))
+        _save(path, report)
+        return report
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    create = commands.add_parser("configure")
+    create.add_argument("config")
+    create.add_argument("--reprocess-of")
+    show = commands.add_parser("status")
+    launch = commands.add_parser("start")
+    launch.add_argument("--detach", action="store_true", help="Only in a persistent container")
+    halt = commands.add_parser("stop")
+    halt.add_argument("--drain-timeout", type=float, default=120.0)
+    for command in (show, launch, halt, commands.add_parser("verify")):
+        command.add_argument("output_directory")
+        command.add_argument("run_id")
+    args = parser.parse_args()
+    try:
+        if args.command == "configure":
+            result = configure(args.config, reprocess_of=args.reprocess_of)
+        elif args.command == "verify":
+            result = verify(args.output_directory, args.run_id)
+        elif args.command == "stop":
+            result = stop(args.output_directory, args.run_id, drain_timeout=args.drain_timeout)
+        elif args.command == "status":
+            result = status(args.output_directory, args.run_id)
+        else:
+            result = start(args.output_directory, args.run_id, detach=args.detach)
+    except (ValueError, OSError, OverflowError, KeyError, TypeError) as exc:
+        parser.error(str(exc))
+    print(json.dumps(result, indent=2))
+    if ((args.command == "start" and result["state"] == "failed")
+            or (args.command == "verify" and not result["passed"])):
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

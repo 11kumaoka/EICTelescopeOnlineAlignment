@@ -313,6 +313,8 @@ public:
     // Selection copies accepted tracks in resolved order. ActsToTracks writes
     // that same resolved order, including tracks skipped by selection.
     std::vector<size_t> podioIndices;
+    // Diagnostic rejections skip a record without shifting later PODIO indices.
+    size_t derivativeFailures = 0;
     if (batchSize) {
       if (!run) run = metadata.runNumber;
       if (*run != metadata.runNumber) throw std::runtime_error("Use a new batch directory per run");
@@ -356,9 +358,9 @@ public:
       } catch (const NonFiniteDerivative&) {
         // All equations are evaluated before opening a record. No partial write.
 #ifdef TELESCOPE_MILLE_ZMQ
-        if (auditFailures && batchSize && accepted) {
+        if (auditFailures && batchSize && track.index() < podioIndices.size()) {
           ++state.rejected["nonFiniteDerivative"];
-          --accepted;
+          ++derivativeFailures;
           entry["nonFiniteDerivative"].push_back(track.index());
           continue;
         }
@@ -384,7 +386,8 @@ public:
     }
 #ifdef TELESCOPE_MILLE_ZMQ
     if (batchSize) {
-      if (state.count-before != podioIndices.size()) throw std::runtime_error("MOSAIX selection count mismatch");
+      if (state.count-before + derivativeFailures != podioIndices.size())
+        throw std::runtime_error("MOSAIX selection count mismatch");
       monitor(context->version, state, false);
     }
 #endif

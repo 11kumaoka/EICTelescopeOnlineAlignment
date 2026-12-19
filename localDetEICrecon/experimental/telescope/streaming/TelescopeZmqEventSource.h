@@ -26,6 +26,7 @@ public:
 
   void Open() override;
   void Close() override;
+  void FinishEvent(JEvent &event) override;
   Result Emit(JEvent &event) override;
 
   static std::string GetDescription();
@@ -34,6 +35,10 @@ private:
   class ReceiverWorker;
 
   bool m_mxtf{};
+  Parameter<std::string> m_auditFile{this, "mxtf_audit", "", "MXTF lifecycle journal"};
+  Parameter<std::string> m_controlDir{this, "mxtf_control", "", "Run-local MXTF admission control"};
+  class Journal;
+  std::unique_ptr<Journal> m_journal;
   Parameter<std::uint32_t> m_runNumber{
       this, "run_number", 0, "MXTF EventHeader run number"};
   Parameter<std::uint64_t> m_windowPs{

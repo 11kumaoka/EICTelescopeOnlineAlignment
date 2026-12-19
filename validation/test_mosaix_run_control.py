@@ -1,0 +1,183 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from calibration import mosaix_run_control as rc
+
+
+class ConfigureTests(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / "runs"
+        self.file = self.base / "input.json"
+        self.c = json.loads((rc.REPO / "calibration/config/mosaix_run_example.json").read_text())
+        self.c["output_directory"] = str(self.root)
+        self.write()
+
+    def write(self):
+        self.file.write_text(json.dumps(self.c))
+
+    def invalid(self, key, values):
+        for value in values:
+            with self.subTest(value=value):
+                self.c[key] = value
+                self.write()
+                with self.assertRaises(ValueError):
+                    rc.configure(self.file)
+                self.assertFalse(self.root.exists())
+
+    def test_number(self):
+        self.invalid("run_number", [-1, 0, True, 1.5, "42", 2**31])
+
+    def test_geometry(self):
+        bad = self.base / "invalid.json"
+        bad.write_text("{}")
+        self.invalid("geometry", [dict(config=str(bad), pose="nominal"),
+                                  dict(config=str(self.base / "missing"), pose="nominal"),
+                                  dict(self.c["geometry"], pose="missing")])
+
+    def test_endpoint(self):
+        self.invalid("endpoint", ["udp://*:5555", "tcp://127.0.0.1:0", "tcp://*:65536",
+                                  "tcp://999.0.0.1:5", "tcp://*:5/path", None])
+
+    def test_layers(self):
+        self.invalid("active_layers", [[], [0, 1], [0, 1, 1], [0, 1, 6], [True, 0, 2],
+                                       [-1, 0, 1], [1, 2, 3]])
+
+    def test_workers(self):
+        self.invalid("workers", [0, -1, 257, True, "4", 1.1])
+
+    def test_switch(self):
+        self.invalid("clustering", ["false", 1, None])
+
+    def test_corrupt_input(self):
+        for raw in ('{', '{"a":1,"a":2}', '[]', '{"a":NaN}'):
+            self.file.write_text(raw)
+            with self.assertRaises(ValueError):
+                rc.configure(self.file)
+
+    def test_read_only(self):
+        self.root.mkdir(mode=0o555)
+        with self.assertRaises(PermissionError):
+            rc.configure(self.file)
+
+    def test_frozen(self):
+        self.c.update(active_layers=[0, 1, 2, 4], clustering=False, workers=1)
+        self.write()
+        state = rc.configure(self.file)
+        run = self.root / state["run_id"]
+        self.file.write_text("broken")
+        self.assertEqual(rc.status(self.root, run.name), state)
+        m = state["manifest"]
+        self.assertEqual(m["expected_active_layer_mask"], 23)
+        self.assertEqual(m["resource"], "mosaix-mxtf-ack:tcp://127.0.0.1:5555")
+        p = m["parameters"]
+        self.assertEqual(p["telescope_zmq_source:run_number"], 42)
+        self.assertEqual(p["telescope_zmq_source:run_id"], run.name)
+        self.assertEqual(p["nthreads"], 1)
+        self.assertEqual(p["MosaixSplitting:MosaixHitReconstruction:enableClustering"], 0)
+        self.assertEqual(p["podio:output_file"], str(run / "reconstructed.root"))
+        self.assertEqual(p["podio:output_collections"].split(","), list(rc.PODIO_COLLECTIONS))
+        self.assertIn("MosaixTracks", rc.PODIO_COLLECTIONS)
+        self.assertEqual(p["MosaixMille:versioned"], 1)
+        self.assertEqual(p["MosaixMonitoring:trackEnabled"], 1)
+        self.assertEqual(p["MosaixTimeframeSplitter:min_track_hits"], 3)
+        self.assertEqual(p["MosaixTracking:MosaixCKF:Chi2CutOff"], 15)
+        self.assertFalse((run / "mille").exists())
+
+    def test_duplicate_and_reprocess(self):
+        first = rc.configure(self.file)["run_id"]
+        marker = self.root / first / "reconstructed.root"
+        marker.write_bytes(b"existing")
+        with self.assertRaises(FileExistsError):
+            rc.configure(self.file)
+        second = rc.configure(self.file, reprocess_of=first)
+        self.assertNotEqual(first, second["run_id"])
+        self.assertEqual(second["manifest"]["reprocess_of"], first)
+        self.assertEqual(marker.read_bytes(), b"existing")
+        self.c["run_number"] += 1
+        self.write()
+        with self.assertRaises(ValueError):
+            rc.configure(self.file, reprocess_of=first)
+
+    def test_id_collision(self):
+        with patch.object(rc.uuid, "uuid4", return_value=rc.uuid.UUID(int=1)):
+            first = rc.configure(self.file)
+            with self.assertRaises(FileExistsError):
+                rc.configure(self.file, reprocess_of=first["run_id"])
+            self.assertEqual(first, rc.status(self.root, first["run_id"]))
+
+    def test_concurrent_cli(self):
+        args = [sys.executable, "-B", "-m", "calibration.mosaix_run_control"]
+        self.root.mkdir()
+        with rc._lock(self.root, True):
+            other = subprocess.run(args + ["configure", str(self.file)], capture_output=True)
+            self.assertIn(b"temporarily unavailable", other.stderr)
+            self.assertFalse(list(self.root.iterdir()))
+        first = rc.configure(self.file)
+        saved = subprocess.check_output(args + ["status", str(self.root), first["run_id"]])
+        self.assertEqual(first, json.loads(saved))
+
+    def test_interrupted_publication(self):
+        replace = rc.os.replace
+
+        def fail(src, dst):
+            if dst.name == "state.json":
+                raise OSError("injected failure")
+            replace(src, dst)
+
+        with patch.object(rc.os, "replace", fail), self.assertRaises(OSError):
+            rc.configure(self.file)
+        run, = self.root.iterdir()
+        self.assertEqual(rc.status(self.root, run.name)["state"], "incomplete")
+        with self.assertRaises(FileExistsError):
+            rc.configure(self.file)
+
+    def test_corrupt_snapshot(self):
+        run = self.root / rc.configure(self.file)["run_id"]
+        for name in ("manifest.json", "state.json", "geometry.xml", "environment.json"):
+            path = run / name
+            saved = path.read_bytes()
+            path.write_bytes(b"{}")
+            with self.assertRaises(ValueError):
+                rc.status(self.root, run.name)
+            path.write_bytes(saved)
+
+    def test_nested_output_rejected(self):
+        run = self.root / rc.configure(self.file)["run_id"]
+        self.c["output_directory"] = str(run / "mille")
+        self.write()
+        with self.assertRaises(ValueError):
+            rc.configure(self.file)
+        self.assertFalse((run / "mille").exists())
+
+    def test_independent_roots(self):
+        first = rc.configure(self.file)
+        self.c["output_directory"] = str(self.base / "other")
+        self.write()
+        second = rc.configure(self.file)
+        self.assertNotEqual(first["run_id"], second["run_id"])
+        self.assertEqual(first["run_number"], second["run_number"])
+
+    def test_two_configures(self):
+        args = [sys.executable, "-B", "-m", "calibration.mosaix_run_control", "configure", str(self.file)]
+        processes = [subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) for _ in range(2)]
+        results = [proc.communicate(timeout=30) for proc in processes]
+        self.assertEqual(sorted(p.returncode for p in processes), [0, 2], results)
+        run, = self.root.iterdir()
+        self.assertEqual(rc.status(self.root, run.name)["state"], "configured")
+
+    def test_incompatible_options(self):
+        for key, value in (("tracking", {"chi2_cut_off": -1}),
+                           ("alignment", {"accepted_tracks_per_batch": 0, "diagnostics": True}),
+                           ("unfolder", {"min_track_hits": 7, "search_window_range": 1}),
+                           ("monitoring", {"reference_layer": 6, "snapshots": True})):
+            original = self.c[key]
+            self.invalid(key, [value])
+            self.c[key] = original

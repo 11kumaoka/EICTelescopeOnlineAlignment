@@ -1,5 +1,23 @@
 # MOSAIX Testbeam 統合版
 
+## 運転経路と対応範囲
+
+- [MOSAIX Run Control](MOSAIX_RUN_CONTROL.md) は外部 MXTF Sender を待ち受ける
+  EICrecon 用 CLI。Geometry は v0 固定で、Mille Batch を保存する。Operator Stop 時は
+  受付済み TF の処理完了と外部ストリームの完了を分けて確認する。
+- 下記の独立プロセス試験では Pede と品質評価を起動し、運転中に Geometry を更新する。
+  [可変基準層と Y/Z/Rx の検証](MOSAIX_REFERENCES.md)、
+  [Coarse/Fine の段階評価](MOSAIX_INTEGRATED.md)、
+  [実測品質診断](MOSAIX_MEASURED_QUALITY.md)も参照。Offline の補正候補は
+  Run Control の起動時に自動適用されない。
+- [Web Monitoring](MOSAIX_HIT_MONITORING.md) は Run Control とは独立して起動する。
+  新形式の Mille journal は採用順と PODIO の全 Resolved Track 中の番号を区別する。
+  Run Control の verify は採否ログと Batch 受領記録の両方に照合する。
+- L5 を使わない MXTF 入力は `active_layers=[0,1,2,3,4]`、mask 31。
+  6 層 Geometry を維持したまま 5 層で受信、Tracking、Monitoring、PODIO 保存が可能。
+  現行 Alignment の選別は全 6 層の測定を要求するため、この構成では採用 Track は 0 件。
+  Hit-based 時刻校正は 4 層または 6 層に限られる。
+
 ## データ経路
 
 1. 6 層 Geant4 と Digitization、Window Response から層別 MXCR を生成する。
