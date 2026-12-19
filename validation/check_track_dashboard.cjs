@@ -45,7 +45,7 @@ async function verify(page, directory, name) {
   if (extra) {
     for (const key of ['tracks_per_timeframe', 'mean_tracks_per_timeframe']) {
       const card = page.locator('#active [data-hist="' + key + '"]');
-      assert.equal(await card.locator('.count').textContent(), meta.timeframes + ' entries');
+      assert.equal(await card.locator('.count').textContent(), meta.timeframes.toLocaleString('en-US') + ' entries');
       assert.match(await card.locator('svg.root_canvas').textContent(), /Parent Timeframe ID/);
     }
   }
