@@ -57,7 +57,7 @@ def propose(offsets, pairs):
     return candidate, fit, perf_counter()-start
 
 
-def replay(root, sample, offsets):
+def replay(root, sample, offsets, *, mxtf=False):
     config = injected(offsets)
     geo = geometry(config)
     xml = root/'pending.xml'
@@ -71,7 +71,7 @@ def replay(root, sample, offsets):
         folder.mkdir()
         xml.rename(folder/'reconstruction.xml')
         start = perf_counter()
-        reconstruct(BUILD, DATA/'libalgorithms_tracking.so', folder, stream, n, 15, extra=[
+        reconstruct(BUILD, DATA/'libalgorithms_tracking.so', folder, stream, n, 15, mxtf=mxtf, extra=[
             '-PMosaixMille:versioned=1', '-PMosaixMille:acceptedTracksPerBatch=1000',
             f'-PMosaixSplitting:alignmentConfig={CONFIG/"mosaix_yzrx.json"}'])
         elapsed = perf_counter()-start

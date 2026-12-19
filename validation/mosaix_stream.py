@@ -1,6 +1,7 @@
 """Independent MXCR replayer and TempTF processes for the periodic alignment test."""
 from contextlib import contextmanager
 import json
+from pathlib import Path
 import subprocess
 import sys
 
@@ -9,7 +10,7 @@ from validation.check_direct_mxcr import endpoints, wait_ready
 
 
 @contextmanager
-def transport(args, sender):
+def transport(args, sender, *, capture=None, calibration_ms=100):
     if not args.stream_podio:
         yield sender
         return
@@ -25,19 +26,34 @@ def transport(args, sender):
             row.update(active_gta=list(range(12)), zero_suppression=True)
     sources = [dict(layer=i, endpoint=row['endpoint'], method='connect', chip=f'sim-plane{i}',
                     file=str(source.resolve()/f'plane{i}.mxcr')) for i, row in enumerate(layers)]
+    if capture is not None:
+        for layer, src, record in zip(layers, sources, capture, strict=True):
+            if (record['layer'] != src['layer'] or digest(Path(src['file'])) !=
+                    record['hit' if args.hit_planes else 'periodic']):
+                raise ValueError('Capture identity mismatch')
+            src['chip'] = record['chip']
+            if args.hit_planes:
+                layer['active_gta'] = record['active_gta']
     mode = 'hit-correlation' if args.hit_planes else 'periodic-trigger'
     write_json(config, dict(layers=layers, sources=sources, sync_mode=mode))
     python = [sys.executable, '-B', '-m']
     replayer = python + ['validation.replay_periodic_planes', str(config)]
     # Simulated files are in time order. The six closing triggers suffice at
     # each controlled pause, including the last one before transport EOS.
+    if capture is not None:
+        replayer = python + ['mosaixReplayer.mxcr_filesink', 'send', str(config), '--end-marker',
+                             '--chunk-size', '4096', '--timeout-ms', '120000']
     cmd = python + ['mosaixReplayer.direct_mxcr_zmq', '--input-config', str(config),
                     '--output-dir', str(directory), '--mxtf-sender', sender[0],
                     '--output-endpoint', sender[1], '--run-number', sender[2],
                     '--mxtf-ready', str(root/'ready.json'), '--idle-ms', '600000',
                     '--profile-stream']
     if args.hit_planes:
-        cmd += ['--sync-mode', mode, '--hit-lag-windows', '0', '--calibration-timeout-ms', '300000']
+        cmd += ['--sync-mode', mode, '--hit-lag-windows', '4' if capture else '0', '--calibration-timeout-ms', '300000']
+        if calibration_ms != 100:
+            cmd += ['--calibration-buffer-ms', str(calibration_ms)]
+    elif capture:
+        cmd += ['--progress-windows', '2', '--timeout-ms', '30000']
     else:
         cmd += ['--progress-windows', '0', '--timeout-ms', '5000']
     with subprocess.Popen(cmd) as builder:
