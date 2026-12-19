@@ -13,10 +13,10 @@ from research_common import digest, write_json
 from validation.check_mosaix_coarse import shifts, transformed, values
 
 
-def association(truth, refs, pairs, layer, used):
+def association(truth, refs, pairs, layer, used, fixed=(0, 5)):
     # One generated primary per TF. Score the entire endpoint-target triplet.
     eligible = {tf for tf,cells in enumerate(truth)
-                if {0,layer,5} <= {decode(c)[0] for c in cells}}
+                if {*fixed,layer} <= {decode(c)[0] for c in cells}}
     correct = set()
     wrong = 0
     for idx, cell in zip(pairs.window[used], pairs.cell[used]):

@@ -89,9 +89,11 @@ def exercise(args):
         geometry(read(base)).write_xml(root/'reconstruction.xml', acts_metadata=True)
     else:
         shutil.copyfile(inputs/'startup.xml', root/'reconstruction.xml')
+    if getattr(args, 'reference_control', False):
+        mode = 'inner'
     config = Path('calibration/alignment/config').resolve()
     rules = read(config/'mosaix_quality.json')
-    rules.update(allowed_warning=WARNING, lifecycle=read(config/'mosaix_lifecycle.json'),
+    rules.update(allowed_warning=None if mode == "inner" else WARNING, lifecycle=read(config/'mosaix_lifecycle.json'),
                  samples=read(inputs/'samples.json'))
     if args.short_post:
         # Reserve a disjoint 700-primary subset in place of the last full sample.
@@ -108,7 +110,7 @@ def exercise(args):
               '-Ptelescope_zmq_source:progress_interval_events=50',
               f'-Ptelescope_zmq_source:mosaix_quality_policy={root}/policy.json',
               '-Ptelescope_zmq_source:mosaix_simulation=1',
-              '-Ptelescope_zmq_source:allow_simulation_warning=1']
+              f'-Ptelescope_zmq_source:allow_simulation_warning={int(mode != "inner")}']
 
     if args.stream_podio:
         params += ['-PMosaixSplitting:MosaixHitReconstruction:enableClustering=1',

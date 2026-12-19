@@ -120,9 +120,16 @@ class MosaixMilleProcessor final : public JEventProcessor {
 
   void initializeSensors(const ActsGeometryProvider& geometry) {
     requireDeterministicGeometry(geometry);
-    const auto config = GetApplication()->GetJParameterManager()->GetParameterValue<std::string>(
-        "MosaixSplitting:alignmentConfig");
-    parameters = ::telescope::mosaixModel(::telescope::mosaixMode(config));
+    auto manager = GetApplication()->GetJParameterManager();
+    if (batchSize) {
+      identity = ::telescope::mosaixIdentity(*GetApplication(), false);
+      runId = manager->GetParameterValue<std::string>("telescope_zmq_source:run_id");
+    } else {
+      identity = ::telescope::mosaixSettings(manager->GetParameterValue<std::string>("MosaixSplitting:alignmentConfig"));
+    }
+    if (auditFailures) identity["derivative_failure_audit"] = true;
+    parameters = ::telescope::mosaixModel(identity.value("mode","yz"));
+    const auto targets = ::telescope::mosaixTargets(identity);
     const auto& geo = algorithms::GeoSvc::instance();
     const auto* decoder = geo.detector()->readout("MosaixHits").idSpec().decoder();
     const auto converter = geo.cellIDPositionConverter();
@@ -140,7 +147,7 @@ class MosaixMilleProcessor final : public JEventProcessor {
           throw std::runtime_error("Missing or duplicate MOSAIX ACTS surface");
         Sensor sensor{layer, tile, surface, {}};
         Json labels = Json::object();
-        if (layer != 0 && layer != 5) {
+        if (std::binary_search(targets.begin(),targets.end(),layer)) {
           for (const auto& p : parameters) {
             sensor.labels.push_back(p.label(layer));
             labels[p.name] = p.label(layer);
@@ -321,11 +328,6 @@ public:
     if (sensors.empty()) initializeSensors(*geometry);
 #ifdef TELESCOPE_MILLE_ZMQ
     if (batchSize && state.snapshotHash.empty()) {
-      if (identity.is_null()) {
-        identity = ::telescope::mosaixIdentity(*GetApplication(), false);
-        if (auditFailures) identity["derivative_failure_audit"] = true;
-        runId = GetApplication()->GetJParameterManager()->GetParameterValue<std::string>("telescope_zmq_source:run_id");
-      }
       state.snapshotHash = ::telescope::mosaixSnapshot(identity, context->version, (*snapshot)->correction);
       Json positions = Json::array();
       for (const auto& [volume, sensor] : sensors) {

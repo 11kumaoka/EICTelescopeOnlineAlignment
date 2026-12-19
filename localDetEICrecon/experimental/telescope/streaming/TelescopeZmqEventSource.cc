@@ -616,11 +616,11 @@ void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
       const auto geometry = algorithms::ActsSvc::instance().acts_geometry_provider();
       std::set<std::uint64_t> seen;
       // Freeze all pivots before changing any tile. Approval verified layer-major order.
-      std::array<Acts::Vector3,4> pivots;
+      std::vector<Acts::Vector3> pivots;
       const bool mosaix = GetLevel() == JEventLevel::Timeslice;
       if (mosaix) {
-        for (int layer=1; layer<=4; ++layer) {
-          auto& pivot = pivots[layer-1];
+        for (int layer : telescope::mosaixTargets(m_alignmentIdentity)) {
+          auto& pivot = pivots.emplace_back();
           pivot.setZero();
           for (int tile=0; tile<12; ++tile) {
             auto id = eic::telescope::streaming::mosaixCellID(layer,tile,0,0);

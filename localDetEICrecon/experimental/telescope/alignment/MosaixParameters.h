@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <fstream>
 #include <nlohmann/json.hpp>
@@ -31,14 +32,51 @@ inline nlohmann::json mosaixLegacy() {
           {"fixed_layers",{0,5}}, {"labels",{{800102,800103},{800202,800203},{800302,800303},{800402,800403}}}};
 }
 
-inline std::string mosaixMode(const std::string& path) {
-  if (path.empty()) return "yz";
-  const auto config = nlohmann::json::parse(std::ifstream(path));
-  if (config == mosaixLegacy()) return "yz";
+inline std::vector<int> mosaixLayers(const nlohmann::json& values) {
+  std::vector<int> result;
+  if (!values.is_array() || values.empty()) throw std::invalid_argument("Missing MOSAIX layers");
+  for (const auto& v : values) {
+    if (!v.is_number_integer() || v < 0 || v >= 6) throw std::invalid_argument("Invalid MOSAIX layer");
+    result.push_back(v.get<int>());
+  }
+  std::sort(result.begin(),result.end());
+  if (std::adjacent_find(result.begin(),result.end()) != result.end())
+    throw std::invalid_argument("Duplicate MOSAIX layer");
+  return result;
+}
+
+inline std::vector<int> mosaixTargets(const nlohmann::json& config) {
+  auto fixed = mosaixLayers(config.value("fixed_layers", nlohmann::json::array({0,5})));
+  if (fixed.size()!=2) throw std::invalid_argument("Expected two MOSAIX reference layers");
+  std::vector<int> available;
+  for (int i=0; i<6; ++i)
+    if (i!=fixed[0] && i!=fixed[1]) available.push_back(i);
+  if (!config.contains("target_layers")) return available;
+  auto targets = mosaixLayers(config.at("target_layers"));
+  if (!std::includes(available.begin(),available.end(),targets.begin(),targets.end()))
+    throw std::invalid_argument("Cannot move a reference layer");
+  return targets;
+}
+
+inline nlohmann::json mosaixSettings(const std::string& path) {
+  using Json = nlohmann::json;
+  if (path.empty()) return Json::object();
+  const auto config = Json::parse(std::ifstream(path));
+  if (config == mosaixLegacy()) return Json::object();
   const auto mode = config.at("mode").get<std::string>();
   mosaixModel(mode);
-  if (config != nlohmann::json{{"schema","mosaix-layer-rigid-v1"},{"fixed_layers",{0,5}},{"mode",mode}})
+  if (config.at("schema")!="mosaix-layer-rigid-v1" || !config.contains("fixed_layers") ||
+      config.size()!=3u+config.contains("target_layers"))
     throw std::invalid_argument("Invalid MOSAIX alignment configuration");
-  return mode;
+  auto targets = mosaixTargets(config);
+  auto fixed = mosaixLayers(config.at("fixed_layers"));
+  Json fields = Json::object();
+  if (mode!="yz") fields["mode"]=mode;
+  // Keep the historical identity byte-for-byte for existing runs.
+  if (fixed!=std::vector<int>{0,5} || config.contains("target_layers")) {
+    fields["fixed_layers"]=fixed;
+    fields["target_layers"]=targets;
+  }
+  return fields;
 }
 } // namespace telescope

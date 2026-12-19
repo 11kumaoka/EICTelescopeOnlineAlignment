@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-from calibration.alignment.mosaix import geometry, layer_moves, model
+from calibration.alignment.mosaix import geometry, layer_moves, model, settings
 from calibration.alignment.mosaix_approval import build_candidate, read
 from calibration.alignment.mosaix_coarse import batch, prepare
 from calibration.alignment.mosaix_holdout import frames, paired, read_tracks, summarize
@@ -57,13 +57,16 @@ def propose(offsets, pairs):
     return candidate, fit, perf_counter()-start
 
 
-def replay(root, sample, offsets, *, mxtf=False):
+def replay(root, sample, offsets, *, mxtf=False, alignment=CONFIG/"mosaix_yzrx.json"):
     config = injected(offsets)
     geo = geometry(config)
     xml = root/'pending.xml'
     geo.write_xml(xml, acts_metadata=True)
     key = digest(xml)
     run = sample['run']
+    if alignment != CONFIG/'mosaix_yzrx.json':
+        root = root/digest(alignment)
+        root.mkdir(exist_ok=True)
     folder = root/f'run{run}-{key}'
     stream = Path(sample['path'])
     n = sample['count']
@@ -73,7 +76,7 @@ def replay(root, sample, offsets, *, mxtf=False):
         start = perf_counter()
         reconstruct(BUILD, DATA/'libalgorithms_tracking.so', folder, stream, n, 15, mxtf=mxtf, extra=[
             '-PMosaixMille:versioned=1', '-PMosaixMille:acceptedTracksPerBatch=1000',
-            f'-PMosaixSplitting:alignmentConfig={CONFIG/"mosaix_yzrx.json"}'])
+            f'-PMosaixSplitting:alignmentConfig={alignment}'])
         elapsed = perf_counter()-start
         six = set()
         with (folder/'tracks.jsonl').open() as src:
@@ -151,14 +154,14 @@ def compare(folder, sample, current, trial):
     return paired(*results, clean)
 
 
-def fit_batch(folder, batches, seq, key, used, *, run=44):
+def fit_batch(folder, batches, seq, key, used, *, run=44, alignment=CONFIG/"mosaix_yzrx.json"):
     stem = f'v0-batch-{seq}'
     receipt = batches/(stem+'.complete.json')
     m = read(receipt)
     ids = {e['tf_id'] for e in m['events']}
     if (ids & used or m['run_number'] != run or m['identity'] != dict(
-            mode='yzrx', base_geometry_sha256=key,
-            alignment_config_sha256=digest(CONFIG/'mosaix_yzrx.json'))):
+            **settings(alignment), base_geometry_sha256=key,
+            alignment_config_sha256=digest(alignment))):
         raise ValueError('Overlapping batches or wrong snapshot')
     used.update(ids)
     if seq == 0:
@@ -283,13 +286,13 @@ def collect(root):
     write_json(root/'podio.json', verify_output(root))
 
 
-def verify_output(root):
+def verify_output(root, pattern="summary.json"):
     import ROOT
     from podio import root_io
 
     ROOT.gSystem.Load('libedm4eic')
     counts = {}
-    for summary in sorted(root.rglob('summary.json')):
+    for summary in sorted(root.rglob(pattern)):
         path = summary.parent
         with (path/'tracks.jsonl').open() as src:
             count = sum(1 for line in src if line.strip())

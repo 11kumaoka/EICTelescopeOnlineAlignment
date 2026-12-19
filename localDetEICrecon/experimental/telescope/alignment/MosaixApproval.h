@@ -50,9 +50,10 @@ inline nlohmann::json verifyMosaixApproval(const nlohmann::json& candidate,
     require(candidate.at(key) == result.at(key), "Changed Pede result");
   const auto mode = active.at("identity").value("mode","yz");
   const auto model = mosaixModel(mode);
+  const auto targets = mosaixTargets(active.at("identity"));
   require(!automatic || mode == "yz" || mode == "yzrx", "Diagnostic rotation mode");
   const auto status = result.at("pede_status");
-  require(result.at("applied") == false && result.at("rank") == 4*model.size() && result.at("exit_code") == 0 &&
+  require(result.at("applied") == false && result.at("rank") == targets.size()*model.size() && result.at("exit_code") == 0 &&
           ((status == "0" && result.at("status") == "fitted") ||
            (status == "1" && result.at("status") == "fitted_with_warnings" &&
             allowWarnings && candidate.at("allow_simulation_warning") == true)),
@@ -62,11 +63,11 @@ inline nlohmann::json verifyMosaixApproval(const nlohmann::json& candidate,
   Json increments = Json::object();
   Json cumulative = active.at("cumulative_mm");
   const auto& estimates = result.at("estimates");
-  require(estimates.is_array() && estimates.size() == 4*model.size(), "Wrong parameter count");
+  require(estimates.is_array() && estimates.size() == targets.size()*model.size(), "Wrong parameter count");
   Json rotations = Json::object();
   size_t index = 0;
   Json corrections = Json::array();
-  for (int layer = 1; layer <= 4; ++layer) {
+  for (int layer : targets) {
     auto key = std::to_string(layer);
     std::array<double,3> delta{};
     std::array<double,3> rotation{};

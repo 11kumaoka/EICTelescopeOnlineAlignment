@@ -14,10 +14,41 @@ MODES = {'yz': AXES[:2], 'yzrx': AXES[:3], 'full': AXES,
          **{axis: (axis,) for axis in AXES[2:]}}
 
 
+def layer_sets(identity):
+    """Canonical order for model columns, sensor groups and reference orientation."""
+    def checked(items):
+        if (not isinstance(items, list) or not items
+                or any(type(i) is not int or not 0 <= i < 6 for i in items)
+                or len(set(items)) != len(items)):
+            raise ValueError('Invalid MOSAIX layer list')
+        return tuple(sorted(items))
+
+    fixed = checked(identity.get('fixed_layers', [0, 5]))
+    targets = checked(identity.get('target_layers', [i for i in range(6) if i not in fixed]))
+    if len(fixed) != 2 or set(fixed).intersection(targets):
+        raise ValueError('Need two reference layers disjoint from targets')
+    return fixed, targets
+
+
+def settings(path):
+    config = json.loads(path.read_text())
+    if config == dict(schema='mosaix-layer-yz-v1', unit='mm', fixed_layers=[0,5],
+                      labels=[[800002+100*i,800003+100*i] for i in range(1,5)]):
+        return {}
+    if (config.get('schema') != 'mosaix-layer-rigid-v1' or 'fixed_layers' not in config
+            or config.get('mode') not in MODES or set(config)-{'schema','mode','fixed_layers','target_layers'}):
+        raise ValueError('Invalid MOSAIX configuration')
+    fixed, targets = layer_sets(config)
+    fields = {} if config['mode'] == 'yz' else dict(mode=config['mode'])
+    if fixed != (0,5) or 'target_layers' in config:
+        fields.update(fixed_layers=list(fixed), target_layers=list(targets))
+    return fields
+
+
 def model(identity):
     axes = MODES[identity.get('mode', 'yz')]
     return {800002 + 100*layer + AXES.index(axis): (layer, axis)
-            for layer in range(1, 5) for axis in axes}
+            for layer in layer_sets(identity)[1] for axis in axes}
 
 
 LABELS = model({})
@@ -33,7 +64,7 @@ def estimates(labels, values, errors):
 
 
 def layer_moves(parameters):
-    moves = {str(i): dict(translation_mm=[0.]*3, rotation_vector_rad=[0.]*3) for i in range(1, 5)}
+    moves = {str(i): dict(translation_mm=[0.]*3, rotation_vector_rad=[0.]*3) for i in sorted({e["layer"] for e in parameters})}
     for e in parameters:
         axis = e['axis']
         key = 'rotation_vector_rad' if unit(axis) == 'rad' else 'translation_mm'
@@ -76,7 +107,12 @@ def correction(config, job, fit, *, allow_offline_warning=False):
     allowed = ('0', '1') if allow_offline_warning else ('0',)
     if code not in allowed or json.loads((job/'exit.json').read_text())['exit_code'] != 0:
         raise ValueError(f'Unacceptable Pede exit: {status}')
-    if (fit['rank'] != len(LABELS) or len(fit['eigenvalues_per_mm2']) != len(LABELS)
+    # This historical sidecar format stores translations only.
+    identity = fit.get('identity', {})
+    if identity.get('mode','yz') != 'yz' or command.get('identity', {}) != identity:
+        raise ValueError('Wrong offline translation model')
+    mapping = model(identity)
+    if (fit['rank'] != len(mapping) or len(fit['eigenvalues_per_mm2']) != len(mapping)
             or not all(math.isfinite(x) and x > 0 for x in fit['eigenvalues_per_mm2'])
             or 'No rank defect of the symmetric matrix' not in (job/'millepede.log').read_text()):
         raise ValueError('Rank-deficient MOSAIX solution')
@@ -87,11 +123,11 @@ def correction(config, job, fit, *, allow_offline_warning=False):
         geometry(config).write_xml(source, acts_metadata=True)
         if digest(source) != command['reconstruction_sha256']:
             raise ValueError('Pede result belongs to another geometry')
-    values, errors = parse_result(job/'millepede.res')
+    values, errors = parse_result(job/'millepede.res',mapping)
     if values != {p['label']: p['pede_mm'] for p in fit['parameters']}:
         raise ValueError('Pede result changed since validation')
     update = {}
-    for label, (layer, axis) in LABELS.items():
+    for label, (layer, axis) in mapping.items():
         change = update.setdefault(str(layer), dict(translation_mm=[0., 0., 0.],
                                                     rotation_vector_rad=[0., 0., 0.]))
         change['translation_mm']['XYZ'.index(axis)] = values[label]

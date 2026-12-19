@@ -29,8 +29,7 @@ inline nlohmann::json mosaixIdentity(JApplication& app, bool requireConfig) {
   }
   if (config.empty()) throw std::runtime_error("Missing MOSAIX configuration");
   auto identity = runAlignmentIdentity(app, "MosaixSplitting:alignmentConfig");
-  auto mode = mosaixMode(config);
-  if (mode != "yz") identity["mode"] = mode;
+  identity.update(mosaixSettings(config));
   return identity;
 }
 

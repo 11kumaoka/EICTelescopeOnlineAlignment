@@ -9,6 +9,7 @@ import time
 
 import numpy as np
 
+from calibration.alignment.mosaix import layer_sets, settings
 from geometry.mosaix import decode
 from research_common import digest, write_json
 
@@ -24,7 +25,7 @@ class Pairs:
         return Pairs(self.window[mask], self.measured[mask], self.predicted[mask], self.cell[mask])
 
 
-def synchronized(event):
+def synchronized(event, fixed=(0, 5)):
     """Same TF, same rational start and width. Never match by timestamp rounding."""
     groups = defaultdict(lambda: [[] for _ in range(6)])
     for h in event['hits']:
@@ -35,11 +36,11 @@ def synchronized(event):
         groups[key][layer].append(h)
     for _, layers in sorted(groups.items()):
         # Do not seed on ambiguous endpoints, even if there is a narrow peak.
-        if len(layers[0]) == len(layers[5]) == 1:
+        if len(layers[fixed[0]]) == len(layers[fixed[1]]) == 1:
             yield layers
 
 
-def prepare(folder):
+def prepare(folder, identity=None):
     manifest = json.loads((folder/'manifest.json').read_text())
     source = folder/'windows.jsonl'
     if digest(source) != manifest['windows_sha256'] or digest(folder/'parent.xml') != manifest['geometry_sha256']:
@@ -52,18 +53,19 @@ def prepare(folder):
             data[event['tf']] = event
     if set(data) != set(range(manifest['frames'])) or len({e['run'] for e in data.values()}) != 1:
         raise ValueError('Incomplete replay or mixed runs')
-    refs, rows = reference_pairs(data)
-    require_layers(rows)
+    refs, rows = reference_pairs(data, identity)
+    require_layers(rows, identity)
     return manifest, refs, rows
 
 
-def reference_pairs(data):
+def reference_pairs(data, identity=None):
     """Build correlations from TF-indexed, synchronized parent RecHits."""
     refs = []
-    rows = {i: [] for i in range(1, 5)}
+    fixed, targets = layer_sets(identity or {})
+    rows = {i: [] for i in targets}
     for tf in range(len(data)):
-        for layers in synchronized(data[tf]):
-            left, right = layers[0][0], layers[5][0]
+        for layers in synchronized(data[tf], fixed):
+            left, right = (layers[i][0] for i in fixed)
             a, b = np.array(left['xyz']), np.array(right['xyz'])
             if b[0] <= a[0] or np.linalg.norm(b[1:]-a[1:]) > .1*(b[0]-a[0]):
                 continue
@@ -72,16 +74,17 @@ def reference_pairs(data):
             for layer, out in rows.items():
                 for h in layers[layer]:
                     x, y, z = h['xyz']
-                    if not a[0] < x < b[0]:
-                        raise ValueError('RecHit outside reference planes')
+                    if (np.sign(x-a[0]) != np.sign(layer-fixed[0]) or
+                            np.sign(x-b[0]) != np.sign(layer-fixed[1])):
+                        raise ValueError('Inconsistent physical layer ordering')
                     pred = a[1:] + (b[1:]-a[1:])*((x-a[0])/(b[0]-a[0]))
                     out.append((index, (y, z), pred, h['cell']))
     return np.asarray(refs, dtype=np.int64).reshape(-1, 3), {
         i: Pairs(*map(np.asarray, zip(*r))) for i, r in rows.items() if r}
 
 
-def require_layers(rows):
-    if len(rows) != 4:
+def require_layers(rows, identity=None):
+    if set(rows) != set(layer_sets(identity or {})[1]):
         raise ValueError('Missing endpoint references or intermediate layer')
 
 
@@ -144,6 +147,17 @@ def estimate(pairs, pivot):
                 covariance=covariance.tolist(), residual_rms_mm=np.sqrt((residual**2).mean(axis=0)).tolist()), use
 
 
+def reference_quality(refs, fixed, fits):
+    """Conservative trial eligibility for the 50 mm pitch MOSAIX telescope."""
+    from collections import Counter
+    return dict(complete=len(refs)>=1000, lever_arm=fixed[1]-fixed[0]>=2,
+                occupancy=bool(len(refs)) and all(
+                    max(Counter(column).values()) <= .1*len(refs) for column in refs[:,1:].T),
+                matches=bool(fits) and all(e['matched']>=.5*len(refs) for e in fits.values()),
+                sensitivity=bool(fits) and all(
+                    np.all(np.asarray(e['errors_y_z_rx']) <= [.003,.003,.0005]) for e in fits.values()))
+
+
 def batch(pairs, pivots, start, count=1000):
     result = {}
     for i, p in pairs.items():
@@ -156,13 +170,19 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
     parser.add_argument('output', type=Path)
+    parser.add_argument('--alignment-config', type=Path)
     args = parser.parse_args()
+    identity = settings(args.alignment_config) if args.alignment_config else {}
     start = time.perf_counter()
-    manifest, refs, pairs = prepare(args.folder)
+    manifest, refs, pairs = prepare(args.folder, identity)
     prepared = time.perf_counter()
     batches = [batch(pairs, manifest['pivots'], i) for i in range(0, len(refs)-999, 1000)]
     if not batches:
         raise ValueError('No complete 1000-reference batch')
-    write_json(args.output, dict(mode='offline_diagnostic', applied=False, version=0, source=manifest,
+    quality = [reference_quality(refs[j*1000:(j+1)*1000],layer_sets(identity)[0],fits)
+               for j,fits in enumerate(batches)]
+    write_json(args.output, dict(quality=quality, mode='offline_diagnostic', applied=False, version=0, source=manifest,
+               fixed_layers=layer_sets(identity)[0], target_layers=list(pairs),
+               config_sha256=digest(args.alignment_config) if args.alignment_config else None,
                references=len(refs), units=['mm', 'mm', 'rad'], batch_size=1000, batches=batches,
                preparation_seconds=prepared-start, fit_seconds=time.perf_counter()-prepared))
