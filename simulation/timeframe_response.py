@@ -86,6 +86,16 @@ def load_mosaix_adapter(geometry, config, sensor_ids):
         raise ValueError('Expected the common MOSAIX compact and CellID descriptor')
     segmentation = readout.find('segmentation')
     layers = detector.findall('layer')
+    # The installed downstream Plane 05 is material only. Never allocate a
+    # timing source for it, or silently ignore an extra sensitive layer.
+    passive = detector.find(f"layer[@id='{LAYERS}'][@module='FixtureRSUL{LAYERS}']")
+    if passive is not None:
+        module = detector.find(f"module[@name='FixtureRSUL{LAYERS}']")
+        components = [] if module is None else module.findall('module_component')
+        if len(components) != TILES or any(c.get('sensitive') != 'false' or
+                                           c.get('material') != 'Silicon' for c in components):
+            raise ValueError('Invalid passive MOSAIX plane')
+        layers.remove(passive)
     if (segmentation is None or (segmentation.get('type'), segmentation.get('identifier_x'),
                                  segmentation.get('identifier_y')) != ('CartesianGridXY', 'column', 'row')
             or sorted(int(layer.get('id')) for layer in layers) != list(range(LAYERS))):

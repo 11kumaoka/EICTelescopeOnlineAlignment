@@ -48,8 +48,8 @@ function alignmentView(meta, enabled) {
   if (runs.includes(saved('run'))) run.value = saved('run');
   filter.add(new Option('All active', 'all'));
   for (const i of active) {
-    filter.add(new Option('Layer ' + i, i));
-    const label = element('span', 'L' + i, 'layer-key');
+    filter.add(new Option(layerLabel(i, true), i));
+    const label = element('span', layerLabel(i), 'layer-key');
     label.style.color = colors[i];
     controls.append(label);
   }
@@ -105,7 +105,7 @@ function alignmentView(meta, enabled) {
     for (const i of layers) {
       const tr = table.insertRow();
       const cell = tr.insertCell();
-      cell.textContent = 'L' + i;
+      cell.textContent = layerLabel(i);
       cell.style.color = colors[i];
       if (!active.includes(i)) {
         const inactive = tr.insertCell();
@@ -127,7 +127,7 @@ function alignmentView(meta, enabled) {
     function plot(title, series, metric, counts = false) {
       const lines = series.map(i => ({
         color: colors[i] ?? '#007976',
-        label: i == null ? title : 'L' + i,
+        label: i == null ? title : layerLabel(i),
         points: versions.map(v => ({v, ...metric(groups[v], i)})).filter(p => Number.isFinite(p.y))
       }));
       charts.append(versionChart(title, lines, versions.at(-1), v => {

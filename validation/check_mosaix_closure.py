@@ -45,17 +45,17 @@ def frame(index, hits):
                            publication=dict(reason='grace', pending_layers=[])))
 
 
-def reconstruction_config(offsets):
-    config = load_config()
+def reconstruction_config(offsets, source=None):
+    config = load_config(source) if source else load_config()
     config['updates'] = [{str(layer): dict(translation_mm=[0, y/1000, z/1000],
                                           rotation_vector_rad=[0, 0, 0])
                           for layer, (y, z) in offsets.items()}]
     return config
 
 
-def reconstruction_geometry(offsets, output):
-    reco = Geometry(reconstruction_config(offsets), pose='corrected')
-    truth = Geometry()
+def reconstruction_geometry(offsets, output, source=None):
+    reco = Geometry(reconstruction_config(offsets, source), pose='corrected')
+    truth = Geometry(load_config(source) if source else None)
     for layer in range(6):
         for tile in range(12):
             delta = np.subtract(reco.tile_pose(layer, tile).translation, truth.tile_pose(layer, tile).translation)

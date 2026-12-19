@@ -13,6 +13,7 @@ from threading import Barrier
 import time
 
 from research_common import digest
+from .plane_map import logical_rows
 from .mxcr import decode, read_header, records
 
 ENVELOPE = struct.Struct('<8sIHHQQqq256s')
@@ -20,7 +21,7 @@ MAX_CHUNK = 1024 * 1024
 
 
 def load_sources(config):
-    rows = json.loads(config.read_text())['sources']
+    rows = logical_rows(json.loads(config.read_text()), 'sources')
     if not 1 <= len(rows) <= 6:
         raise ValueError('Expected one to six source entries')
     layers, endpoints = set(), set()
@@ -162,7 +163,7 @@ def send(config, chunk_size, timeout_ms, hwm, data_only, speed=1., *, end_marker
                     raise ValueError(f"Layer {row['layer']}: input changed during replay")
                 if end_marker:
                     sock.send(b'')
-                return dict(wanted, layer=row['layer'], chunks=count, max_send_ns=max_send_ns,
+                return dict(wanted, **{k: row[k] for k in ('layer', 'plane') if k in row}, chunks=count, max_send_ns=max_send_ns,
                             enqueue_elapsed_ns=time.monotonic_ns() - origin[0])
         except BaseException:
             barrier.abort()

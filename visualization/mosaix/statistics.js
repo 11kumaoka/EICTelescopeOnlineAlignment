@@ -101,7 +101,7 @@ function startStatistics() {
     chart('Throughput · TF/s', ['Received','Processed'].map((name,k) =>
       [name, (_,i)=>rates[i][k] == null ? null : Number(rates[i][k].toFixed(1))]));
     chart('RawHit windows', [['Beam-hit',r=>r.beam],['Coincident',r=>r.coincident]]);
-    chart('Per-layer hit windows', layers.map(i=>['L'+i,r=>r.layers[i]]));
+    chart('Per-layer hit windows', layers.map(i=>[layerLabel(i),r=>r.layers[i]]));
     chart('Physics event candidates & tracks', [['Candidates',r=>r.candidates],
       ['Reconstructed',r=>r.tracks],['Alignment',r=>r.alignment]]);
     chart('Geometry changes', [['Alignment updates',r=>r.updates],['Rollbacks',r=>r.rollbacks]]);

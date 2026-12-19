@@ -101,7 +101,7 @@ function startFits() {
     for (const i of layers) {
       const tr = params.insertRow();
       const cell = tr.insertCell();
-      cell.textContent = 'L' + i + (run.fixed.includes(i) ? ' · Fixed' : '');
+      cell.textContent = layerLabel(i) + (run.fixed.includes(i) ? ' · Fixed' : '');
       cell.style.color = layerColors[i];
       for (const name of columns.keys()) {
         const e = find(selected, i, name);
@@ -119,12 +119,12 @@ function startFits() {
           const spacing = Math.min(12, 260 / Math.max(1, lastComplete) / active.length);
           points.push({v:row.sequence, y:e.value, error:e.error, offset:(index - (active.length-1)/2)*spacing});
         }
-        return {color:layerColors[i], label:'L'+i, points};
+        return {color:layerColors[i], label:layerLabel(i), points};
       });
       const card = versionChart((unit === 'mrad' ? 'Rotation ' : 'Translation ') + name + ' (' + unit + ')',
         lines, lastComplete, choose, {batchSize: group.size});
       for (const i of active) {
-        const label = element('span', 'L' + i, 'layer-key');
+        const label = element('span', layerLabel(i), 'layer-key');
         label.style.color = layerColors[i];
         card.querySelector('strong').append(label);
       }

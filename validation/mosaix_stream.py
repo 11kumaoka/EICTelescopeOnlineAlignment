@@ -36,7 +36,24 @@ def transport(args, sender, *, capture=None, calibration_ms=100):
             if args.hit_planes:
                 layer['active_gta'] = record['active_gta']
     mode = 'hit-correlation' if args.hit_planes else 'periodic-trigger'
-    write_json(config, dict(layers=layers, sources=sources, sync_mode=mode, active_layers=active))
+    plan = dict(layers=layers, sources=sources, sync_mode=mode, active_layers=active)
+    geometry = args.root/'geometry.json'
+    if capture is None and geometry.is_file():
+        from geometry.mosaix import load_config
+        order = load_config(geometry).get('daq_planes')
+        if order is not None:
+            if len(active) != len(order):
+                raise ValueError('Geometry and active inputs disagree')
+            plan['daq_planes'] = order
+            for row, src, plane in zip(layers, sources, order, strict=True):
+                del row['layer'], src['layer']
+                row['plane'] = plane
+                src.update(plane=plane, chip=f'sim-plane{plane}',
+                           file=str(source.resolve()/f'plane{plane}.mxcr'))
+            # Use DAQ order on disk so both processes must resolve the mapping.
+            for rows in (layers, sources):
+                rows.sort(key=lambda row: row['plane'])
+    write_json(config, plan)
     python = [sys.executable, '-B', '-m']
     replayer = python + ['validation.replay_periodic_planes', str(config)]
     # Simulated files are in time order. The active planes’ closing triggers suffice at
@@ -75,6 +92,30 @@ def check_stream(args):
     summary = json.loads((root/'builder/summary.json').read_text())
     assert summary['frames'] == 7200 and summary['clean_input']
     five = getattr(args, 'five_inputs', None)
+    geometry_config = args.root/'geometry.json'
+    order = json.loads(geometry_config.read_text()).get('daq_planes') if geometry_config.is_file() else None
+    assert summary.get('daq_planes') == order
+    if order is not None:
+        from calibration.alignment.mosaix_holdout import restore
+        from validation.check_mosaix_rotations import check_surfaces
+        sources = json.loads((root/'planes.json').read_text())['sources']
+        assert sorted(s['plane'] for s in sources) == sorted(order)
+        for src in sources:
+            assert Path(src['file']).name == f"plane{src['plane']}.mxcr"
+        for version in (0, 1):
+            base = json.loads((args.root/'inputs/base.json').read_text())
+            assert base['daq_planes'] == order
+            if version:
+                restore(base, json.loads((root/'mailbox/v1.json').read_text()))
+            check_surfaces(root/'mille', version, base)
+        assert json.loads((root/'builder/daq_planes.json').read_text())['daq_planes'] == order
+        latest = json.loads((root/'snapshots/latest.json').read_text())
+        assert latest['active_layer_mask'] == 63 and latest['timeframes'] == 7200
+        for i in range(1, 6):
+            entries = latest['entries']
+            assert entries[f'delta_time_ref0_l{i}'] == entries[f'delta_window_ref0_l{i}'] > 0
+        snapshot = json.loads((root/'mailbox/v1.json').read_text())
+        assert all(snapshot['cumulative_mm'][str(i)] == [0, 0, 0] for i in (0, 5))
     if five:
         plan = json.loads((root/'planes.json').read_text())
         for key in ('layers', 'sources'):

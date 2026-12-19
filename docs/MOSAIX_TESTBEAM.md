@@ -2,6 +2,8 @@
 
 ## 運転経路と対応範囲
 
+- [Plane 06 挿入時の 6 層運転](MOSAIX_PLANE06.md) では P05 を物質として残し、P04 が L5 になる。
+
 - [MOSAIX Run Control](MOSAIX_RUN_CONTROL.md) は外部 MXTF Sender を待ち受ける
   EICrecon 用 CLI と [Web GUI](MOSAIX_RUN_CONTROL.md#web-gui) を提供する。
   Geometry は v0 固定で、Mille Batch を保存する。Operator Stop 時は

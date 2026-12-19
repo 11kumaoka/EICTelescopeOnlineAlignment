@@ -23,8 +23,9 @@ def prepare(root, mxtf=False, pool=None):
     if mxtf:
         from validation.check_mosaix_closure import CASES, reconstruction_config, reconstruction_geometry
         shutil.copyfile(root/'full/built/frames.jsonl', inputs/'training.jsonl')
-        publish(inputs/'base.json', reconstruction_config(CASES['combined']))
-        reconstruction_geometry(CASES['combined'], inputs/'startup.xml')
+        source = root/'geometry.json' if (root/'geometry.json').is_file() else None
+        publish(inputs/'base.json', reconstruction_config(CASES['combined'], source))
+        reconstruction_geometry(CASES['combined'], inputs/'startup.xml', source)
         if pool:
             samples = read(pool)
             verify_pool(inputs/'training.jsonl', samples)
@@ -116,6 +117,7 @@ def exercise(args):
         params.append('-PMosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask=31')
     if args.stream_podio:
         params += ['-PMosaixSplitting:MosaixHitReconstruction:enableClustering=1',
+                   f'-PMosaixMonitoring:acquisitionLog={root}/builder/acquisition.jsonl',
                    '-Pmosaix_child_audit:check_seeds=1']
 
         params += [f'-Pstage:output={root}/done.txt', '-Pstage:fit=1']

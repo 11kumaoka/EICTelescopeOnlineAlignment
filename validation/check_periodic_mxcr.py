@@ -38,6 +38,9 @@ def verify_digitization(root, src, count):
 
 
 def convert(root):
+    from geometry.mosaix import load_config
+    config = root.parent/'geometry.json'
+    planes = load_config(config).get('daq_planes', range(6)) if config.exists() else range(6)
     profile = read_profile(Path('mosaixReplayer/configs/mxcr_six_periodic.json'))
     src = root/'response/digitized_timeframes.root'
     _, _, plan = response_plan(src, root/'response/timing_config.json')
@@ -51,8 +54,8 @@ def convert(root):
         load_hits(db, src, plan)
         for layer, w, tile, x, y in db.execute('SELECT layer,window,tile,col,row FROM hits'):
             expected[w//12][w%12, encode(layer, tile, x, y)] += 1
-        export(profile, output, count, response_pixels(db, plan, profile, count))
-    paths = {i: output/f'plane{i}.mxcr' for i in range(6)}
+        export(profile, output, count, response_pixels(db, plan, profile, count), daq_planes=planes)
+    paths = {i: output/f'plane{planes[i]}.mxcr' for i in range(6)}
     build(paths, root/'built', profile, count=count, response_hits=expected)
 
 

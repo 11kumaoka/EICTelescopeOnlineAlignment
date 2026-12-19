@@ -286,6 +286,8 @@ def configure(config_file, *, reprocess_of=None):
         xml = Geometry(geometry, pose=c["geometry"]["pose"]).compact(acts_metadata=True)
     except (TypeError, KeyError, IndexError, ArithmeticError) as exc:
         raise ValueError("Invalid geometry") from exc
+    if "daq_planes" in geometry and sorted(c["active_layers"]) != list(range(6)):
+        raise ValueError("Mapped six-plane runs require all logical layers 0–5")
     environment = _environment()
     root.mkdir(parents=True, exist_ok=True)
     if not root.stat().st_mode & 0o222:
@@ -314,6 +316,8 @@ def configure(config_file, *, reprocess_of=None):
                         parameters=_parameters(c, run), artifacts=ARTIFACTS,
                         sha256={n: _digest(run / n) for n in
                                 ("geometry.json", "geometry.xml", "environment.json")})
+        if "daq_planes" in geometry:
+            manifest["daq_planes"] = geometry["daq_planes"]
         if _five_planes(c):
             alignment = run / "alignment.json"
             _save(alignment, _read(REPO / "calibration/alignment/config/mosaix_five_yz.json"))
@@ -386,7 +390,10 @@ def _validate_frozen(run, saved, *, replay=False):
             or m["artifacts"] != ARTIFACTS):
         raise ValueError("Inconsistent frozen parameters")
     xml = io.BytesIO()
-    Geometry(_read(run / "geometry.json"), pose=c["geometry"]["pose"]).compact(
+    geometry = _read(run / "geometry.json")
+    if geometry.get("daq_planes") != m.get("daq_planes"):
+        raise ValueError("Frozen DAQ mapping differs from geometry")
+    Geometry(geometry, pose=c["geometry"]["pose"]).compact(
         acts_metadata=True).write(xml, encoding="utf-8", xml_declaration=True)
     if xml.getvalue() != (run / "geometry.xml").read_bytes():
         raise ValueError("Geometry XML differs from frozen model")

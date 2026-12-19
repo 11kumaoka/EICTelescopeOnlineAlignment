@@ -15,6 +15,7 @@ import sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from geometry.mosaix.planes import plane_order
 from visualization.mosaix.subtf_monitor import WindowMonitor
 from visualization.mosaix.fit_monitor import monitor
 from visualization.mosaix.geometry_monitor import geometry_monitor
@@ -37,8 +38,22 @@ ASSETS = {
 }
 
 
+def run_planes(root):
+    """Read only the mapping, never expose a run configuration over HTTP."""
+    orders = set()
+    for path in (root/'geometry.json', root/'builder/daq_planes.json'):
+        if path.is_file() and not path.is_symlink():
+            order = json.loads(path.read_text()).get('daq_planes')
+            if order is not None:
+                orders.add(plane_order(order))
+    if len(orders) > 1:
+        raise ValueError("Geometry and builder DAQ mappings disagree")
+    return next(iter(orders), None)
+
+
 class Handler(BaseHTTPRequestHandler):
-    def __init__(self, *args, directory, runs=(), windows=None, **kwargs):
+    def __init__(self, *args, directory, runs=(), windows=None, planes=None, **kwargs):
+        self.planes = planes
         self.windows = windows
         self.runs = runs
         self.directory = directory
@@ -64,6 +79,15 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Host") not in ("localhost" + suffix, "127.0.0.1" + suffix):
             return self.send_error(403)
         route = self.path.partition("?")[0]
+        if route == "/planes.js":
+            payload = ("const daqPlanes = " + json.dumps(self.planes) + ";").encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/javascript")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if body:
+                self.wfile.write(payload)
+            return
         if route in ("/subtf.json", "/fits.json", "/geometry.json", "/statistics.json"):
             try:
                 if route == "/subtf.json":
@@ -133,7 +157,15 @@ def main():
         parser.error("Run bash visualization/mosaix/prepare.sh to install the pinned JSROOT bundle")
     if not 0 <= args.port <= 65535:
         parser.error("Invalid port")
-    handler = partial(Handler, windows=WindowMonitor(args.window_log), directory=args.snapshots.resolve(),
+    orders = {run_planes(p) for p in [args.snapshots.resolve().parent, *args.alignment_run]}
+    if len(orders) != 1:
+        parser.error("Use a separate dashboard for runs with different DAQ mappings")
+    planes = orders.pop()
+    if args.window_log:
+        mapping = args.window_log.parent / 'daq_planes.json'
+        if mapping.exists() and plane_order(json.loads(mapping.read_text())['daq_planes']) != planes:
+            parser.error("Window log and snapshots have different DAQ mappings")
+    handler = partial(Handler, planes=planes, windows=WindowMonitor(args.window_log), directory=args.snapshots.resolve(),
                       runs=[p.resolve() for p in args.alignment_run])
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as http:
         print(f"http://127.0.0.1:{http.server_port}/", flush=True)

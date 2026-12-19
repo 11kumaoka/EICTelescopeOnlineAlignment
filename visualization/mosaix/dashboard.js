@@ -3,25 +3,30 @@
 const $ = selector => document.querySelector(selector);
 const format = n => n.toLocaleString('en-US');
 const layers = [0, 1, 2, 3, 4, 5];
+function layerLabel(i, full = false) {
+  if (!daqPlanes) return (full ? 'Layer ' : 'L') + i;
+  const plane = String(daqPlanes[i]).padStart(2, '0');
+  return full ? `Plane ${plane} (L${i})` : `P${plane} · L${i}`;
+}
 const plots = $('#plots');
 const notice = $('#notice');
 const dialog = $('dialog');
 const views = {
   correlations: (ref, tag = '') => ['x', 'y'].flatMap(axis => layers.filter(i => i !== ref).map(i => ({
-    name: `corr_${axis}${tag}_ref${ref}_l${i}`, title: `L${ref} × L${i}`, layer: i, axis, option: 'COLZ'
+    name: `corr_${axis}${tag}_ref${ref}_l${i}`, title: `${layerLabel(ref)} × ${layerLabel(i)}`, layer: i, axis, option: 'COLZ'
   }))),
   windows: ref => ['window', 'time'].flatMap(kind => layers.filter(i => i !== ref).map(i => ({
-    name: `delta_${kind}_ref${ref}_l${i}`, title: `L${i} − L${ref}`, layer: i,
+    name: `delta_${kind}_ref${ref}_l${i}`, title: `${layerLabel(i)} − ${layerLabel(ref)}`, layer: i,
     option: kind === 'time' ? 'COLZ' : 'HIST'
   }))),
-  hits: () => layers.map(i => ({name: `hit_xy_l${i}`, title: `Layer ${i}`, layer: i, option: 'COLZ'})),
+  hits: () => layers.map(i => ({name: `hit_xy_l${i}`, title: layerLabel(i, true), layer: i, option: 'COLZ'})),
   quality: () => [
     {name: 'timeframes', title: 'Timeframe counts', option: 'HIST TEXT0'},
     {name: 'layer_quality', title: 'Layer quality', option: 'COLZ TEXT'}
   ],
   tracks: () => [
     ...['x', 'y'].flatMap(axis => layers.map(layer => ({
-      name: `residual_${axis}_l${layer}`, title: 'Layer ' + layer, layer, residual: axis, option: 'HIST'
+      name: `residual_${axis}_l${layer}`, title: layerLabel(layer, true), layer, residual: axis, option: 'HIST'
     }))),
     ...[['track_chi2', 'χ²'], ['track_chi2_ndf', 'χ² / NDF'], ['track_ndf', 'NDF'],
         ['track_measurements', 'Measurements'], ['tracks_per_event', 'Tracks / event']]
@@ -52,14 +57,21 @@ function summary(meta) {
   item('Snapshot', '#' + meta.snapshot_id);
   item('Timeframes', format(meta.timeframes));
   item('Total hits', format(layers.reduce((sum, i) => sum + meta.entries['hit_xy_l' + i], 0)));
-  item('Reference', 'Layer ' + meta.reference_layer);
+  item('Reference', layerLabel(meta.reference_layer, true));
   const versions = item('Alignment · TF');
   for (const [key, count] of Object.entries(meta.alignment_versions)) {
     const label = key === 'unassigned' ? 'Unassigned' : 'v' + key;
     versions.append(element('span', label + ' · ' + format(count)));
   }
   const disabled = layers.filter(i => !((meta.active_layer_mask ?? 63) & (1 << i)));
-  if (disabled.length) item('Inactive', disabled.map(i => 'L' + i).join(', '));
+  if (disabled.length) item('Inactive', disabled.map(i => layerLabel(i)).join(', '));
+  if (daqPlanes) {
+    const row = element('div', 'Beam →', 'beam-order');
+    for (const i of layers) row.append(element('span', layerLabel(i, true)));
+    const summary = document.createDocumentFragment();
+    summary.append(dl, row);
+    return summary;
+  }
   return dl;
 }
 
@@ -200,14 +212,14 @@ async function load(retry = true) {
         if (spec.axis) {
           const axis = spec.axis.toUpperCase();
           head.append(element('span', axis + '–' + axis, 'axis ' + spec.axis));
-          hist.fXaxis.fTitle = `L${meta.reference_layer} ${axis} [mm]`;
-          hist.fYaxis.fTitle = `L${spec.name.slice(-1)} ${axis} [mm]`;
+          hist.fXaxis.fTitle = `${layerLabel(meta.reference_layer)} ${axis} [mm]`;
+          hist.fYaxis.fTitle = `${layerLabel(spec.layer)} ${axis} [mm]`;
         }
         if (spec.layer !== undefined && !(mask & (1 << spec.layer))) {
           if (hist.fEntries) throw new Error('Entries on inactive layer ' + spec.layer);
           card.className = 'inactive';
           head.append(element('strong', spec.title), element('span', 'Inactive', 'count'));
-          card.append(head, element('div', 'Layer ' + spec.layer + ' excluded from run', 'excluded'));
+          card.append(head, element('div', layerLabel(spec.layer, true) + ' excluded from run', 'excluded'));
           grid.append(card);
           continue;
         }
@@ -233,7 +245,7 @@ async function load(retry = true) {
         }
         if (spec.name === 'layer_quality' && mask !== 63)
           head.append(element('span', 'Inactive: ' + layers.filter(i => !(mask & (1 << i)))
-            .map(i => 'L' + i).join(', '), 'disabled-layers'));
+            .map(i => layerLabel(i)).join(', '), 'disabled-layers'));
         const detail = element('button');
         detail.setAttribute('aria-label', 'Expand ' + spec.name);
         detail.innerHTML = '<svg><use href="#expand"/></svg>';

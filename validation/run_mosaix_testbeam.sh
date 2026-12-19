@@ -6,6 +6,10 @@ export LD_LIBRARY_PATH="${MILLEPEDE_PREFIX:-/work/external/install}/lib:${LD_LIB
 action=${1:?expected simulate, prepare, run or compare}
 src=${2:?simulation directory}
 out=${3:-}
+geometry=()
+if [[ $action == simulate && -n $out ]]; then
+  geometry=(--config "$src/geometry.json")
+fi
 
 simulate() {
   local d=$1 n=$2
@@ -26,7 +30,7 @@ for key, obj in [('arrival', a), ('timing', t)]:
     (out/(key+'.json')).write_text(json.dumps(obj, indent=2)+'\n')
 PY
   python3 -B -m simulation.generate_beam --events "$n" --beam-profile simulation/config/mosaix_closure.json --output-dir "$d/beam"
-  python3 -B -m simulation.mosaix_geant4 --generated-beam "$d/beam" --output-dir "$d/sim"
+  python3 -B -m simulation.mosaix_geant4 "${geometry[@]}" --generated-beam "$d/beam" --output-dir "$d/sim"
   digitize "$d"
   python3 -B -m simulation.timeframe_composer --input "$d/sim/events.edm4hep.root" \
     --geometry "$d/sim/geometry.xml" --beam-profile "$d/sim/beam_profile.json" \
@@ -47,13 +51,14 @@ evaluation_sample() {
   mkdir "$d"
   sed "s/12345/$2/" simulation/config/mosaix_closure.json > "$d/profile.json"
   python3 -B -m simulation.generate_beam --beam-profile "$d/profile.json" --events "$3" --output-dir "$d/beam"
-  python3 -B -m simulation.mosaix_geant4 --seed "$4" --generated-beam "$d/beam" --output-dir "$d/sim"
+  python3 -B -m simulation.mosaix_geant4 "${geometry[@]}" --seed "$4" --generated-beam "$d/beam" --output-dir "$d/sim"
   digitize "$d"
 }
 
 case "$action" in
   simulate)
     mkdir "$src"
+    if [[ -n $out ]]; then cp "$out" "$src/geometry.json"; fi
     simulate "$src/small" 32
     simulate "$src/full" 7200
     evaluation_sample evaluation 538144 14400 751993

@@ -13,6 +13,7 @@ import zmq
 from research_common import write_json
 
 from . import mxtf
+from .plane_map import logical_rows
 from .subtf_windows import WindowLog
 from .hit_pipeline import HitPipeline, incoming
 from .mxcr import FormatError, MixedStreamDecoder
@@ -30,7 +31,7 @@ def stop_sender(process):
 
 
 def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Policy(),
-            idle_ms=10000, mxtf_ready=None, active_layers=range(6), hit_options=None, profile_stream=False):
+            idle_ms=10000, mxtf_ready=None, active_layers=range(6), hit_options=None, profile_stream=False, daq_planes=None):
     width_ps = None
     if mxtf_ready is not None:
         ready = json.loads(mxtf_ready.read_text())
@@ -42,6 +43,8 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
     if len(endpoints) != len(active) or len(set(endpoints)) != len(active) or idle_ms <= 0:
         raise ValueError('Expected distinct receiver endpoints per active layer and a positive idle timeout')
     output.mkdir(parents=True)
+    if daq_planes is not None:
+        write_json(output/'daq_planes.json', dict(daq_planes=daq_planes, endpoints=endpoints))
     with zmq.Context() as zmq_context, ExitStack() as stack:
         audit = stack.enter_context((output / 'audit.jsonl').open('x'))
         parents = stack.enter_context((output / 'parents.jsonl').open('x'))
@@ -181,6 +184,8 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
         result[f'{encoding.lower()}_sender_peak_rss_kib'] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
         if width_ps is not None:
             result.update(payload_encoding='mxtf-flatbuffers', integration_window_ps=width_ps)
+        if daq_planes is not None:
+            result['daq_planes'] = daq_planes
         write_json(output / 'summary.json', result)
         if not clean:
             raise ValueError(f'Invalid or incomplete MXCR input, see {output / "audit.jsonl"}')
@@ -221,7 +226,7 @@ def main():
         parser.error('--mxtf-sender and --mxtf-ready must be used together')
     try:
         config = json.loads(args.input_config.read_text())
-        rows = config['layers']
+        rows = logical_rows(config, 'layers')
         active = layer_ids(config.get('active_layers', range(6)))
         if layer_ids(row['layer'] for row in rows) != active:
             raise ValueError('Receiver layers must match active_layers')
@@ -242,7 +247,8 @@ def main():
                          sender=args.etfb_sender or args.mxtf_sender, mxtf_ready=args.mxtf_ready,
                          downstream=args.output_endpoint, run=args.run_number, active_layers=active,
                          policy=Policy(args.wait_ms, args.progress_windows, args.timeout_ms,
-                                       args.counter_lag_windows), idle_ms=args.idle_ms, hit_options=hit, profile_stream=args.profile_stream)
+                                       args.counter_lag_windows), idle_ms=args.idle_ms, hit_options=hit, profile_stream=args.profile_stream,
+                         daq_planes=config.get('daq_planes'))
         print(json.dumps(result))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, zmq.ZMQError) as error:
         parser.exit(1, f'{error}\n')

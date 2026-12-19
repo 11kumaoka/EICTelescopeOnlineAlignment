@@ -119,7 +119,7 @@ def records(profile, spec, frames, pixels_for_window):
             slot += 1
 
 
-def export(profile, output, frames=1000, pixels_for_window=None):
+def export(profile, output, frames=1000, pixels_for_window=None, *, daq_planes=range(6)):
     if pixels_for_window is None and profile['schema'] == PERIODIC:
         raise ValueError('Six-plane replay requires Response ROOT and timing')
     output.mkdir()
@@ -127,7 +127,7 @@ def export(profile, output, frames=1000, pixels_for_window=None):
         def pixels_for_window(plane, relative):
             return fixture_pixels(profile, plane, relative)
     for spec in profile['layers']:
-        plane = spec['layer']
+        plane = daq_planes[spec['layer']]
         acquisition = dict(clock_hz=profile['clock_hz'], sync_interval_cycles=profile['sync_interval_cycles'],
                            mode='payload', trigger_mode='CONTINUOUS',
                            readout_status_interval_windows=spec['status_period'])

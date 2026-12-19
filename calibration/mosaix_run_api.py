@@ -96,7 +96,15 @@ class Controller:
         self.lock = threading.Lock()
 
     def options(self):
-        return dict(defaults=DEFAULT, outputs=list(map(str, self.roots)),
+        planes = {}
+        for name in self.geometries:
+            path = rc._path(name)
+            if path.is_file():
+                order = rc._read(path).get("daq_planes")
+                if order is not None:
+                    from geometry.mosaix.planes import plane_order
+                    planes[name] = list(plane_order(order))
+        return dict(defaults=DEFAULT, daq_planes=planes, outputs=list(map(str, self.roots)),
                     geometries=self.geometries, dashboard=self.dashboard)
 
     def history(self, root):

@@ -11,6 +11,9 @@ from mosaixReplayer.mxcr_measured import read_profile
 
 
 def export(source, output):
+    from geometry.mosaix import load_config
+    config = source.parent.parent/'geometry.json'
+    planes = load_config(config).get('daq_planes', range(6)) if config.exists() else range(6)
     profile = read_profile(Path('mosaixReplayer/configs/mxcr_six_periodic.json'))
     src = source/'digitized_timeframes.root'
     _, _, plan = response_plan(src, source/'timing_config.json')
@@ -20,12 +23,12 @@ def export(source, output):
     with closing(sqlite3.connect('')) as db:
         load_hits(db, src, plan)
         for i in range(6):
-            metadata = dict(source=dict(chip_name=f'sim-plane{i}'),
+            metadata = dict(source=dict(chip_name=f'sim-plane{planes[i]}'),
                             tiles=['UTA[%d,%d,%d]' % gta_to_uta(g) for g in range(12)],
                             acquisition=dict(clock_hz=40000000, sync_interval_cycles=2000,
                                              zero_suppression=True))
             rows = db.execute('SELECT window,tile,col,row FROM hits WHERE layer=? ORDER BY window,tile,sequence', (i,))
-            with (output/f'plane{i}.mxcr').open('xb') as stream:
+            with (output/f'plane{planes[i]}.mxcr').open('xb') as stream:
                 stream.write(header(metadata))
                 anchor = 120
                 for seq, ((window, tile), group) in enumerate(groupby(rows, lambda row: row[:2])):

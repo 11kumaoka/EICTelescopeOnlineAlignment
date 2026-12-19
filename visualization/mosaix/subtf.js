@@ -80,7 +80,7 @@ const updateSubTF = (() => {
     function show(x) {
       const values = visible.map(({i,points}) => {
         const point = points.find(p=>p[0] === x);
-        return 'L'+i+' '+(point ? point[1] ?? 'Unknown' : data.distribution[i].length ? 0 : 'Unknown');
+        return layerLabel(i)+' '+(point ? point[1] ?? 'Unknown' : data.distribution[i].length ? 0 : 'Unknown');
       });
       readout.textContent = (history?'TF ':'Windows ')+x+'   ·   '+values.join('   /   ');
     }
@@ -107,7 +107,7 @@ const updateSubTF = (() => {
       const last = data?.history.at(-1)[1][i];
       const state = inactive ? 'Inactive' : last ?? 'Unknown';
       const unknown = !inactive && data?.unknown[i];
-      const button = dom('button','L'+i+' · '+state+(unknown ? ' ('+unknown+' Unknown)' : ''));
+      const button = dom('button',layerLabel(i)+' · '+state+(unknown ? ' ('+unknown+' Unknown)' : ''));
       button.disabled = inactive || !data;
       button.setAttribute('aria-pressed', String(!inactive && !hidden.has(i)));
       button.style.setProperty('--layer',inactive ? '#8896a5' : color);

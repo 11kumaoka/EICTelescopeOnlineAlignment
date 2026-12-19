@@ -35,10 +35,10 @@ function startGeometry() {
     select('Run', 'geometry-run', runs.map(r => [r.id + ' · ' + r.number, key(r)]), runKey,
       id => { runKey = id; inspect = undefined; });
     select('Axes', 'geometry-axes', Object.keys(modes).map(m => [m,m]), mode, m => mode = m);
-    select('Layers', 'geometry-layer', [['All', 'all'], ...layers.map(i => ['L'+i,i])], layer, i => layer = i);
+    select('Layers', 'geometry-layer', [['All', 'all'], ...layers.map(i => [layerLabel(i),i])], layer, i => layer = i);
     const visible = layers.filter(i => layer === 'all' || i === Number(layer));
     for (const i of visible) {
-      const label = element('span', 'L' + i, 'layer-key');
+      const label = element('span', layerLabel(i), 'layer-key');
       label.style.color = layerColors[i];
       controls.append(label);
     }
@@ -57,7 +57,7 @@ function startGeometry() {
             if (Number.isFinite(y)) points.push({v:row.version, y:Math.abs(y) < 1e-10 ? 0 : y,
               offset:(j-(visible.length-1)/2)*offset});
           }
-          return {label:'L'+i, color:layerColors[i], points};
+          return {label:layerLabel(i), color:layerColors[i], points};
         });
         const title = (kind === 'applied' ? 'Applied' : 'Cumulative from v0') + ' · ' +
           axes[k] + (k < 3 ? ' (µm)' : ' (mrad)');
@@ -119,7 +119,7 @@ function startGeometry() {
     for (const i of visible) {
       const tr = table.insertRow();
       const cell = tr.insertCell();
-      cell.textContent = 'L'+i;
+      cell.textContent = layerLabel(i);
       cell.style.color = layerColors[i];
       for (const group of [parent?.cumulative, selected.applied, selected.cumulative])
         for (const k of modes[mode]) tr.insertCell().textContent = value(group?.[i]?.[k]);

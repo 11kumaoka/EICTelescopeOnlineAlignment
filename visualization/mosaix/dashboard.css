@@ -193,3 +193,6 @@ dialog::backdrop {background:#0c2039a6}
 #statistics svg {max-height:185px}
 
 nav [hidden],.sheet[hidden] {display:none}
+
+.beam-order {display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin-top:10px;color:var(--muted);font-weight:600}
+.beam-order span {background:#e0efef;color:#065e5c;border-radius:5px;padding:5px 10px;font-size:13px}

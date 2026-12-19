@@ -29,10 +29,19 @@ def finite_vector(values, count, name, *, positive=False):
 
 def validate_config(config):
     required = {"layer_x_mm", "module_size_mm", "tube_radial_margins_mm", "tube_length_mm"}
-    optional = {"tile_spacing_mm", "tile_poses", "pixel_pitch_mm", "sensor_thickness_mm", "updates"}
+    optional = {"daq_planes", "passive_plane05_x_mm", "tile_spacing_mm", "tile_poses", "pixel_pitch_mm", "sensor_thickness_mm", "updates"}
     if not isinstance(config, dict) or required - config.keys() or config.keys() - required - optional:
         raise ValueError("Unexpected MOSAIX geometry configuration fields")
     config = copy.deepcopy(config)
+    if "daq_planes" in config:
+        from .planes import PLANE06, plane_order
+        order = plane_order(config["daq_planes"])
+        if order == PLANE06 and "passive_plane05_x_mm" not in config:
+            raise ValueError("The Plane 06 layout must retain passive Plane 05")
+    if "passive_plane05_x_mm" in config:
+        finite_vector([config["passive_plane05_x_mm"]], 1, "passive_plane05_x_mm", positive=True)
+        if 5 in config.get("daq_planes", range(6)):
+            raise ValueError("Plane 05 cannot be both active and passive")
     finite_vector(config["layer_x_mm"], LAYERS, "layer_x_mm", positive=True)
     finite_vector(config["module_size_mm"], 3, "module_size_mm", positive=True)
     finite_vector(config["tube_radial_margins_mm"], 2, "tube_radial_margins_mm", positive=True)
@@ -198,6 +207,11 @@ def render_compact(config, frames, *, name, detector_name, readout, acts_metadat
     root = ET.parse(REPO / "geometry/nominal/seven_layer_telescope.xml").getroot()
     root.find("info").set("name", detector_name)
     root.find("info").set("title", f"Synthetic MOSAIX geometry ({name})")
+    # Keep the downstream silicon in DD4hep, outside the six readout/ACTS layers.
+    if len(frames) == LAYERS and "passive_plane05_x_mm" in config:
+        x = config["passive_plane05_x_mm"]
+        config = dict(config, layer_x_mm=[*config["layer_x_mm"], x])
+        frames = [*frames, layer_frame(x, LAYERS)]
     tiles_by_layer = [nominal_tiles(i, config) for i in range(len(frames))]
     placements = [module_placement(config["layer_x_mm"][i], i, frame, tiles_by_layer[i])
                   for i, frame in enumerate(frames)]
@@ -221,6 +235,7 @@ def render_compact(config, frames, *, name, detector_name, readout, acts_metadat
     inner_margin, outer_margin = config["tube_radial_margins_mm"]
     expected = []
     for layer, frame in enumerate(frames):
+        sensitive = layer < LAYERS
         radius = config["layer_x_mm"][layer]
         module_name = "FixtureRSU" if len(frames) == 1 else f"FixtureRSUL{layer}"
         module = ET.SubElement(detector, "module", name=module_name)
@@ -237,13 +252,15 @@ def render_compact(config, frames, *, name, detector_name, readout, acts_metadat
             ensure_tile_contained(placed, half_size, half_module)
             component = ET.SubElement(module, "module_component", width=format_mm(width),
                                       length=format_mm(length), thickness=format_mm(thickness),
-                                      material="Silicon", sensitive="true")
+                                      material="Silicon", sensitive="true" if sensitive else "false")
             ET.SubElement(component, "position", **{
                 axis: format_mm(value) for axis, value in zip("xyz", placed.translation)
             })
             ET.SubElement(component, "rotation", **{
                 axis: f"{value:.17g}" for axis, value in zip("xyz", xml_angles(placed.rotation))
             })
+            if not sensitive:
+                continue
             column, row, normal = transpose(global_pose.rotation)
             expected.append(dict(layer=layer, tile=tile, center=global_pose.translation,
                                  column=column, row=row, normal=normal))

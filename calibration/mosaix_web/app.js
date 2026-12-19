@@ -75,7 +75,8 @@ function render(d) {
   message("error",problems.join("\n"));
   for (const id of ["accepted","finished","queue"]) text(id,p[id]?.toLocaleString("ja-JP") ?? "—");
   text("basis",p.buffered ? "監査ログの反映には遅延があります。— は未取得です。" : "受付終了・処理完了の記録に基づく件数");
-  list("details",{"開始":time(s.started_at),"終了":time(s.ended_at),"終了理由":s.reason ?? p.reason,
+  const order = s.manifest?.daq_planes;
+  list("details",{...(order ? {"DAQ → Layer": order.map((p,i)=>planeLabel(p,i)).join(" / ")} : {}),"開始":time(s.started_at),"終了":time(s.ended_at),"終了理由":s.reason ?? p.reason,
     "受付終了理由":s.termination_reason ?? p.reason,"Drain":s.drain_timed_out ? "タイムアウト" : p.drained ? "完了" : s.phase ?? "—",
     "外部 EOS 受信":yes(s.external_eos_received),"終了コード":s.exit_code,
     "Physics Events":r.events,"Resolved Tracks":r.tracks,"Alignment 採用 Track":r.selected,
@@ -141,7 +142,16 @@ function select(id) {
   refresh(true);
 }
 const active = () => [...$("layers").querySelectorAll("input:checked")].map(box=>Number(box.value));
+const planeLabel = (p,i) => "P"+String(p).padStart(2,"0")+" · L"+i;
 function detector() {
+  const order = options.daq_planes?.[fields.geometry.value];
+  $("layers").querySelectorAll("input").forEach((box,i)=>{
+    const label = order ? planeLabel(order[i],i) : "L"+i;
+    box.parentNode.lastChild.textContent = label;
+    fields.reference.options[i].text = label;
+    if (order) box.checked = true;
+    box.disabled = !!order;
+  });
   const layers = active();
   text("layerCount",layers.length + " / 6");
   fields.hits.max = layers.length;
@@ -211,6 +221,7 @@ async function init() {
   fields.reference.value = c.monitoring.reference_layer;
   detector();
   $("layers").onchange = detector;
+  fields.geometry.onchange = detector;
   form.onsubmit = event=>{event.preventDefault();act("configure");};
   $("filter").oninput = drawHistory;
   $("refresh").onclick = $("status").onclick = ()=>refresh(true);

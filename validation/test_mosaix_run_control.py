@@ -108,6 +108,22 @@ class ConfigureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Snapshot mismatch"):
             rc.status(self.root, run.name)
 
+    def test_installed_plane05(self):
+        from geometry.mosaix.planes import inserted
+        path = self.base / "plane06.json"
+        path.write_text(json.dumps(inserted(375)))
+        self.c["geometry"]["config"] = str(path)
+        self.c["active_layers"] = list(range(5))
+        self.write()
+        with self.assertRaises(ValueError):
+            rc.configure(self.file)
+        self.c["active_layers"].append(5)
+        self.write()
+        state = rc.configure(self.file)
+        self.assertEqual(state["manifest"]["daq_planes"], [0, 1, 2, 6, 3, 4])
+        self.assertEqual(state["manifest"]["expected_active_layer_mask"], 63)
+        rc._validate_frozen(self.root / state["run_id"], state)
+
     def test_duplicate_and_reprocess(self):
         first = rc.configure(self.file)["run_id"]
         marker = self.root / first / "reconstructed.root"
