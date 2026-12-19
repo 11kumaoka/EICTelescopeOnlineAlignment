@@ -56,7 +56,7 @@ def receive(root, build):
                f'-Pmosaix_audit:output={out}/events.jsonl', source + 'run_id=MXCR-replay',
                source + 'run_number=42', source + f'integration_window_ps={WIDTH}',
                source + f'ready_file={out}/ready.json', source + f'eos_file={out}/eos.json',
-               monitor + 'referenceLayer=0', monitor + f'output={out}/monitoring.root',
+               monitor + 'referenceLayer=0', monitor + 'windowsPerTF=12', monitor + f'output={out}/monitoring.root',
                monitor + 'snapshotEnabled=1', monitor + 'snapshotIntervalSeconds=1',
                monitor + f'snapshotDirectory={root}/snapshots', monitor + 'snapshotRetentionSeconds=3600',
                'mosaix-mxtf-ack:tcp://127.0.0.1:*']

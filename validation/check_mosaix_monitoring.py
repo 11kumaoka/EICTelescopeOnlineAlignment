@@ -135,8 +135,6 @@ def verify_board(source, geometry, output):
 def compare_bins(one, four):
     for key in one.GetListOfKeys():
         a, b = one.Get(key.GetName()), four.Get(key.GetName())
-        if key.GetName().startswith("delta_time_"):
-            a, b = a.ProjectionY("one_delta"), b.ProjectionY("four_delta")
         if a.GetEntries() != b.GetEntries() or any(
             a.GetBinContent(i) != b.GetBinContent(i) for i in range(a.GetNcells())
         ):

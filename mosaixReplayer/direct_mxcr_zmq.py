@@ -17,6 +17,7 @@ from .subtf_windows import WindowLog
 from .hit_pipeline import HitPipeline, incoming
 from .mxcr import FormatError, MixedStreamDecoder
 from .mxcr_filesink import MAX_CHUNK
+from .acquisition_log import AcquisitionLog
 from .mxcr_tf import DirectTFBuilder, Policy, layer_ids
 
 
@@ -49,6 +50,8 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
 
         windows = (WindowLog(stack, output / 'subtf-windows.jsonl', active, run, ready.get('run_id'))
                    if mxtf_ready is not None else None)
+
+        acquisition = AcquisitionLog(stack, output, run, ready.get('run_id')) if windows else None
 
         def report(row):
             print(json.dumps(row), file=audit)
@@ -92,6 +95,8 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
                 line = json.dumps(projected, separators=(',', ':')) + '\n'
             if wire is not None:
                 wire.write(line)
+            if acquisition:
+                acquisition.append(parent)
             process.stdin.write(line.encode())
             process.stdin.flush()
             if windows is not None:
