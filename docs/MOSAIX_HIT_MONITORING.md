@@ -782,3 +782,67 @@ NODE_PATH="$PWD/external/dashboard-test/node_modules" \
 4 件の完全 Batch の 32 組の提案値・誤差と 2 件の Incomplete を照合する。
 別の一時ディレクトリで Snapshot を固定し、Worker 状態と適用履歴を順次公開する。
 12 自由度の表示試験で追加する Rx は合成データ。元の Run は変更しない。
+
+## MOSAIX Monitoring Step 3 — Geometry history
+
+Step 2 と同じサーバーで **Alignment → Geometry history** を開く。
+`--alignment-run` を複数指定したときは、Geometry history の Run で
+Run ID と Run number を選ぶ。上段の Fit run と下段の Snapshot 統計の
+選択はそれぞれ独立している。サーバーは各ディレクトリを読み取り専用で利用する。
+
+```sh
+python3 -B visualization/mosaix/server.py --snapshots result/w4/snapshots \
+  --alignment-run result/w4 --alignment-run result/rollback \
+  --alignment-run ../EICTelescopeOnlineAlignment-alignment-robustness/result/repeat
+```
+
+- [Y/Z 更新](mosaix-dashboard/geometry-yz.png) の上段 **Applied** は親版から
+  当該版への実際の変化、下段 **Cumulative from v0** は初期配置からの変化。
+  v0 には適用前の版がないため、Applied は N/A。
+  Step 2 で未評価の軸も、Surface の姿勢から変化がないことを確認できれば 0 になる。
+- [Y/Z/Rx の連続更新](mosaix-dashboard/geometry-yzrx.png) では、
+  **Axes** から Y/Z/Rx、並進 XYZ、回転 Rx/Ry/Rz を切り替えられる。
+  横軸は Geometry Version。点が重なる場合に備えて同じ版の各層をわずかに
+  横にずらしている。Layers で 1 層だけに絞り込める。
+- 点または更新行を選択すると、更新前と更新後の累積値と今回の適用値を
+  6 層分表示する。時刻は UTC、First sequence は新しい版の最初の入力番号。
+  Batch ID は表で短縮し、選択した行の完全な ID を詳細に表示する。
+  Batch を使わない更新は Other とし、更新種別にマウスを置くと schema を確認できる。
+- [Rollback](mosaix-dashboard/geometry-rollback.png) は再発行された版を帯で示す。
+  例では v2 から v1 の配置を v3 として復元する。復元先の snapshot 識別情報を照合し、
+  72 Tile の位置と姿勢の一致を検査する。比較できないときは Restore check N/A。
+
+### データと計算
+
+`/geometry.json` は `mailbox/v*.json` の v0 と applied が true の発行版だけを
+読み、Fit 結果や提案の有無に依存しない。ROOT の更新と独立してポーリングする。
+Geometry 発行直後は最初の子イベントの処理まで Surface が未出力の場合がある。
+この間は履歴を表示し、算出できない欄は N/A にして次回以降に再取得する。
+Coarse Alignment 等の更新も、同じ Run の識別情報、版、親版、各 snapshot の
+SHA-256、適用フラグ、対応する Surface を発行することで同じ計算を利用できる。
+
+`mille/v<V>.surfaces.json` の snapshot_sha256 を発行履歴と照合し、各層で
+Tile 0〜11 の volume と剛体変換を確認する。層中心 c は 12 Tile 原点の
+グローバル座標の平均。基準版 a、対象版 b に対して並進は c_b − c_a、
+回転は各 Tile の局所→グローバルの回転行列から Q = R_b R_aᵀ を作り、
+SO(3) の主値 log(Q) をグローバル回転ベクトルとして表示する。
+累積値は a = v0 として毎回直接評価する。
+各 Tile で Q が一致し、p_b − c_b = Q (p_a − c_a) が成立することを確認する。
+許容差は位置 1e-8 mm、回転行列の各行の距離 1e-10。
+欠測、識別情報の不一致、非剛体の変化は該当する層・比較を N/A とし、
+その点を描画しない。単位は並進 µm、回転 mrad。
+
+### 検証
+
+リポジトリ直下から実行する。Chrome 試験の第 4 引数は新規出力先。
+自動更新試験では snapshot を固定し、一時 Run に発行履歴と Surface を
+時間差で公開する。
+
+```sh
+r=../EICTelescopeOnlineAlignment-alignment-robustness/result
+python3 -B -m unittest validation.test_mosaix_geometry_monitor
+python3 -B -m validation.check_geometry_monitor result/w1 result/w4 result/rollback \
+  "$r/conv" "$r/repeat" "$r/roll"
+NODE_PATH="$PWD/external/dashboard-test/node_modules" \
+  node validation/check_geometry_dashboard.cjs result/w4 result/rollback "$r/repeat" result/geometry-web-check
+```

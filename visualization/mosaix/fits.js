@@ -7,7 +7,7 @@ const fitLabels = {
 
 function startFits() {
   const panel = $('#fits');
-  let last, data, timer, updating = false;
+  let data;
   let runKey, version, batch;
   const key = run => JSON.stringify([run.id, run.number]);
 
@@ -48,7 +48,7 @@ function startFits() {
     const detail = element('div', undefined, 'align-detail fit-detail');
     const bottom = element('div', undefined, 'fit-bottom');
     bottom.append(list, detail);
-    panel.replaceChildren(controls, charts, bottom, element('h2', 'Snapshot statistics'));
+    panel.replaceChildren(controls, charts, bottom);
     if (!selected) {
       list.append(element('p', 'No batches in this geometry version.', 'track-note'));
       return;
@@ -122,7 +122,7 @@ function startFits() {
         return {color:layerColors[i], label:'L'+i, points};
       });
       const card = versionChart((unit === 'mrad' ? 'Rotation ' : 'Translation ') + name + ' (' + unit + ')',
-        lines, lastComplete, choose, false, group.size);
+        lines, lastComplete, choose, {batchSize: group.size});
       for (const i of active) {
         const label = element('span', 'L' + i, 'layer-key');
         label.style.color = layerColors[i];
@@ -133,31 +133,8 @@ function startFits() {
     if (!measured.size) charts.append(element('div', 'N/A · No fitted parameters in this version.', 'track-note'));
   }
 
-  // A worker can publish after EOS, or while JSROOT is drawing a slow snapshot.
-  async function poll(event) {
-    clearTimeout(timer);
-    if ((paused && event?.currentTarget !== $('#refresh')) || plots.dataset.view !== 'alignment' || updating) return;
-    updating = true;
-    try {
-      const response = await fetch('/fits.json', {cache:'no-store'});
-      if (!response.ok) throw Error();
-      const raw = await response.text();
-      if (raw !== last) {
-        data = JSON.parse(raw);
-        render();
-        last = raw;
-      }
-    } catch {
-      last = undefined;
-      panel.hidden = false;
-      panel.replaceChildren(element('div', 'Fit data unavailable or inconsistent · Retrying…', 'track-note'));
-    } finally {
-      updating = false;
-      if (!paused && plots.dataset.view === 'alignment')
-        timer = setTimeout(poll, Number($('#interval').value) * 1000);
-    }
-  }
-  for (const button of document.querySelectorAll('[data-tab], #toggle, #refresh'))
-    button.addEventListener('click', poll);
-  $('#interval').addEventListener('change', poll);
+  pollAlignment('/fits.json', panel, 'Fit', next => {
+    data = next;
+    render();
+  });
 }
