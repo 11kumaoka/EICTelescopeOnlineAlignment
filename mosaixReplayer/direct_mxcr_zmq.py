@@ -13,6 +13,7 @@ import zmq
 from research_common import write_json
 
 from . import mxtf
+from .subtf_windows import WindowLog
 from .hit_pipeline import HitPipeline, incoming
 from .mxcr import FormatError, MixedStreamDecoder
 from .mxcr_filesink import MAX_CHUNK
@@ -31,7 +32,8 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
             idle_ms=10000, mxtf_ready=None, active_layers=range(6), hit_options=None, profile_stream=False):
     width_ps = None
     if mxtf_ready is not None:
-        width_ps = mxtf.receiver_width(json.loads(mxtf_ready.read_text()), downstream, run)
+        ready = json.loads(mxtf_ready.read_text())
+        width_ps = mxtf.receiver_width(ready, downstream, run)
     encoding = 'MXTF' if width_ps is not None else 'ETFB'
     active = layer_ids(active_layers)
     if len(active) < 6 and mxtf_ready is None:
@@ -44,6 +46,9 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
         parents = stack.enter_context((output / 'parents.jsonl').open('x'))
         latencies = stack.enter_context((output / 'latencies.jsonl').open('x'))
         wire = stack.enter_context((output/'wire.jsonl').open('x')) if profile_stream else None
+
+        windows = (WindowLog(stack, output / 'subtf-windows.jsonl', active, run, ready.get('run_id'))
+                   if mxtf_ready is not None else None)
 
         def report(row):
             print(json.dumps(row), file=audit)
@@ -89,6 +94,8 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
                 wire.write(line)
             process.stdin.write(line.encode())
             process.stdin.flush()
+            if windows is not None:
+                windows.append(parent)
             print(json.dumps(dict(index=parent['frame']['index'],
                                   boundary_received_ns=closed_at,
                                   enqueued_ns=time.monotonic_ns())), file=latencies)

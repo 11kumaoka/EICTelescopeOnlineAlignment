@@ -176,8 +176,8 @@ def validate(root, out, workers, result):
             for i, value in enumerate(histograms[key]):
                 require(value == expected[i], (key, i, value, expected[i]))
     print(f'{root.name} {workers} workers: {len(result[0])} TF, {len(result[1])} events, '
-          f'{int(meta["entries"]["track_chi2"])} resolved tracks, all 35 histograms matched')
-    return histograms
+          f'{int(meta["entries"]["track_chi2"])} resolved tracks, all {len(histograms)} histograms matched')
+    return {k: v for k, v in histograms.items() if not k.startswith("delta_time_")}
 
 
 def standalone(build, root):

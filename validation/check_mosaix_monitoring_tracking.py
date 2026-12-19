@@ -130,7 +130,7 @@ def check(out, kind, monitor):
             sum(len(pixels(tf, 0)) * len(pixels(tf, layer)) for tf in range(5))
             for layer in range(1, 6)
         ] * 2
-        source, _, _ = read_root(out / "monitoring.root", 0, maps, pairs)
+        source, _, _ = read_root(out / "monitoring.root", 0, maps, pairs, windows=True)
         quality = source.Get("timeframes")
         bins = [quality.GetBinContent(i) for i in range(1, 5)]
         if bins != [5, 1, 0, 5]:

@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from geometry.mosaix import Geometry
 from validation.check_direct_mxcr import run, wait_ready
-from validation.check_mosaix_children import write_fixture
+from validation.check_mosaix_children import pixels, write_fixture
 
 
 def board_fixture():
@@ -93,7 +93,7 @@ def board_run(build, output, geometry, threads, *, reference=0, extra=(), send=N
                 receiver.wait()
 
 
-def read_root(root, reference, hit_counts, correlation_counts):
+def read_root(root, reference, hit_counts, correlation_counts, *, windows=False):
     import ROOT
 
     source = ROOT.TFile.Open(str(root))
@@ -103,7 +103,9 @@ def read_root(root, reference, hit_counts, correlation_counts):
     correlations = [f"corr_{axis}_ref{reference}_l{layer}" for axis in "xy"
                     for layer in range(6) if layer != reference]
     expected = dict(zip(maps + correlations, hit_counts + correlation_counts, strict=True))
-    if {key.GetName() for key in source.GetListOfKeys()} != expected.keys() | {"timeframes", "layer_quality"}:
+    extra = {f"{prefix}_ref{reference}_l{i}" for i in range(6) if i != reference
+             for prefix in ("delta_window", "delta_time", *(f"corr_{a}_w{r}" for a in "xy" for r in range(3)))} if windows else set()
+    if {key.GetName() for key in source.GetListOfKeys()} != expected.keys() | extra | {"timeframes", "layer_quality"}:
         raise ValueError("Unexpected ROOT histogram inventory")
     for name, count in expected.items():
         hist = source.Get(name)
@@ -133,6 +135,8 @@ def verify_board(source, geometry, output):
 def compare_bins(one, four):
     for key in one.GetListOfKeys():
         a, b = one.Get(key.GetName()), four.Get(key.GetName())
+        if key.GetName().startswith("delta_time_"):
+            a, b = a.ProjectionY("one_delta"), b.ProjectionY("four_delta")
         if a.GetEntries() != b.GetEntries() or any(
             a.GetBinContent(i) != b.GetBinContent(i) for i in range(a.GetNcells())
         ):
@@ -203,7 +207,7 @@ def main():
     print("Board-time: 6 hit maps, 10 correlations; repeated cells, no-child TFs, shift and quality verified")
 
     export = output / "mxcr"
-    write_fixture(export)
+    write_fixture(export, adjacent=True)
     nominal = []
     for threads in (1, 4):
         target = output / f"nominal-{threads}"
@@ -215,7 +219,7 @@ def main():
                               "-PMosaixMonitoring:xBins=120", "-PMosaixMonitoring:yBins=100",
                               "-PMosaixMonitoring:xMin=-25", "-PMosaixMonitoring:yMax=35"])
         source, _, _ = read_root(target / "monitoring.root", 2, [5, 5, 5, 4, 4, 5],
-                                 [None] * 10)
+                                 [None] * 10, windows=True)
         assert source.Get("timeframes").GetBinContent(1) == 5
         assert source.Get("timeframes").GetBinContent(2) == 1
         correlation = source.Get("corr_x_ref2_l0")
@@ -223,6 +227,15 @@ def main():
         assert correlation.GetNbinsX() == 120 and correlation.GetXaxis().GetXmin() == -25
         hit_map = source.Get("hit_xy_l0")
         assert hit_map.GetNbinsY() == 100 and hit_map.GetYaxis().GetXmax() == 35
+        # Layer-specific trigger origins straddle Window16 wrap in this fixture.
+        for layer in (0, 1, 3, 4, 5):
+            pairs = sum(len(pixels(tf, 2)) * len(pixels(tf, layer)) for tf in range(5))
+            delta = source.Get(f"delta_window_ref2_l{layer}")
+            assert delta.GetEntries() == delta.GetBinContent(delta.FindBin(layer % 2)) == pairs
+            for radius in range(3):
+                for axis in "xy":
+                    hist = source.Get(f"corr_{axis}_w{radius}_ref2_l{layer}")
+                    assert hist.GetEntries() == (pairs if layer % 2 <= radius else 0)
         nominal.append(source)
     compare_bins(*nominal)
     print("Nominal time: reference layer 2, ROOT readback and 1/4-worker bins verified")

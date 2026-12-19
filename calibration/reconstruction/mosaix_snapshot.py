@@ -5,7 +5,7 @@ import json
 def compare_snapshot(final, snap, meta):
     if (json.loads(str(final.Get("track_summary").GetString())) != meta["track_summary"]
             or json.loads(str(snap.Get("snapshot_metadata").GetString())) != meta
-            or len(meta["entries"]) != 35):
+            or len(meta["entries"]) != (75 if any(k.startswith("delta_window_") for k in meta["entries"]) else 35)):
         raise ValueError("Snapshot metadata or histogram inventory")
     for name, entries in meta["entries"].items():
         a, b = final.Get(name), snap.Get(name)
