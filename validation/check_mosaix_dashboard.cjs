@@ -45,10 +45,10 @@ async function verify(page, meta, screenshot = '') {
     Object.fromEntries(cards.map(c => [c.dataset.hist,
       Number(c.querySelector('.count').textContent.split(' ')[0].replaceAll(',', ''))])));
   assert.deepEqual(counts, meta.entries);
-  assert.equal(Object.keys(counts).length, 18);
+  assert.equal(Object.keys(counts).length, Object.keys(counts).some(k => k.startsWith("delta_window_")) ? 58 : 18);
   for (const [view, size] of [['correlations', 10], ['hits', 6], ['quality', 2]]) {
     await page.click('[data-tab=' + view + ']');
-    const plots = page.locator('#active .' + view + ' .plot');
+    const plots = page.locator('#active .' + view + ':not([hidden]) .plot');
     assert.equal(await plots.count(), size);
     const positions = await plots.evaluateAll(nodes => nodes.map(n => {
       if (!n.querySelector('svg path') || n.clientHeight < 100) throw Error('Missing JSROOT plot');
@@ -61,7 +61,7 @@ async function verify(page, meta, screenshot = '') {
     }
   }
   await page.click('[data-tab=correlations]');
-  console.log('Verified 18 JSROOT plots and entries, reference', meta.reference_layer,
+  console.log('Verified JSROOT plots and entries, reference', meta.reference_layer,
     'snapshot', meta.snapshot_id, 'TF', meta.timeframes, 'hits', total);
 }
 
@@ -162,7 +162,7 @@ async function checkLive(browser) {
       await verify(page, last, 'live');
       assert(await page.isHidden('#notice'));
       console.log('Automatic recovery to the new snapshot passed');
-      await page.click('#active .correlations article:first-child button');
+      await page.click('#active .correlations:not([hidden]) article:first-child button');
       await page.waitForSelector('dialog svg path');
       await page.click('#close');
       assert.equal(receiver.exitCode, null);

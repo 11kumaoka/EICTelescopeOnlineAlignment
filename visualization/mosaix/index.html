@@ -11,6 +11,8 @@
 <script defer src="/fits.js"></script>
 <script defer src="/geometry.js"></script>
 <script defer src="/statistics.js"></script>
+<link rel="stylesheet" href="/subtf.css">
+<script defer src="/subtf.js"></script>
 <script defer src="/dashboard.js"></script>
 </head>
 <body>
@@ -39,6 +41,10 @@
   <div id="summary"></div>
   <nav aria-label="Histogram views">
     <button data-tab="correlations" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M7 16h.5M11 13h.5M14 8h.5M18 6h.5M17 11h.5M10 17h.5"/></svg>Correlations</button>
+    <label id="window-control" hidden>Window
+      <select id="radius"><option value="overlap">Overlap</option><option value="0">±0</option><option value="1">±1</option><option value="2" selected>±2</option></select>
+    </label>
+    <button data-tab="windows" aria-pressed="false" hidden>ΔWindow</button>
     <button data-tab="hits" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Hit maps</button>
     <button data-tab="quality" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M8 16V9m5 7V4m5 12v-5"/></svg>Data quality</button>
     <button data-tab="tracks" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 19L21 5M5 13v8m7-13v8m7-13v8"/></svg>Tracks</button>
@@ -53,6 +59,7 @@
     <section id="geometry" hidden></section>
     <h2 id="snapshot-heading">Snapshot statistics</h2>
   </div>
+  <section id="subtf" aria-label="Sub-Timeframe window monitoring"></section>
   <footer><span id="file"></span><span>JSROOT 7.10.1</span></footer>
 </main>
 <dialog><div class="card-head"><strong></strong><button id="close" aria-label="Close detail">✕</button></div><div id="detail"></div></dialog>

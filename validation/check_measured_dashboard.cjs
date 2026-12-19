@@ -25,7 +25,7 @@ async function capture(page, directory, url, live) {
     previous = id;
     assert.equal(status[5], 'Layer 0');
     assert.equal(status[7], 'L3, L5');
-    assert.equal(await page.locator('#active .inactive').count(), 6);
+    assert.equal(await page.locator('#active .inactive').count(), 22);
     assert(await page.isHidden('#notice'));
     if (minimum < 1000) {
       assert(count < 1000 && !fs.existsSync(path.join(directory, 'receiver/eos.json')));
@@ -47,11 +47,27 @@ async function capture(page, directory, url, live) {
     await checkpoint(Math.max(second + 1, 700), 'live-3');
   }
   await checkpoint(1000, 'final');
+  const meta = JSON.parse(fs.readFileSync(path.join(directory, 'snapshots/latest.json')));
+  await tab('correlations');
+  for (const radius of ['2', '1', '0']) {
+    await page.selectOption('#radius', radius);
+    const sheet = page.locator('#active .correlations:visible');
+    assert.equal(await sheet.getAttribute('data-radius'), radius);
+    for (const card of await sheet.locator('article:not(.inactive)').all()) {
+      const key = await card.getAttribute('data-hist');
+      assert(key.includes('_w' + radius + '_'));
+      assert.equal(await card.locator('.count').textContent(), meta.entries[key].toLocaleString('en-US') + ' entries');
+    }
+    await screenshot('radius-' + radius);
+  }
+  await tab('windows');
+  assert.equal(await page.locator('#active .windows .plot:has(svg path)').count(), 6);
+  await screenshot('windows');
   const expected = [6340, 745, 7480, null, 2065, null];
   const pairs = [null, 665, 4164, null, 1352, null];
   for (const view of ['hits', 'correlations', 'quality']) {
     await tab(view);
-    const cards = page.locator('#active .' + view + ' article');
+    const cards = page.locator('#active .' + view + ':not([hidden]) article');
     for (const card of await cards.all()) {
       const hist = await card.getAttribute('data-hist');
       if (view !== 'quality') {

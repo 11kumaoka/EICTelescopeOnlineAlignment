@@ -15,6 +15,7 @@ import sys
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from visualization.mosaix.subtf_monitor import WindowMonitor
 from visualization.mosaix.fit_monitor import monitor
 from visualization.mosaix.geometry_monitor import geometry_monitor
 from visualization.mosaix.statistics_monitor import statistics_monitor
@@ -23,6 +24,8 @@ HERE = Path(__file__).resolve().parent
 BUNDLE = HERE.parents[1] / "external/jsroot-7.10.1/jsroot.js"
 SHA256 = "9b249e68171cea7018377f195670ddf559aeb45144e1df190e7059d5e167dda8"
 ASSETS = {
+    "/subtf.js": (HERE / "subtf.js", "text/javascript"),
+    "/subtf.css": (HERE / "subtf.css", "text/css"),
     "/": (HERE / "index.html", "text/html; charset=utf-8"),
     "/dashboard.css": (HERE / "dashboard.css", "text/css"),
     "/statistics.js": (HERE / "statistics.js", "text/javascript"),
@@ -35,7 +38,8 @@ ASSETS = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    def __init__(self, *args, directory, runs=(), **kwargs):
+    def __init__(self, *args, directory, runs=(), windows=None, **kwargs):
+        self.windows = windows
         self.runs = runs
         self.directory = directory
         super().__init__(*args, **kwargs)
@@ -60,9 +64,11 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Host") not in ("localhost" + suffix, "127.0.0.1" + suffix):
             return self.send_error(403)
         route = self.path.partition("?")[0]
-        if route in ("/fits.json", "/geometry.json", "/statistics.json"):
+        if route in ("/subtf.json", "/fits.json", "/geometry.json", "/statistics.json"):
             try:
-                if route == "/statistics.json":
+                if route == "/subtf.json":
+                    data = self.windows.snapshot() if self.windows else None
+                elif route == "/statistics.json":
                     data = statistics_monitor([self.directory, *(p / "snapshots" for p in self.runs)])
                 else:
                     project = monitor if route == "/fits.json" else geometry_monitor
@@ -120,13 +126,14 @@ def main():
     parser.add_argument("--snapshots", type=Path, required=True)
     parser.add_argument("--alignment-run", type=Path, action="append", default=[],
                         help="Run directory containing mille and mailbox or jobs (repeatable)")
+    parser.add_argument("--window-log", type=Path, help="Matching TF Builder subtf-windows.jsonl")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
     if not BUNDLE.is_file() or hashlib.sha256(BUNDLE.read_bytes()).hexdigest() != SHA256:
         parser.error("Run bash visualization/mosaix/prepare.sh to install the pinned JSROOT bundle")
     if not 0 <= args.port <= 65535:
         parser.error("Invalid port")
-    handler = partial(Handler, directory=args.snapshots.resolve(),
+    handler = partial(Handler, windows=WindowMonitor(args.window_log), directory=args.snapshots.resolve(),
                       runs=[p.resolve() for p in args.alignment_run])
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as http:
         print(f"http://127.0.0.1:{http.server_port}/", flush=True)
