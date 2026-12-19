@@ -122,6 +122,21 @@ class DirectBuilderTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 DirectTFBuilder(self.policy, [range(12)] * len(ids), self.audit.append, active_layers=ids)
 
+    def test_five_planes_need_no_sixth_trigger(self):
+        active = list(range(5))
+        b = DirectTFBuilder(self.policy, [range(12)] * 5, self.audit.append, active_layers=active)
+        decoder = MixedStreamDecoder()
+        list(decoder.feed(HEADER))
+        for i in active:
+            b.header(i, decoder.header)
+            self.observer(b, i, trigger(1, 100 + i))
+            self.observer(b, i, packet(101 + i))
+            self.observer(b, i, trigger(2, 102 + i))
+        (parent, _), = b.ready(0, eos=True)
+        wire = project(parent, 50_000_000)
+        self.assertEqual(wire['active_layer_mask'], 31)
+        self.assertEqual([h[0] for h in wire['hits']], active)
+
     def test_fragmented_decode_and_offsets(self):
         records = [trigger(1, 65535, 32), packet(65535), trigger(2, 65536),
                    heartbeat(65539), packet(65536)]

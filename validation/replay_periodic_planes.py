@@ -1,4 +1,4 @@
-"""Replay unmodified six-plane periodic simulation files in lockstep up to requested TF boundaries."""
+"""Replay unmodified active-plane periodic simulation files in lockstep up to requested TF boundaries."""
 from contextlib import ExitStack
 import json
 from pathlib import Path
@@ -12,11 +12,12 @@ from research_common import digest
 
 
 def replay(config):
-    hit = json.loads(config.read_text()).get('sync_mode') == 'hit-correlation'
+    plan = json.loads(config.read_text())
+    hit = plan.get('sync_mode') == 'hit-correlation'
     rows = load_sources(config)
-    assert [r['layer'] for r in rows] == list(range(6))
+    assert [r['layer'] for r in rows] == plan.get('active_layers', list(range(6)))
     planes = [r['file'].read_bytes() for r in rows]
-    offsets = [0] * 6
+    offsets = [0] * len(rows)
     with zmq.Context() as ctx, ExitStack() as stack:
         sockets = []
         for row in rows:

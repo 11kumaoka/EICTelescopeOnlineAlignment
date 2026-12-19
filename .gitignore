@@ -33,3 +33,13 @@ __pycache__/
 
 # External RawHit deliveries are local data.
 /input/*
+
+# Local MOSAIX captures and compressed run archives
+*.mxcr
+*.zst
+*.log.*
+/log/
+/logs/
+
+# Python test caches
+.pytest_cache/

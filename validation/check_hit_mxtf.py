@@ -88,6 +88,8 @@ def run(out, build, speed, *, receiver_command=None):
                f'-Ptelescope_zmq_source:integration_window_ps={WIDTH}',
                f'-Ptelescope_zmq_source:ready_file={ready}', f'-Ptelescope_zmq_source:eos_file={out}/eos.json',
                'mosaix-mxtf-ack:tcp://127.0.0.1:*']
+    if json.loads((out / 'input.json').read_text())['active_layers'] == list(range(5)):
+        command.insert(-1, '-PMosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask=31')
     py = [sys.executable, '-B', '-m']
     with ExitStack() as stack:
         eic = stack.enter_context(launch(out, 'eic', receiver_command or command, env))
@@ -221,6 +223,10 @@ def verify(out, layers, times, duration, peak, speed):
     if (Counter(c['tfID'] for c in children) != Counter(t//12-origin for t in times)
             or fits != len(times) or resolved != len(times)):
         raise ValueError('Straight track count or TF assignment mismatch')
+    if tuple(layers) == tuple(range(5)):
+        if any(t['alignmentDecisions'] != ['accepted'] or len(t['alignmentTracks']) != 1
+               or t['alignmentTracks'][0]['measurements'] != 5 for t in tracks):
+            raise ValueError('Five-layer track selection mismatch')
     root = ROOT.TFile.Open(str(out / 'reco.root'))
     tree = root.Get('events')
     if (not tree or tree.GetEntries() != len(children)
@@ -267,7 +273,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--build', type=Path, default=Path('build/hit'))
     parser.add_argument('--output', type=Path, required=True)
-    parser.add_argument('--four', action='store_true')
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--four', action='store_true')
+    group.add_argument('--five', action='store_true')
     parser.add_argument('--speed', type=float, default=1.)
     parser.add_argument('--seconds', type=int, default=2)
     parser.add_argument('--beam-hz', type=int, default=0,
@@ -277,7 +285,7 @@ if __name__ == '__main__':
         parser.error('Invalid duration or beam rate')
     out = args.output.resolve()
     out.mkdir()
-    layers = (0, 1, 2, 4) if args.four else tuple(range(6))
+    layers = (0, 1, 2, 4) if args.four else tuple(range(5 if args.five else 6))
     times = fixture(out, layers, 20000 * args.seconds, args.beam_hz)
     peak = run(out, args.build.resolve(), args.speed)
     result = verify(out, layers, times, 20000 * args.seconds, peak, args.speed)

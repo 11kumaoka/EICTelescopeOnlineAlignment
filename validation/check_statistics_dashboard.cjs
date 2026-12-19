@@ -53,16 +53,20 @@ fs.writeFileSync(active,lines[0]+'\n'+lines[1].slice(0,10));
     await panel.locator('dd').nth(1).getByText(count(JSON.parse(lines[next]).processed),{exact:true}).waitFor();
     fs.appendFileSync(active,lines.slice(next+1).join('\n')+'\n');
     await panel.getByText('v1',{exact:true}).waitFor();
-    assert.deepEqual(await fields.allTextContents(),['7,200','7,200','5,820','5,672',
+    const five = JSON.parse(lines.at(-1)).layers[5] === null;
+    assert.deepEqual(await fields.allTextContents(),five ?
+      ['7,200','7,200','5,747','5,621',(492700/5246).toFixed(2)+'%','508','v1'] :
+      ['7,200','7,200','5,820','5,672',
       (445300/5304).toFixed(2)+'%','843','v1']);
     assert.equal(await panel.locator('svg').count(),6);
-    assert.match(await panel.textContent(),/Reconstructed 5,304/);
-    assert.match(await panel.textContent(),/Alignment 4,453/);
+    assert.match(await panel.textContent(),five ? /Reconstructed 5,246/ : /Reconstructed 5,304/);
+    assert.match(await panel.textContent(),five ? /Alignment 4,927/ : /Alignment 4,453/);
     await page.mouse.move(0,0);
     await page.screenshot({path:path.join(output,'statistics.png'),fullPage:true});
     const layer = panel.locator('.version-chart').nth(3);
     await layer.locator('button').first().click();
-    assert.equal(await layer.locator('circle').count(),5);
+    if (five) assert.match(await panel.textContent(),/L5 N\/A/);
+    assert.equal(await layer.locator('circle').count(),five ? 4 : 5);
     await layer.locator('button').first().click();
     await selector.selectOption({index:1});
     assert.equal(await fields.nth(2).textContent(),'9,970');

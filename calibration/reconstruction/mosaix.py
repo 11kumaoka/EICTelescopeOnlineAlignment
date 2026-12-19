@@ -23,7 +23,7 @@ def podio_options(directory):
 
 
 def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=(), live=None,
-                source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False, mxtf=False, stage_timer=False, child_audit=False):
+                source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False, mxtf=False, stage_timer=False, child_audit=False, run_number=42):
     ready = directory/'ready.json'
     env = environment(build)
     env['LD_PRELOAD'] = str(provider)
@@ -43,7 +43,7 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
                    f'-PMosaixMille:output={directory}/mille',
                    f'-PMosaixTracking:MosaixCKF:Chi2CutOff={cut}', *extra, 'mosaix-tf-ack:'+endpoint]
         if mxtf:
-            command.insert(-1, '-Ptelescope_zmq_source:run_number=42')
+            command.insert(-1, f'-Ptelescope_zmq_source:run_number={run_number}')
             command[-1] = 'mosaix-mxtf-ack:' + endpoint
         command[3] += ',podio'
         command[-1:-1] = podio_options(directory)
@@ -64,14 +64,14 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
                 '-Ptelescope_zmq_source:alignment_volume=', '-Ptelescope_zmq_source:alignment_first_sequence=',
                 '-Ptelescope_zmq_source:run_id=closure'))]
         binary = 'MosaixMxtfSender' if mxtf else 'MosaixTimeframeSender'
-        sender = [str(build/'streaming_zeromq'/binary), endpoint, '42']
+        sender = [str(build/'streaming_zeromq'/binary), endpoint, str(run_number)]
         write_json(directory/'replay.json', dict(receiver=command, sender=sender, sha256=digest(stream)))
         with subprocess.Popen(command, env=env, cwd=directory, stdout=log, stderr=subprocess.STDOUT) as proc:
             try:
                 wait_ready(ready, proc)
                 if mxtf:
                     from mosaixReplayer.mxtf import receiver_width
-                    if receiver_width(json.loads(ready.read_text()), endpoint, 42) != 50_000_000:
+                    if receiver_width(json.loads(ready.read_text()), endpoint, run_number) != 50_000_000:
                         raise ValueError('Expected 50 us MXTF windows')
                 if live:
                     live(proc, sender)

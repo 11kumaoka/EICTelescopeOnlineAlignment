@@ -26,7 +26,7 @@ def publish_json(path, data):
     temporary.replace(path)
 
 
-def independent_solution(binary, labels, count, mosaix):
+def independent_solution(binary, labels, count, mosaix, layer_count=6):
     normal = np.zeros((len(labels), len(labels)))
     rhs = np.zeros(len(labels))
     observed = set()
@@ -34,7 +34,7 @@ def independent_solution(binary, labels, count, mosaix):
     for block in records(binary):
         decoded += 1
         keys = {key for row in block for key in row[3]}
-        if mosaix and (len(block) != 12 or keys != set(labels)):
+        if mosaix and (len(block) != 2 * layer_count or keys != set(labels)):
             raise ValueError("Invalid MOSAIX measurement count or labels")
         observed.update(keys)
         info, values, _ = profile(block, labels, require_global_rank=False)
@@ -105,7 +105,8 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
     if mosaix and "fit_id" in metadata and (metadata["binary_sha256"] != before
                                              or metadata["parent_version"] != version):
         raise ValueError("MOSAIX binary or parent changed since sealing")
-    expected, normal = independent_solution(binary, labels, count, mosaix)
+    expected, normal = independent_solution(
+        binary, labels, count, mosaix, len(metadata.get("identity", {}).get("active_layers", range(6))))
 
     try:
         fitted, status, pede_seconds = run_pede(binary, before, job, labels, build, timeout,

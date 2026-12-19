@@ -75,11 +75,11 @@ def exercise(args):
     root = args.output
     root.mkdir()
     box = root/'mailbox'
-    inputs = args.root/'inputs'
+    inputs = getattr(args, 'five_inputs', None) or args.root/'inputs'
     fault = args.mode == 'rollback'
     stream = inputs/('probes.jsonl' if fault else 'training.jsonl')
     base = inputs/'base.json'
-    mode = 'yz'
+    mode = 'five_yz' if getattr(args, 'five_inputs', None) else 'yz'
     if args.rx_mrad:
         from calibration.alignment.mosaix import geometry
         from validation.check_mosaix_rotations import startup
@@ -112,6 +112,8 @@ def exercise(args):
               '-Ptelescope_zmq_source:mosaix_simulation=1',
               f'-Ptelescope_zmq_source:allow_simulation_warning={int(mode != "inner")}']
 
+    if getattr(args, 'five_inputs', None):
+        params.append('-PMosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask=31')
     if args.stream_podio:
         params += ['-PMosaixSplitting:MosaixHitReconstruction:enableClustering=1',
                    '-Pmosaix_child_audit:check_seeds=1']
@@ -291,13 +293,18 @@ if __name__ == '__main__':
     parser.add_argument('--workers', type=int, choices=(1,4), default=4)
     parser.add_argument('--short-post', action='store_true')
     parser.add_argument('--pool', type=Path, help='Reuse a frozen evaluation manifest for MXTF preparation')
-    parser.add_argument('--mxtf', action='store_true', help='Use six-plane periodic MXTF training input')
+    parser.add_argument('--mxtf', action='store_true', help='Use MXTF training input')
     parser.add_argument('--monitor', action='store_true', help='Compare ROOT statistics with the tracking audit')
     parser.add_argument('--hit-planes', type=Path, help='Trigger-free simulation directory for --stream-podio')
     parser.add_argument('--stream-podio', action='store_true',
-                        help='Run six independent plane streams via TempTF and standard PODIO output')
+                        help='Run active plane streams via TempTF and standard PODIO output')
     parser.add_argument('--verify-only', action='store_true')
+    parser.add_argument('--five-inputs', type=Path, help='Projected references for the five-plane streaming trial')
     args = parser.parse_args()
+    if args.five_inputs:
+        if not args.stream_podio or args.rx_mrad:
+            parser.error('--five-inputs requires streaming Y/Z alignment')
+        args.five_inputs = args.five_inputs.resolve()
     if args.hit_planes and not args.stream_podio:
         parser.error('--hit-planes requires --stream-podio')
     if args.stream_podio and (not args.monitor or not args.mxtf or args.mode != 'convergence' or args.short_post):

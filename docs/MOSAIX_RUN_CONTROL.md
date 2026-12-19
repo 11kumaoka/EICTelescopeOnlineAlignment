@@ -41,7 +41,7 @@ BlockingIOError、書き込み失敗は OSError として扱う。競合後は�
 | clustering | MosaixSplitting:MosaixHitReconstruction:enableClustering |
 | unfolder | mosaix_split_timeframes=1。MosaixTimeframeSplitter:min_track_hits は 3〜有効層数、search_window_range は非負 |
 | tracking | mosaix_seed_tracks=1、MosaixTracking:MosaixCKF:Chi2CutOff に正の chi2_cut_off |
-| alignment | MosaixSplitting:eventAlignment=1、MosaixMille:versioned=1、acceptedTracksPerBatch と diagnostics。採用条件は既存のまま |
+| alignment | MosaixSplitting:eventAlignment=1、MosaixMille:versioned=1、acceptedTracksPerBatch と diagnostics。L0〜4 のみ有効なら 5 層採用、それ以外は従来の 6 層採用 |
 | monitoring | MosaixMonitoring:trackEnabled=1、referenceLayer は有効層、snapshotEnabled は snapshots |
 | output_directory | 共通の保存ルート。直下に Run ID ごとの新規ディレクトリを作成。既存 Run 内への入れ子は禁止 |
 
@@ -52,6 +52,11 @@ JSON 経由の桁落ちを避けるため境界値は十進文字列。運転中
 自動適用は行わない。Active Layers を減らしても Geometry は全6層を保持する。
 将来の方式追加時は manifest の schema と各設定グループを拡張する。
 未定義キーや重複キーは黙って無視せず拒否する。
+
+[5 層運転](MOSAIX_FIVE_LAYER.md) では Configure 時に L0/L4 固定、L1〜3 の Y/Z 補正用
+alignment.json を Run 内に保存し、SHA-256 を照合する。旧版の 5 層 Run は読み戻し専用。
+新規 PC で external/install に導入した場合、以下の例を含めて external/current を
+external/install に読み替える。
 
 ## 保存と障害時の扱い
 

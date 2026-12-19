@@ -15,6 +15,22 @@ from research_common import digest
 
 
 class QualityTest(unittest.TestCase):
+    def test_five_plane_holdout(self):
+        def sample(path, run, column, mask=31, count=5):
+            data = dict(timeframe_id=0, run=run, active_layer_mask=mask,
+                        hits=[[layer, 0, column, 7, 0] for layer in range(count)])
+            path.write_text(json.dumps(data) + "\nEOS 1\n")
+
+        with TemporaryDirectory() as tmp:
+            training, holdout = Path(tmp)/"training", Path(tmp)/"holdout"
+            sample(training, 42, 20)
+            sample(holdout, 50, 21)
+            self.assertEqual(disjoint(training, holdout)[0], {0})
+            for column, mask, count in [(20, 31, 5), (21, 63, 6), (21, 31, 6)]:
+                sample(holdout, 50, column, mask, count)
+                with self.assertRaises(ValueError):
+                    disjoint(training, holdout)
+
     def setUp(self):
         self.rules = policy(Path('calibration/alignment/config/mosaix_quality.json'))
         self.fit = dict(exit_code=0, pede_status='0', status='fitted', rank=8, accepted_tracks=1000,

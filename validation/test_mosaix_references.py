@@ -38,6 +38,15 @@ class References(unittest.TestCase):
         self.assertEqual(len(model({})),8)
         self.assertEqual(set(layer_moves([dict(layer=5,axis='Y',value=.02)])),{'5'})
 
+    def test_five_plane(self):
+        cfg = settings(Path("calibration/alignment/config/mosaix_five_yz.json"))
+        self.assertEqual(cfg["active_layers"], list(range(5)))
+        self.assertEqual(layer_sets(cfg), ((0, 4), (1, 2, 3)))
+        self.assertEqual(len(model(cfg)), 6)
+        for invalid in (dict(cfg, fixed_layers=[0, 5]), dict(cfg, target_layers=[1, 5])):
+            with self.assertRaises(ValueError):
+                layer_sets(invalid)
+
     def test_invalid(self):
         for bad in ([0,0],[1],[],[0,1,2],[0,6],[True,2],[0,1.5],[-1,0]):
             with self.assertRaises(ValueError):

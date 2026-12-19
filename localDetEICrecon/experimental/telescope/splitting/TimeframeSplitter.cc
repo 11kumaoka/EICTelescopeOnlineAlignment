@@ -174,6 +174,7 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
 
   Json hitMetadata=Json::array();
   auto paths = std::make_unique<MosaixCandidatePaths>();
+  paths->activeLayerMask = tf->activeLayerMask;
   for(const auto hitId:candidate.hitIds) {
     const auto rawId=m_rawHitIndices.at(hitId);
     const auto& window=tf->hits.at(rawId);

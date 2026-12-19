@@ -18,8 +18,9 @@ def transport(args, sender, *, capture=None, calibration_ms=100):
     root = args.output
     config = root/'planes.json'
     directory = root/'builder'
+    active = list(range(5 if getattr(args, "five_inputs", None) else 6))
     layers = [dict(layer=i, endpoint=addr, gta_to_logical_tile=list(range(12)))
-              for i, addr in enumerate(endpoints())]
+              for i, addr in zip(active, endpoints())]
     source = args.hit_planes or args.root/'full/mxcr'
     if args.hit_planes:
         for row in layers:
@@ -35,10 +36,10 @@ def transport(args, sender, *, capture=None, calibration_ms=100):
             if args.hit_planes:
                 layer['active_gta'] = record['active_gta']
     mode = 'hit-correlation' if args.hit_planes else 'periodic-trigger'
-    write_json(config, dict(layers=layers, sources=sources, sync_mode=mode))
+    write_json(config, dict(layers=layers, sources=sources, sync_mode=mode, active_layers=active))
     python = [sys.executable, '-B', '-m']
     replayer = python + ['validation.replay_periodic_planes', str(config)]
-    # Simulated files are in time order. The six closing triggers suffice at
+    # Simulated files are in time order. The active planes’ closing triggers suffice at
     # each controlled pause, including the last one before transport EOS.
     if capture is not None:
         replayer = python + ['mosaixReplayer.mxcr_filesink', 'send', str(config), '--end-marker',
@@ -73,18 +74,33 @@ def check_stream(args):
     root = args.output
     summary = json.loads((root/'builder/summary.json').read_text())
     assert summary['frames'] == 7200 and summary['clean_input']
+    five = getattr(args, 'five_inputs', None)
+    if five:
+        plan = json.loads((root/'planes.json').read_text())
+        for key in ('layers', 'sources'):
+            assert [row['layer'] for row in plan[key]] == list(range(5))
+        snapshot = json.loads((root/'mailbox/v1.json').read_text())
+        identity = snapshot['identity']
+        assert identity['active_layers'] == list(range(5))
+        assert identity['fixed_layers'] == [0, 4] and identity['target_layers'] == [1, 2, 3]
+        assert all(snapshot['cumulative_mm'][str(i)] == [0, 0, 0] for i in (0, 4, 5))
+        assert {(e['layer'], e['axis']) for e in snapshot['estimates']} == {
+            (layer, axis) for layer in (1, 2, 3) for axis in ('Y', 'Z')}
     if args.hit_planes:
-        assert summary['sync_mode'] == 'hit-correlation' and list(summary['offsets'].values()) == [0]*6
+        assert summary['sync_mode'] == 'hit-correlation' and list(summary['offsets'].values()) == [0]*(5 if five else 6)
     else:
         assert summary['counters']['publication_grace'] == 7200
     assert summary['payload_encoding'] == 'mxtf-flatbuffers'
     # The frozen sample is only a reference for quality and byte-stream checks.
-    reference = args.root/'inputs/training.jsonl'
+    reference = (five or args.root/'inputs')/'training.jsonl'
     with (root/'builder/wire.jsonl').open() as parents, reference.open() as expected:
         for i, line in enumerate(parents):
             frame, ref = json.loads(line), json.loads(next(expected))
             assert frame['timeframe_id'] == ref['timeframe_id'] == i
+            assert frame.get('active_layer_mask', 63) == ref.get('active_layer_mask', 63) == (31 if five else 63)
             assert frame['hits'] == ref['hits'], i
+            if five:
+                assert all(hit[0] in range(5) for hit in frame['hits'])
         assert expected.read() == 'EOS 7200\n'
     stats = verify(root)
     assert stats['v0'] and stats['v1']

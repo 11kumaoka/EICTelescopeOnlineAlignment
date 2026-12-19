@@ -115,11 +115,20 @@ def _validate(c):
     return root
 
 
+def _five_planes(c):
+    return sorted(c["active_layers"]) == list(range(5))
+
+
 def _parameters(c, run):
     # Values are resolved JANA parameters, never shell arguments.
     files = {key: str(run / name) for key, name in ARTIFACTS.items()}
     source = "telescope_zmq_source:"
+    selection = {}
+    if _five_planes(c):
+        selection = {"MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask": 31,
+                     "MosaixSplitting:alignmentConfig": str(run / "alignment.json")}
     return {
+        **selection,
         "plugins_to_ignore": "default",
         "plugins": "log,TelescopeStreaming,dd4hep,evaluator,acts,algorithms_init,beam,"
                    "MosaixSplitting,MosaixChildAudit,MosaixTracking,MosaixMille,MosaixMonitoring,podio",
@@ -223,7 +232,10 @@ def _inspect(run):
     frozen = _read(manifest)
     if _digest(manifest) != state.get("manifest_sha256") or frozen.get("run_id") != run.name:
         raise ValueError("Run manifest mismatch")
-    for name in ("geometry.json", "geometry.xml", "environment.json"):
+    names = ["geometry.json", "geometry.xml", "environment.json"]
+    if "alignment.json" in frozen["sha256"]:
+        names.append("alignment.json")
+    for name in names:
         path = run / name
         if path.is_symlink() or not path.is_file() or _digest(path) != frozen["sha256"][name]:
             raise ValueError(f"Snapshot mismatch: {name}")
@@ -302,6 +314,10 @@ def configure(config_file, *, reprocess_of=None):
                         parameters=_parameters(c, run), artifacts=ARTIFACTS,
                         sha256={n: _digest(run / n) for n in
                                 ("geometry.json", "geometry.xml", "environment.json")})
+        if _five_planes(c):
+            alignment = run / "alignment.json"
+            _save(alignment, _read(REPO / "calibration/alignment/config/mosaix_five_yz.json"))
+            manifest["sha256"][alignment.name] = _digest(alignment)
         _save(run / "manifest.json", manifest)
         # Commit marker written last. A crash leaves a visible, reserved incomplete run.
         _save(run / "state.json", dict(run_id=run.name, run_number=number, state="configured",
@@ -354,6 +370,12 @@ def _validate_frozen(run, saved, *, replay=False):
     c = m["config"]
     declared = _validate(c) / run.name
     params = _parameters(c, declared)
+    if _five_planes(c) and "alignment.json" not in m["sha256"]:
+        if not replay:
+            raise ValueError("Configure a new five-plane run with frozen alignment settings")
+        # Read-only verification of older runs used six-hit selection.
+        params.pop("MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask")
+        params.pop("MosaixSplitting:alignmentConfig")
     if replay and (run / "barrier.ready").is_file():
         # Archived integration-test runs use the instrumented source.
         params["plugins"] = params["plugins"].replace("TelescopeStreaming", "MosaixStopTestSource")
@@ -374,8 +396,7 @@ def _preflight(run, saved):
     if saved["state"] != "configured":
         raise ValueError("Only a configured run can start")
     _validate_frozen(run, saved)
-    if {p.name for p in run.iterdir()} != {
-            "manifest.json", "geometry.json", "geometry.xml", "environment.json", "state.json"}:
+    if {p.name for p in run.iterdir()} != {"manifest.json", "state.json", *saved["manifest"]["sha256"]}:
         raise FileExistsError("Run contains existing outputs or an earlier start attempt")
     original = _read(run / "environment.json")
     if (os.getenv("TESTBENCH_IMAGE") != IMAGE or original["image"] != IMAGE

@@ -120,7 +120,9 @@ def assess(args, job):
         if job.name != f'v{parent}-batch-{batch}' or candidate['result_sha256'] != digest(job/'result.json'):
             raise ValueError('Job identity mismatch')
         checks['independent_solution'] = False
-        values, normal = independent_solution(job/'mille.dat', list(model(fit['identity'])), fit['accepted_tracks'], True)
+        values, normal = independent_solution(
+            job/'mille.dat', list(model(fit['identity'])), fit['accepted_tracks'], True,
+            len(fit['identity'].get('active_layers', range(6))))
         errors = pede_errors(normal, fit['identity'])
         if not np.isfinite(values).all() or not np.isfinite(errors).all():
             raise ValueError('Non-finite independent solution')

@@ -16,8 +16,8 @@
   Run Control の verify は採否ログと Batch 受領記録の両方に照合する。
 - L5 を使わない MXTF 入力は `active_layers=[0,1,2,3,4]`、mask 31。
   6 層 Geometry を維持したまま 5 層で受信、Tracking、Monitoring、PODIO 保存が可能。
-  現行 Alignment の選別は全 6 層の測定を要求するため、この構成では採用 Track は 0 件。
-  Hit-based 時刻校正は 4 層または 6 層に限られる。
+  [5 層運転の手順](MOSAIX_FIVE_LAYER.md) では両同期方式を使え、L0/L4 を固定して
+  L1〜3 の Y/Z を補正する。L5 は読み出さずに物質量と CellID を維持する。
 
 ## データ経路
 

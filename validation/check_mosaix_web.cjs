@@ -59,6 +59,7 @@ async function main() {
     await page.goto(url);
     await page.waitForSelector('#configure');
     await shot('configure');
+    let fiveSelected;
     for (const [number,layers,mode] of [[401,6,'gui'],[402,5,'cli-stop'],[403,4,'cli-start'],[404,6,'eos']]) {
       const endpoint=21000+number;
       console.log('Testing',number,mode);
@@ -111,6 +112,10 @@ async function main() {
       assert.equal(result.timeframes,count);
       assert.equal(result.termination_reason,mode==='eos'?'external_eos':'operator_stop');
       assert.ok(result.data_verified);
+      if (layers===5) {
+        fiveSelected=result.selected;
+        assert.ok(fiveSelected>0);
+      }
       if(mode==='gui') {
         await click('verify');
         await page.waitForSelector('#checks summary.good',{timeout:150000});
@@ -127,7 +132,7 @@ async function main() {
     }
     await page.click('nav [data-run^="run-402-"]');
     await state('completed');
-    assert.equal(await page.locator('dt:text-is("Alignment 採用 Track") + dd').textContent(),'0');
+    assert.equal(await page.locator('dt:text-is("Alignment 採用 Track") + dd').textContent(),String(fiveSelected));
     await shot('five-result');
     await page.selectOption('#root','1');
     await page.click('nav [data-run^="run-305-"]');

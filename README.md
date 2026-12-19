@@ -15,6 +15,11 @@ part of the physical Geometry. The current alignment scopes select Global Y
 and, where configured, all three rotation components on SiMAPS L1/L2/L3.
 This is a bounded research workflow, not a real-time calibration service.
 
+## MOSAIX beam-test operation
+
+For five active planes with Plane 5 physically installed but not read out, see
+[Five-layer MXTF and alignment setup](docs/MOSAIX_FIVE_LAYER.md).
+
 ## Quick Start
 
 Use Docker from this checkout's root. The launcher selects a pinned

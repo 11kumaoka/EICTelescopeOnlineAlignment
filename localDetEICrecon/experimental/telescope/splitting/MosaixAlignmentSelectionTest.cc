@@ -25,13 +25,13 @@ struct Track {
   const auto& trackStatesReversed() const { return states; }
 };
 
-void check(const std::vector<Track>& tracks, const std::vector<D>& expected) {
+void check(const std::vector<Track>& tracks, const std::vector<D>& expected, unsigned mask = 0x3f) {
   std::vector<D> actual;
   for (const auto& track : tracks) {
     actual.push_back(alignmentDecision(track, [](State state) -> std::optional<unsigned> {
       if (state.layer < 0) return std::nullopt;
       return state.layer;
-    }));
+    }, mask));
   }
   if (actual != expected) throw std::runtime_error("Unexpected MOSAIX selection");
 }
@@ -55,4 +55,8 @@ int main() {
   check({full, five, duplicate, flagged, reported, broken, outside, inconsistent, full},
         {D::Accepted, D::MeasurementCount, D::DuplicateLayer, D::Outlier, D::Outlier,
          D::InvalidState, D::InvalidState, D::InvalidState, D::Accepted});
+  const Track wrongFive{{{0}, {1}, {2}, {3}, {5}}, 5};
+  const Track duplicateFive{{{0}, {1}, {2}, {3}, {3}}, 5};
+  check({five, full, wrongFive, duplicateFive},
+        {D::Accepted, D::MeasurementCount, D::DuplicateLayer, D::DuplicateLayer}, 0x1f);
 }

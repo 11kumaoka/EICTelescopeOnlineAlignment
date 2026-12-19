@@ -1,0 +1,7 @@
+{
+  "schema": "mosaix-layer-rigid-v1",
+  "mode": "yz",
+  "active_layers": [0, 1, 2, 3, 4],
+  "fixed_layers": [0, 4],
+  "target_layers": [1, 2, 3]
+}

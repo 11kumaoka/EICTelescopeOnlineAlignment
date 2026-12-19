@@ -45,11 +45,19 @@ inline std::vector<int> mosaixLayers(const nlohmann::json& values) {
   return result;
 }
 
+inline std::vector<int> mosaixActiveLayers(const nlohmann::json& config) {
+  auto active = mosaixLayers(config.value("active_layers", nlohmann::json::array({0,1,2,3,4,5})));
+  if (active.size() < 4) throw std::invalid_argument("MOSAIX alignment requires at least four active layers");
+  return active;
+}
+
 inline std::vector<int> mosaixTargets(const nlohmann::json& config) {
   auto fixed = mosaixLayers(config.value("fixed_layers", nlohmann::json::array({0,5})));
-  if (fixed.size()!=2) throw std::invalid_argument("Expected two MOSAIX reference layers");
+  const auto active = mosaixActiveLayers(config);
+  if (fixed.size()!=2 || !std::includes(active.begin(),active.end(),fixed.begin(),fixed.end()))
+    throw std::invalid_argument("Expected two active MOSAIX reference layers");
   std::vector<int> available;
-  for (int i=0; i<6; ++i)
+  for (int i : active)
     if (i!=fixed[0] && i!=fixed[1]) available.push_back(i);
   if (!config.contains("target_layers")) return available;
   auto targets = mosaixLayers(config.at("target_layers"));
@@ -66,14 +74,15 @@ inline nlohmann::json mosaixSettings(const std::string& path) {
   const auto mode = config.at("mode").get<std::string>();
   mosaixModel(mode);
   if (config.at("schema")!="mosaix-layer-rigid-v1" || !config.contains("fixed_layers") ||
-      config.size()!=3u+config.contains("target_layers"))
+      config.size()!=3u+config.contains("target_layers")+config.contains("active_layers"))
     throw std::invalid_argument("Invalid MOSAIX alignment configuration");
   auto targets = mosaixTargets(config);
   auto fixed = mosaixLayers(config.at("fixed_layers"));
   Json fields = Json::object();
   if (mode!="yz") fields["mode"]=mode;
   // Keep the historical identity byte-for-byte for existing runs.
-  if (fixed!=std::vector<int>{0,5} || config.contains("target_layers")) {
+  if (config.contains("active_layers")) fields["active_layers"] = mosaixActiveLayers(config);
+  if (fixed!=std::vector<int>{0,5} || config.contains("target_layers") || config.contains("active_layers")) {
     fields["fixed_layers"]=fixed;
     fields["target_layers"]=targets;
   }

@@ -1,4 +1,4 @@
-"""Paired checks on frozen, independent six-layer simulation frames. No global fit."""
+"""Paired checks on frozen, independent active-plane simulation frames. No global fit."""
 from collections import Counter, defaultdict
 import copy
 import json
@@ -12,7 +12,15 @@ from calibration.reconstruction.mosaix import audit, reconstruct
 from research_common import digest
 
 
-def frames(path):
+def input_mask(path):
+    with Path(path).open() as stream:
+        mask = json.loads(stream.readline()).get('active_layer_mask', 63)
+    if type(mask) is not int or not 0 < mask <= 63 or mask.bit_count() < 4:
+        raise ValueError('Invalid alignment readout mask')
+    return mask
+
+
+def frames(path, mask=63):
     with path.open() as stream:
         for index, line in enumerate(stream):
             if line.strip() == f'EOS {index}' and not stream.read().strip():
@@ -20,17 +28,17 @@ def frames(path):
             data = json.loads(line)
             if 'timeframe_id' in data:
                 # Same private JSONL consumed by MosaixMxtfSender, before wire encoding.
-                if data['timeframe_id'] != index or data.get('active_layer_mask', 63) != 63:
-                    raise ValueError('Invalid six-plane MXTF training frame')
+                if data['timeframe_id'] != index or data.get('active_layer_mask', 63) != mask:
+                    raise ValueError('Invalid MXTF training frame')
                 layers = [[] for _ in range(6)]
                 for layer, tile, col, row, window in data['hits']:
-                    if not 0 <= layer < 6 or not 0 <= window < 12:
+                    if not 0 <= layer < 6 or not mask & (1 << layer) or not 0 <= window < 12:
                         raise ValueError('Invalid periodic MXTF hit')
                     layers[layer].append((tile, col, row))
-                yield data['run'], index, layers
+                yield data['run'], index, [hits for i, hits in enumerate(layers) if mask & (1 << i)]
                 continue
             frame = data['frame']
-            if frame['index'] != index or len(frame['layers']) != 6:
+            if mask != 63 or frame['index'] != index or len(frame['layers']) != 6:
                 raise ValueError('Invalid simulation frame')
             layers = []
             for layer in range(6):
@@ -41,11 +49,12 @@ def frames(path):
 
 
 def disjoint(training, holdout):
-    # Require independent run IDs and exclude any possible matching six-pixel
+    # Require independent run IDs and exclude any possible matching active-plane
     # track, including in multi-track frames and copies with renumbered TF IDs.
     runs = set()
     pixels = defaultdict(set)
-    for run, tf, layers in frames(training):
+    mask = input_mask(training)
+    for run, tf, layers in frames(training, mask):
         runs.add(run)
         if all(layers):
             for layer, hits in enumerate(layers):
@@ -54,7 +63,7 @@ def disjoint(training, holdout):
     clean = set()
     count = 0
     holdout_runs = set()
-    for run, tf, layers in frames(holdout):
+    for run, tf, layers in frames(holdout, mask):
         holdout_runs.add(run)
         count += 1
         if all(len(hits) == 1 for hits in layers):
@@ -62,7 +71,7 @@ def disjoint(training, holdout):
         if all(layers):
             matches = [set().union(*(pixels.get((i, h), ()) for h in hits)) for i, hits in enumerate(layers)]
             if set.intersection(*matches):
-                raise ValueError('Shared six-layer hit combination')
+                raise ValueError('Shared active-layer hit combination')
     if not pixels or len(runs) != 1 or len(holdout_runs) != 1 or runs & holdout_runs or not clean:
         raise ValueError('Require separate training and holdout simulation runs')
     return clean, dict(training_run=runs.pop(), holdout_run=holdout_runs.pop(), particles=count,
@@ -80,11 +89,12 @@ def restore(config, snapshot):
                               for layer in moves})
 
 
-def replay(folder, config, stream, n, args, extra=()):
+def replay(folder, config, stream, n, args, extra=(), *, mxtf=False):
     folder.mkdir()
     model = geometry(config)
     model.write_xml(folder/'reconstruction.xml', acts_metadata=True)
-    reconstruct(args.build, args.provider, folder, stream, n, 15, extra=extra)
+    run = next(frames(stream, input_mask(stream)))[0] if mxtf else 42
+    reconstruct(args.build, args.provider, folder, stream, n, 15, extra=extra, mxtf=mxtf, run_number=run)
     _, stats = audit(folder, n)
     return read_tracks(folder, model, n, stats)
 
@@ -115,11 +125,12 @@ def read_tracks(folder, model, n, stats):
     return stats, resolved, selected, totals
 
 
-def summarize(tracks):
+def summarize(tracks, active=range(6)):
     layers = [[] for _ in range(6)]
     for _, _, _, _, hits in tracks:
         for layer, delta in hits:
             layers[layer].append(delta)
+    layers = [layers[i] for i in active]
     if not all(layers):
         raise ValueError('Insufficient layer coverage')
     means = np.array([np.mean(x, axis=0) for x in layers])
@@ -131,7 +142,7 @@ def summarize(tracks):
                 residual_rms_um=float(np.sqrt(np.mean(np.square(np.concatenate(layers))))))
 
 
-def paired(before, after, clean):
+def paired(before, after, clean, active=range(6)):
     common = set(clean)
     for _, _, selected, _ in (before, after):
         common.intersection_update(i for i, n in Counter(t[0] for t in selected).items() if n == 1)
@@ -140,8 +151,8 @@ def paired(before, after, clean):
     report, residuals, scores, ratios = {}, [], [], []
     for name, (stats, resolved, selected, totals) in [('before', before), ('after', after)]:
         matched = sorted((t for t in selected if t[0] in common), key=lambda t: t[0])
-        report[name] = dict(stats=stats, all=summarize(resolved), common=summarize(matched))
-        residuals.append(np.array([[dict(t[4])[i] for i in range(6)] for t in matched]).reshape(len(common), 12))
+        report[name] = dict(stats=stats, all=summarize(resolved, active), common=summarize(matched, active))
+        residuals.append(np.array([[dict(t[4])[i] for i in active] for t in matched]).reshape(len(common), 2*len(active)))
         scores.append(np.array([t[1]/t[2] for t in matched]))
         denom = totals[:, :1]
         ratio = totals[:, 1:].sum(axis=0)/denom.sum()
@@ -189,18 +200,24 @@ def evaluate(folder, args, active, candidate, stream, clean, n, *, target=None):
         command = read(args.batches.parent/'replay.json')['receiver']
         path, = [Path(v[len(prefix):]) for v in command if v.startswith(prefix)]
         if digest(path) != identity['alignment_config_sha256'] or any(
-                settings(path).get(k) != identity.get(k) for k in ('mode','fixed_layers','target_layers')):
+                settings(path).get(k) != identity.get(k) for k in ('mode','fixed_layers','target_layers','active_layers')):
             raise ValueError('Changed Holdout alignment configuration')
         extra = [prefix+str(path.resolve())]
-    before = replay(folder/'before', config, stream, n, args, extra)
+    active_layers = identity.get('active_layers', list(range(6)))
+    mask = sum(1 << layer for layer in active_layers)
+    if input_mask(stream) != mask:
+        raise ValueError('Holdout and alignment layers differ')
+    if mask != 63:
+        extra.append(f'-PMosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask={mask}')
+    before = replay(folder/'before', config, stream, n, args, extra, mxtf=mask != 63)
     if target is not None:
         # Reconstruct each absolute version from the same immutable startup compact.
         config = base
         restore(config, target)
     else:
         config['updates'].append(layer_moves(candidate['estimates']))
-    after = replay(folder/'after', config, stream, n, args, extra)
+    after = replay(folder/'after', config, stream, n, args, extra, mxtf=mask != 63)
     for name in ('before', 'after'):
         if read(folder/name/'replay.json')['sha256'] != fingerprint or digest(stream) != fingerprint:
             raise ValueError('Holdout input changed')
-    return paired(before, after, clean)
+    return paired(before, after, clean, active_layers)

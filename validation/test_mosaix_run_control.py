@@ -91,6 +91,23 @@ class ConfigureTests(unittest.TestCase):
         self.assertEqual(p["MosaixTracking:MosaixCKF:Chi2CutOff"], 15)
         self.assertFalse((run / "mille").exists())
 
+    def test_five_plane_alignment_snapshot(self):
+        self.c["active_layers"] = [4, 3, 2, 1, 0]
+        self.write()
+        state = rc.configure(self.file)
+        run = self.root / state["run_id"]
+        rc._validate_frozen(run, state)
+        params = state["manifest"]["parameters"]
+        self.assertEqual(params["MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask"], 31)
+        config = run / "alignment.json"
+        self.assertEqual(params["MosaixSplitting:alignmentConfig"], str(config))
+        alignment = json.loads(config.read_text())
+        self.assertEqual(alignment["fixed_layers"], [0, 4])
+        self.assertEqual(alignment["target_layers"], [1, 2, 3])
+        config.write_text("{}")
+        with self.assertRaisesRegex(ValueError, "Snapshot mismatch"):
+            rc.status(self.root, run.name)
+
     def test_duplicate_and_reprocess(self):
         first = rc.configure(self.file)["run_id"]
         marker = self.root / first / "reconstructed.root"

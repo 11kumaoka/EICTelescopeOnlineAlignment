@@ -7,7 +7,7 @@ from pathlib import Path
 import time
 
 from calibration.alignment.mosaix_approval import publish, read, Stale, build_candidate
-from calibration.alignment.mosaix_holdout import disjoint, evaluate, frames
+from calibration.alignment.mosaix_holdout import disjoint, evaluate, frames, input_mask
 from calibration.alignment.mosaix_quality import assess, physics_checks, policy
 from research_common import digest
 
@@ -82,14 +82,15 @@ def degradation(m, rules):
 
 
 def verify_pool(training, pool):
-    # Detect shared six-layer tracks even in renumbered multi-hit events.
+    mask = input_mask(training)
+    # Detect shared active-layer tracks even in renumbered multi-hit events.
     seen, pixels = set(), defaultdict(set)
     for sample in [dict(path=training, sha256=digest(training))]+pool:
         path = Path(sample['path'])
         if digest(path) != sample['sha256']:
             raise ValueError('Changed sample')
         runs, additions = set(), defaultdict(set)
-        for run, tf, layers in frames(path):
+        for run, tf, layers in frames(path, mask):
             runs.add(run)
             if all(layers):
                 matches = []
