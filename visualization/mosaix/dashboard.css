@@ -138,3 +138,25 @@ dialog::backdrop {background:#0c2039a6}
 .align-detail [colspan] {text-align:center;color:var(--muted)}
 @media(max-width:1080px){.align-charts {grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:720px){.align-charts {grid-template-columns:1fr}}
+
+#fits {display:none}
+[data-view=alignment] #fits:not([hidden]) {display:grid;gap:12px;margin-bottom:12px}
+#fits h2 {font-size:16px;margin:0 6px 0 0}
+#fits h2:last-child {margin-top:8px;padding-top:16px;border-top:1px solid var(--border)}
+#fits select {max-width:50vw}
+.fit-charts {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));gap:12px}
+.fit-charts strong {display:flex;align-items:center;gap:12px}
+.fit-charts .layer-key:first-child {margin-left:auto}
+.fit-bottom {display:grid;grid-template-columns:minmax(425px,2fr) minmax(0,3fr);gap:12px}
+.fit-bottom :is(th,td) {padding:6px 10px}
+.fit-bottom code {overflow-wrap:anywhere;font-size:11px}
+.fit-list {position:relative;max-height:264px}
+.fit-list th {position:sticky;top:0}
+.fit-list tr[data-status] {cursor:pointer}
+.fit-list tr[aria-selected=true],.fit-list tr[data-status]:hover {background:#e2f5f3}
+.fit-list button {padding:5px 0;font:600 12px monospace;color:var(--teal)}
+.fit-status {padding:4px 7px;background:#e6edf6;color:#35526e;border-radius:5px;font-size:12px;font-weight:600}
+[data-status=fitted_with_warnings] .fit-status {color:#854500;background:#ffedc9}
+[data-status=failed] .fit-status {color:#a42727;background:#ffe1e1}
+[data-status=fitted] .fit-status {color:#006052;background:#cdf5e8}
+@media(max-width:1250px){.fit-bottom {grid-template-columns:minmax(0,1fr)}}

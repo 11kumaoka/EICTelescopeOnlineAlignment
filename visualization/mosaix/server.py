@@ -1,8 +1,9 @@
-"""Serve only the MOSAIX dashboard and completed snapshots on IPv4 loopback."""
+"""Serve only the MOSAIX dashboard and monitoring data on IPv4 loopback."""
 
 import argparse
 from functools import partial
 import hashlib
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -10,12 +11,18 @@ import re
 import shutil
 import stat
 
+if __package__:
+    from .fit_monitor import monitor
+else:
+    from fit_monitor import monitor
+
 HERE = Path(__file__).resolve().parent
 BUNDLE = HERE.parents[1] / "external/jsroot-7.10.1/jsroot.js"
 SHA256 = "9b249e68171cea7018377f195670ddf559aeb45144e1df190e7059d5e167dda8"
 ASSETS = {
     "/": (HERE / "index.html", "text/html; charset=utf-8"),
     "/dashboard.css": (HERE / "dashboard.css", "text/css"),
+    "/fits.js": (HERE / "fits.js", "text/javascript"),
     "/alignment.js": (HERE / "alignment.js", "text/javascript"),
     "/dashboard.js": (HERE / "dashboard.js", "text/javascript"),
     "/jsroot-7.10.1.js": (BUNDLE, "text/javascript"),
@@ -23,7 +30,8 @@ ASSETS = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    def __init__(self, *args, directory, **kwargs):
+    def __init__(self, *args, directory, runs=(), **kwargs):
+        self.runs = runs
         self.directory = directory
         super().__init__(*args, **kwargs)
 
@@ -47,6 +55,18 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Host") not in ("localhost" + suffix, "127.0.0.1" + suffix):
             return self.send_error(403)
         route = self.path.partition("?")[0]
+        if route == "/fits.json":
+            try:
+                payload = json.dumps(monitor(self.runs), allow_nan=False).encode()
+            except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                return self.send_error(503, "Fit metadata unavailable or inconsistent")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            if body:
+                self.wfile.write(payload)
+            return
         if route in ASSETS:
             path, mime = ASSETS[route]
         elif route == "/latest.json" or re.fullmatch(r"/snapshot_[0-9]{6,20}\.root", route):
@@ -88,13 +108,16 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--snapshots", type=Path, required=True)
+    parser.add_argument("--alignment-run", type=Path, action="append", default=[],
+                        help="Run directory containing mille and mailbox or jobs (repeatable)")
     parser.add_argument("--port", type=int, default=8080)
     args = parser.parse_args()
     if not BUNDLE.is_file() or hashlib.sha256(BUNDLE.read_bytes()).hexdigest() != SHA256:
         parser.error("Run bash visualization/mosaix/prepare.sh to install the pinned JSROOT bundle")
     if not 0 <= args.port <= 65535:
         parser.error("Invalid port")
-    handler = partial(Handler, directory=args.snapshots.resolve())
+    handler = partial(Handler, directory=args.snapshots.resolve(),
+                      runs=[p.resolve() for p in args.alignment_run])
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as http:
         print(f"http://127.0.0.1:{http.server_port}/", flush=True)
         try:

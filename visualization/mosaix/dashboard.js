@@ -353,3 +353,4 @@ window.addEventListener('resize', () => {
   if (dialog.open) JSROOT.resize($('#detail'));
 });
 refresh();
+startFits();

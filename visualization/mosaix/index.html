@@ -8,6 +8,7 @@
 <link rel="stylesheet" href="/dashboard.css">
 <script defer src="/jsroot-7.10.1.js"></script>
 <script defer src="/alignment.js"></script>
+<script defer src="/fits.js"></script>
 <script defer src="/dashboard.js"></script>
 </head>
 <body>
@@ -43,7 +44,7 @@
     <span id="timestamp"></span>
   </nav>
   <div id="notice" role="status">Waiting for the first snapshot…</div>
-  <div id="plots" data-view="correlations"></div>
+  <div id="plots" data-view="correlations"><section id="fits" hidden></section></div>
   <footer><span id="file"></span><span>JSROOT 7.10.1</span></footer>
 </main>
 <dialog><div class="card-head"><strong></strong><button id="close" aria-label="Close detail">✕</button></div><div id="detail"></div></dialog>

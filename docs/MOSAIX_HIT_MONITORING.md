@@ -714,3 +714,71 @@ Run 42 の [v0](mosaix-dashboard/alignment-v0.png) は 3 Tracks、
 [模擬データ](mosaix-dashboard/alignment-synthetic.png) では Run 42 と 73 の分離、
 欠番、少数統計、停止・再開と 3 Snapshot の自動更新を確認した。
 [検証ログ抜粋](mosaix-dashboard/step4a-validation.txt)
+
+## MOSAIX Monitoring Step 2 — 独立 Batch の Fit 結果
+
+[Step 1 の Run ディレクトリ](MOSAIX_PODIO.md#step-1--alignment進捗の統合) を
+ホストの Dashboard に指定する。Run 開始前から起動できる。
+
+```sh
+python3 -B visualization/mosaix/server.py --port 8080 \
+  --snapshots result/w4/snapshots --alignment-run result/w4
+```
+
+[Dashboard](http://127.0.0.1:8080/) の **Alignment → Alignment fits** を開く。
+複数の実行を比較するには `--alignment-run result/w1` などを追加する。
+Fit run は Run ID と Run number の組で選ぶ。各組につき 1 ディレクトリを指定する。
+ヘッダーと下段の Snapshot statistics は常に `--snapshots` の内容で、
+Fit run の切り替えは上段の Fit 表示にだけ作用する。
+`--alignment-run` を省略すると従来の Snapshot 表示のみになる。
+
+- **Geometry** は入力版。初期表示は最新の版。選択した版の点か Batch 行を
+  クリックすると、完全な Batch ID と 6 層の提案値・統計誤差を確認できる。
+  選択中の版と Batch はデータ更新時も維持する。
+- **Tracks** はその Batch 内の採用本数。**End** は版内の終了 Track 数。
+  [v1 の画面](mosaix-dashboard/fits-v1.png) では、横軸 2,000 の点は
+  v1 の 1,001〜2,000 本目だけから得た Fit。各層の点は誤差棒の重なりを
+  避けるため同じ目盛の周囲に並べる。縦軸は提案値で、誤差棒は Worker の ±1σ。
+- **Correction** は Geometry 発行履歴に基づく適用結果。
+  [v0 の画面](mosaix-dashboard/fits-v0.png) の 1,000 本目は警告付きで
+  v1 に適用済み。後の版への適用や Rollback で過去の Fit を書き換えない。
+- **Fixed** は `mille/surfaces.json` にグローバルラベルがない層。
+  未評価の自由度は N/A。結果の `estimates` にある layer、parameter
+  （または axis）、unit、value、error からグラフを作る。
+  並進 mm は µm、回転 rad は mrad に値と誤差を同じ倍率で変換する。
+  例えば Rx の結果があれば回転グラフが増える。現行の Y/Z Fit で回転は未評価。
+
+### オンライン更新
+
+Alignment タブは `/fits.json` を選択した間隔で取得する。Pause、Resume、
+Refresh は Snapshot と共通。ROOT ファイルの更新や EOS に依存しないため、
+終了後の Worker 結果も反映する。ブラウザに全 Track のリストは送らない。
+
+| Fit status | 情報源 |
+|---|---|
+| Collecting | `mille/v*.stats.json` の未封印分。Run ID は Geometry 履歴、receipt または ready.json から取得 |
+| Pending | 完全 receipt 発行済み、Worker 結果待ち |
+| Fitting | `mailbox/jobs/v*-batch-*/result.json` が running |
+| Fitted / Fitted with warnings | 同ファイルの fitted / fitted_with_warnings |
+| Failed | Worker が failed を記録 |
+| Incomplete | 不完全 receipt 発行済み |
+
+単独 Fit は `mailbox/` のない Run の `jobs/` を読む。
+点を描くのは Worker が正常または警告付きで完了したパラメータのみ。
+`mailbox/v*.json` の fit_id と結果ハッシュが一致したときに適用先を表示する。
+Run、版、snapshot、receipt、結果の識別情報に矛盾があれば Fit 表示を停止して
+再取得する。ポーリング間隔より短い中間状態は見えない場合がある。
+
+### Chrome 検証
+
+Step 1 の 7,200 TF Run と、3 本単位の失敗試験用 Run を使う。
+第 3 引数は新規出力先。Chrome と Playwright の準備は上記と同じ。
+
+```sh
+NODE_PATH="$PWD/external/dashboard-test/node_modules" \
+  node validation/check_fit_dashboard.cjs result/w4 result/multi2/workers-1 result/fit-web
+```
+
+4 件の完全 Batch の 32 組の提案値・誤差と 2 件の Incomplete を照合する。
+別の一時ディレクトリで Snapshot を固定し、Worker 状態と適用履歴を順次公開する。
+12 自由度の表示試験で追加する Rx は合成データ。元の Run は変更しない。

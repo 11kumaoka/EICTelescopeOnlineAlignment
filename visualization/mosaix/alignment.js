@@ -11,6 +11,8 @@ function alignmentMoments(row) {
   return {n, mean, sigma: Math.sqrt(variance), error: n > 1 ? Math.sqrt(variance / (n - 1)) : undefined};
 }
 
+const layerColors = ['#007976', '#6551bc', '#c15a14', '#2872c1', '#b33573', '#617c16'];
+
 function alignmentView(meta, enabled) {
   const sheet = element('section', undefined, 'sheet alignment');
   const summary = meta.track_summary ?? {};
@@ -21,7 +23,7 @@ function alignmentView(meta, enabled) {
     return sheet;
   }
 
-  const colors = ['#007976', '#6551bc', '#c15a14', '#2872c1', '#b33573', '#617c16'];
+  const colors = layerColors;
   const mask = meta.active_layer_mask ?? 63;
   const active = layers.filter(i => mask & (1 << i));
   const controls = element('div', undefined, 'align-controls');
@@ -157,7 +159,7 @@ function alignmentView(meta, enabled) {
 }
 
 // Use numeric spacing, and break the line across missing versions or measurements.
-function versionChart(title, lines, last, inspect, counts) {
+function versionChart(title, lines, last, inspect, counts, batchSize) {
   const card = element('div', undefined, 'version-chart');
   card.append(element('strong', title));
   function svg(tag, attrs, text) {
@@ -166,9 +168,11 @@ function versionChart(title, lines, last, inspect, counts) {
     if (text !== undefined) node.textContent = text;
     return node;
   }
-  const graph = svg('svg', {viewBox:'0 0 450 188', role:'img', 'aria-label': title + ' by alignment version'});
+  const axis = batchSize ? 'Batch end · alignment tracks' : 'Alignment version';
+  const tick = v => batchSize ? format((v + 1) * batchSize) : 'v' + v;
+  const graph = svg('svg', {viewBox:'0 0 450 188', role:'img', 'aria-label': title + ' by ' + axis});
   card.append(graph);
-  const x = v => last ? 60 + v / last * 365 : 240;
+  const x = v => last ? (batchSize ? 82 + v / last * 318 : 60 + v / last * 365) : 240;
   let low = 0, high = 0, size = 0;
   for (const line of lines) for (const p of line.points) {
     low = Math.min(low, p.y - (p.error ?? 0));
@@ -187,23 +191,23 @@ function versionChart(title, lines, last, inspect, counts) {
     }
   } else graph.append(svg('text', {x:240, y:85}, 'N/A'));
   if (last !== undefined) {
-    const step = Math.max(1, Math.ceil(last / 7));
+    const step = Math.max(1, Math.ceil(last / (batchSize ? 5 : 7)));
     for (let v = 0; v <= last; v += step) {
       if (v && last - v < step) break;
-      graph.append(svg('text', {x:x(v), y:157}, 'v' + v));
+      graph.append(svg('text', {x:x(v), y:157}, tick(v)));
     }
-    if (last) graph.append(svg('text', {x:x(last), y:157}, 'v' + last));
+    if (last) graph.append(svg('text', {x:x(last), y:157}, tick(last)));
   }
-  graph.append(svg('text', {x:240, y:180}, 'Alignment version'));
+  graph.append(svg('text', {x:240, y:180}, axis));
   for (const {color, label, points} of lines) {
     let prev;
     for (const p of points) {
-      const cx = x(p.v), cy = y(p.y);
-      if (prev && p.v === prev.v + 1)
+      const cx = x(p.v) + (p.offset ?? 0), cy = y(p.y);
+      if (!batchSize && prev && p.v === prev.v + 1)
         graph.append(svg('line', {x1:x(prev.v), y1:y(prev.y), x2:cx, y2:cy, stroke:color, 'stroke-width':1.8}));
-      const point = svg('g', {'data-version':p.v, 'data-series':label});
+      const point = svg('g', {[batchSize ? 'data-batch' : 'data-version']:p.v, 'data-series':label});
       const error = p.error === undefined ? '' : ' ± ' + decimal(p.error);
-      point.append(svg('title', {}, label + ' · v' + p.v + ' · ' + decimal(p.y) + error +
+      point.append(svg('title', {}, label + ' · ' + tick(p.v) + ' · ' + decimal(p.y) + error +
         (p.n === undefined ? '' : ' · n = ' + p.n)));
       if (p.error !== undefined) {
         const top = y(p.y + p.error), bottom = y(p.y - p.error);
