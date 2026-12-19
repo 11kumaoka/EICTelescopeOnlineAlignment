@@ -74,6 +74,8 @@ def sample(root, build, provider, kind, workers, monitor, frames=None, aligned=T
               '-PMosaixMonitoring:snapshotIntervalSeconds=0.15',
               f'-PMosaixMonitoring:snapshotDirectory={snapshots}',
               '-PMosaixMonitoring:trackChi2Max=40', '-PMosaixMonitoring:trackChi2NdfMax=5']
+    if kind == 'etfb':
+        params.append('-PMosaixMonitoring:meanTracksWindow=2')
     for axis in 'XY':
         params += [f'-PMosaixMonitoring:residual{axis}{key}={value}'
                    for key, value in [('Bins', 161), ('Min', -20.125), ('Max', 20.125)]]
@@ -164,7 +166,25 @@ def validate(root, out, workers, result):
     with ROOT.TFile.Open(str(out / 'monitoring.root')) as final, ROOT.TFile.Open(str(directory / meta['file'])) as snap:
         require(json.loads(str(final.Get('track_summary').GetString())) == meta['track_summary'], 'EOS summary')
         require(json.loads(str(snap.Get('snapshot_metadata').GetString())) == meta, 'Snapshot metadata')
-        require(len(meta['entries']) == 35, 'Missing hit or track histograms')
+        counts = {p['tfID']: 0 for p in result[0]}
+        for row in result[2]:
+            counts[row['tfID']] += len(row['resolvedTracks'])
+        window = 2 if root.name == 'etfb' else 100
+        require(meta['mean_tracks_window'] == window, 'Wrong rolling window')
+        values = list(counts.values())
+        for source in (final, snap):
+            hist = source.Get('track_multiplicity')
+            require(hist.GetEntries() == len(counts), 'Missing parents')
+            for n, freq in Counter(values).items():
+                require(hist.GetBinContent(hist.FindBin(n)) == freq, (n, freq))
+            tracks = source.Get('tracks_per_timeframe')
+            mean = source.Get('mean_tracks_per_timeframe')
+            require(tracks.GetN() == mean.GetN() == len(counts), 'Parent series length')
+            for i, (tf, n) in enumerate(counts.items()):
+                trailing = values[max(0, i + 1 - window):i + 1]
+                require(tracks.GetPointX(i) == mean.GetPointX(i) == tf and tracks.GetPointY(i) == n
+                        and isclose(mean.GetPointY(i), sum(trailing) / len(trailing)), (tf, n))
+        require(len(meta['entries']) == 36, 'Missing hit or track histograms')
         for name, entries in meta['entries'].items():
             a, b = final.Get(name), snap.Get(name)
             require(a.GetEntries() == b.GetEntries() == entries, name)
@@ -183,7 +203,7 @@ def validate(root, out, workers, result):
             for i, value in enumerate(histograms[key]):
                 require(value == expected[i], (key, i, value, expected[i]))
     print(f'{root.name} {workers} workers: {len(result[0])} TF, {len(result[1])} events, '
-          f'{int(meta["entries"]["track_chi2"])} resolved tracks, all 35 histograms matched')
+          f'{int(meta["entries"]["track_chi2"])} resolved tracks, 36 histograms and both TF graphs matched')
     return histograms
 
 
@@ -265,7 +285,10 @@ def main():
     ROOT.gROOT.SetBatch(True)
     output = args.output.resolve()
     output.mkdir()
-    cases = [('six', list(simulation()), True), ('etfb', None, True),
+    five = [dict(frame, active_layer_mask=55, hits=[h for h in frame['hits'] if h[0] != 3])
+            for frame in list(simulation())[:8]]
+    five[2]['hits'] = []
+    cases = [('five', five, False), ('six', list(simulation()), True), ('etfb', None, True),
              ('nominal', list(simulation())[:8], False)]
     if args.measured:
         cases.append(('measured', inspect(args.measured.read_bytes())[0], False))
