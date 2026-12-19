@@ -98,6 +98,8 @@ dialog::backdrop {background:#0c2039a6}
 .tracks dl {padding:10px 0}
 .tracks dt {margin-bottom:3px}
 .track-note {font-size:13px;color:var(--muted);line-height:1.5}
+.timeframe-grid {display:grid;gap:10px;grid-template-columns:repeat(3,minmax(0,1fr))}
+@media(max-width:1000px){.timeframe-grid {grid-template-columns:1fr}}
 .residual-grid,.fit-grid {display:grid;gap:10px;grid-template-columns:repeat(6,minmax(0,1fr))}
 .fit-grid {grid-template-columns:repeat(5,minmax(0,1fr))}
 .tracks article {position:relative}

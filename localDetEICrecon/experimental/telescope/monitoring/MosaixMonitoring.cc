@@ -210,6 +210,7 @@ public:
     std::lock_guard lock(data->mutex);
     data->checkMask(mask);
     const auto offset = acquisitionOffset(*tf, header.getRunNumber());
+    data->finishParent(header.getRunNumber(), tf->index);
     auto& totals = data->totals;
     if (!cfg.auditPath.empty()) {
       std::ofstream audit;
@@ -269,7 +270,9 @@ public:
     auto write = [](const TH1& h) {
       if (h.Write() <= 0) throw std::runtime_error("Cannot write MOSAIX monitoring histogram");
     };
+    if (!data->pending.empty()) throw std::runtime_error("Unfinished MOSAIX track parents at EOS");
     visitHistograms(write);
+    if (data->totals.tracks) data->totals.timeframeTracks.write();
     const auto& totals = data->totals;
     if (totals.tracks && TObjString(nlohmann::json(*totals.tracks).dump().c_str()).Write("track_summary") <= 0)
       throw std::runtime_error("Cannot write MOSAIX track summary");
@@ -308,6 +311,7 @@ private:
     if (totals.revision == previous) return copy;
     copy.revision = totals.revision;
     copy.tracks = totals.tracks;
+    copy.timeframeTracks = totals.timeframeTracks;
     copy.captured = std::chrono::system_clock::now();
     copy.timeframes = totals.timeframes;
     copy.activeLayerMask = totals.activeLayerMask;

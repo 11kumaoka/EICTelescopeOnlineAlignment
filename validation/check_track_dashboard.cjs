@@ -40,8 +40,16 @@ async function verify(page, directory, name) {
   const fields = await page.locator('#active .tracks dd').allTextContents();
   assert.deepEqual(fields, measured ? ['13','0','N/A','0','0'] :
     ['192','168',expected.track_chi2_ndf[0],'917','917']);
-  assert.equal(await page.locator('#active article').count(), Object.keys(meta.entries).length);
-  assert.equal(await page.locator('#active .tracks article').count(), 17);
+  const extra = meta.mean_tracks_window ? 3 : 0;
+  assert.equal(await page.locator('#active article').count(), Object.keys(meta.entries).length + (extra ? 2 : 0));
+  if (extra) {
+    for (const key of ['tracks_per_timeframe', 'mean_tracks_per_timeframe']) {
+      const card = page.locator('#active [data-hist="' + key + '"]');
+      assert.equal(await card.locator('.count').textContent(), meta.timeframes + ' entries');
+      assert.match(await card.locator('svg.root_canvas').textContent(), /Parent Timeframe ID/);
+    }
+  }
+  assert.equal(await page.locator('#active .tracks article').count(), 17 + extra);
   for (const [key, count] of Object.entries(meta.entries)) {
     const card = page.locator('#active [data-hist="' + key + '"]');
     const label = await card.locator('.count').textContent();

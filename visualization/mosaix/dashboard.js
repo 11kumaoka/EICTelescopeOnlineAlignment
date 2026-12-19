@@ -107,6 +107,28 @@ function trackStats(meta, specs) {
   return dl;
 }
 
+function timeframeSpecs(meta) {
+  const window = meta.mean_tracks_window;
+  const runs = Object.entries(meta.run_numbers);
+  if (!Number.isSafeInteger(window) || window < 1 ||
+      meta.entries.track_multiplicity !== meta.timeframes ||
+      runs.some(([, n]) => !Number.isSafeInteger(n) || n < 1) ||
+      runs.reduce((sum, [, n]) => sum + n, 0) !== meta.timeframes)
+    throw new Error('Invalid timeframe track totals');
+  const specs = [{name: 'track_multiplicity', title: 'Track Multiplicity', option: 'HIST'}];
+  for (const [run, points] of runs) {
+    const suffix = runs.length > 1 ? '_run' + run : '';
+    const label = suffix ? ' · Run ' + run : '';
+    specs.push({name: 'tracks_per_timeframe' + suffix, title: 'Tracks per Timeframe' + label,
+                option: 'AP', points},
+               {name: 'mean_tracks_per_timeframe' + suffix,
+                title: `Mean Tracks per Timeframe · ${window} TF` + label, option: 'ALP', points});
+  }
+  if (runs.length === 1) [specs[0], specs[1]] = [specs[1], specs[0]];
+  specs[0].startTimeframes = true;
+  return specs;
+}
+
 function decimal(value) {
   return Number.isFinite(value) ? value.toFixed(4) : 'N/A';
 }
@@ -154,7 +176,8 @@ async function load(retry = true) {
       throw new Error('Invalid histogram entries');
     const enabled = Object.hasOwn(meta, 'track_summary') || Object.hasOwn(meta.entries, 'track_chi2');
     const hasWindows = views.windows(meta.reference_layer).some(spec => Object.hasOwn(meta.entries, spec.name));
-    if (Object.keys(meta.entries).length !== (enabled ? 35 : 18) + (hasWindows ? 40 : 0))
+    const timeframePlots = Object.hasOwn(meta, 'mean_tracks_window');
+    if (Object.keys(meta.entries).length !== (enabled ? (timeframePlots ? 36 : 35) : 18) + (hasWindows ? 40 : 0))
       throw new Error('Incomplete histogram set');
     const sheets = [];
     for (const [view, makeSpecs] of Object.entries(views)) {
@@ -176,6 +199,7 @@ async function load(retry = true) {
           sheet.append(element('div', 'Track monitoring disabled in this snapshot.', 'track-note'));
           continue;
         }
+        if (timeframePlots) specs.push(...timeframeSpecs(meta));
         sheet.append(trackStats(meta, specs),
           element('div', 'Cumulative across all runs and alignment versions · Biased residuals in μm · Unbinned statistics', 'track-note'));
         grid = element('div', undefined, 'residual-grid');
@@ -186,8 +210,14 @@ async function load(retry = true) {
           grid = element('div', undefined, 'fit-grid');
           sheet.append(grid);
         }
+        if (spec.startTimeframes) {
+          grid = element('div', undefined, 'timeframe-grid');
+          sheet.append(grid);
+        }
         const hist = await file.readObject(spec.name);
-        if (!hist || (tracks && hist._typename !== 'TH1D') || hist.fName !== spec.name || hist.fEntries !== meta.entries[spec.name])
+        if (!hist || hist.fName !== spec.name || (spec.points
+          ? hist._typename !== 'TGraph' || hist.fNpoints !== spec.points
+          : (tracks && hist._typename !== 'TH1D') || hist.fEntries !== meta.entries[spec.name]))
           throw new Error('Inconsistent histogram ' + spec.name);
         const card = element('article');
         card.dataset.hist = spec.name;
@@ -211,10 +241,15 @@ async function load(retry = true) {
           grid.append(card);
           continue;
         }
-        if (tracks) {
+        if (spec.points) {
+          hist.fMarkerStyle = 20;
+          hist.fMarkerSize = spec.points > 200 ? .35 : .7;
+          hist.fMarkerColor = hist.fLineColor = spec.option === 'AP' ? 30 : 9;
+        } else if (tracks) {
           hist.fFillStyle = 1001;
           hist.fLineColor = spec.residual === 'y' ? 9 : 8;
           hist.fFillColor = spec.residual === 'y' ? 38 : 30;
+          if (spec.name === 'track_multiplicity') hist.fMinimum = 0;
           if (!hist.fEntries) hist.fMaximum = 1;
         }
         if (!tracks && view !== 'quality' && spec.option === 'COLZ' && hist.fEntries) {
@@ -239,7 +274,7 @@ async function load(retry = true) {
         detail.innerHTML = '<svg><use href="#expand"/></svg>';
         detail.onclick = () => expand(hist, spec, meta);
         head.append(element('strong', spec.title),
-          element('span', format(hist.fEntries) + (view === 'hits' ? ' hits' : ' entries'), 'count'), detail);
+          element('span', format(spec.points ?? hist.fEntries) + (view === 'hits' ? ' hits' : ' entries'), 'count'), detail);
         const plot = element('div', undefined, 'plot');
         card.prepend(head);
         if (spec.residual) {
@@ -291,17 +326,30 @@ function draw(node, hist, spec) {
     fOptTitle: 0, fOptStat: 0, fPadTopMargin: quality ? .10 : .06, fPadBottomMargin: quality ? .14 : .17,
     fPadLeftMargin: spec.name === 'layer_quality' ? .32 : .17, fPadRightMargin: .16
   });
-  const compactTrack = spec.option === 'HIST' && node.id !== 'detail';
+  if (spec.points) {
+    // Give JSROOT an explicit frame, including for a singleton or all-zero run.
+    const frame = hist.fHistogram ??= JSROOT.createHistogram('TH1F', 100);
+    frame.fXaxis.fTitle = 'Parent Timeframe ID';
+    frame.fYaxis.fTitle = spec.option === 'AP' ? 'Tracks' : 'Mean tracks';
+    const x = hist.fX, last = spec.points - 1;
+    const margin = Math.max(.5, (x[last] - x[0]) * .02);
+    frame.fXaxis.fXmin = x[0] - margin;
+    frame.fXaxis.fXmax = x[last] + margin;
+    frame.fMaximum = Math.max(1, hist.fY.reduce((a, b) => Math.max(a, b), 0) * 1.1);
+    frame.fMinimum = -.04 * frame.fMaximum;
+  }
+  const compactTrack = (spec.points || spec.option === 'HIST') && node.id !== 'detail';
   if (compactTrack) Object.assign(JSROOT.gStyle, {
     fPadBottomMargin: .24, fPadLeftMargin: .19, fPadRightMargin: .07
   });
   if (!quality) {
     const scale = node.id === 'detail' ? 1.35 : 1;
-    for (const axis of [hist.fXaxis, hist.fYaxis]) {
+    const frame = spec.points ? hist.fHistogram : hist;
+    for (const axis of [frame.fXaxis, frame.fYaxis]) {
       axis.fTitleSize = 11 * scale;
       axis.fLabelSize = 10 * scale;
-      axis.fTitleOffset = compactTrack ? (axis === hist.fYaxis ? 1.85 : 1.25)
-        : (axis === hist.fYaxis ? 2.3 : 1.65);
+      axis.fTitleOffset = compactTrack ? (axis === frame.fYaxis ? 1.85 : 1.25)
+        : (axis === frame.fYaxis ? 2.3 : 1.65);
       axis.fNdivisions = 505;
     }
   } else if (spec.name === 'layer_quality') {
@@ -313,13 +361,13 @@ function draw(node, hist, spec) {
     hist.fFillColor = 38;
     hist.fFillStyle = 1001;
   }
-  return JSROOT.draw(node, hist, spec.option + ' NOSTAT');
+  return JSROOT.draw(node, hist, spec.points ? spec.option : spec.option + ' NOSTAT');
 }
 
 async function expand(hist, spec, meta) {
   if (busy) return;
   clearTimeout(timer);
-  $('dialog strong').textContent = `${spec.name} · Snapshot #${meta.snapshot_id} · ${format(hist.fEntries)} entries`;
+  $('dialog strong').textContent = `${spec.name} · Snapshot #${meta.snapshot_id} · ${format(spec.points ?? hist.fEntries)} entries`;
   dialog.showModal();
   await draw($('#detail'), JSROOT.clone(hist), spec);
 }

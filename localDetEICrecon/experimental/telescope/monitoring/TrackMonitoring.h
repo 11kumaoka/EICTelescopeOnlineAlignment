@@ -3,6 +3,7 @@
 #include "SnapshotWriter.h"
 #include <TH1D.h>
 #include <mutex>
+#include <set>
 
 class JApplication;
 
@@ -15,6 +16,21 @@ struct MonitoringState {
   Snapshot totals;
   std::array<std::unique_ptr<TH1D>, 6> x, y;
   std::unique_ptr<TH1D> chi2, ratio, ndf, measurements, multiplicity;
+
+  struct Pending {
+    std::set<std::uint64_t> children;
+    std::uint64_t tracks = 0;
+  };
+  std::map<std::pair<int, std::uint64_t>, Pending> pending;
+
+  // Called under mutex, after JANA Fold releases the parent (also for zero children).
+  void finishParent(int run, std::uint64_t id) {
+    if (!totals.tracks) return;
+    auto node = pending.extract(std::make_pair(run, id));
+    const auto count = node.empty() ? 0 : node.mapped().tracks;
+    if (!totals.timeframeTracks.runs[run].emplace(id, count).second)
+      throw std::runtime_error("Duplicate MOSAIX parent in track monitoring");
+  }
 
   void checkMask(unsigned mask) {
     if (totals.activeLayerMask && totals.activeLayerMask != mask)
