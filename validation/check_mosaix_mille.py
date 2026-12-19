@@ -36,7 +36,7 @@ def fixture(root, tile, path):
     return shots
 
 
-def replay(root, build, provider, workers, tile, multi, boundary, audit=False, extra=()):
+def replay(root, build, provider, workers, tile, multi, boundary, audit=False, extra=(), podio=False):
     out = root / ('selection' if audit else f'workers-{workers}')
     env = {'LD_LIBRARY_PATH': f'{prefix()}/lib:{build}:{os.getenv("LD_LIBRARY_PATH", "")}',
            'LD_PRELOAD': str(provider)}
@@ -51,6 +51,12 @@ def replay(root, build, provider, workers, tile, multi, boundary, audit=False, e
     else:
         plugins.append('MosaixMille')
         params += [f'-PMosaixMille:output={out}/mille', '-PMosaixMille:diagnostics=1']
+    if podio:
+        from calibration.reconstruction.mosaix import podio_options
+        plugins.extend(['podio', 'MosaixChildAudit'])
+        params.extend(podio_options(out))
+        params.extend([f'-Pmosaix_tracking_audit:output={out}/tracks.jsonl',
+                       f'-Pmosaix_child_audit:output={out}/children.jsonl'])
     if multi:
         params.append('-PMosaixTracking:MosaixAmbiguitySolver:maximumSharedHits=7')
     run(root / 'export', out, build, threads=workers, audit_parent=False,

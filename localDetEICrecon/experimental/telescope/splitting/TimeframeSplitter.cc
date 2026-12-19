@@ -4,6 +4,7 @@
 #include "MosaixTimeframeInfo.h"
 #include "../alignment/AlignmentContextFactory.h"
 
+#include <JANA/JApplication.h>
 #include <JANA/JEvent.h>
 #include <JANA/Utils/JTypeInfo.h>
 #include <nlohmann/json.hpp>
@@ -244,6 +245,11 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
         alignments.front()->sequence != tf->index)
       throw std::runtime_error("MOSAIX parent alignment identity mismatch");
     auto assignment = std::make_unique<Assignment>(*alignments.front());
+    if (auto* app = GetApplication()) {
+      auto* params = app->GetJParameterManager();
+      if (params->Exists("telescope_zmq_source:run_id"))
+        frame->putParameter("MosaixRunID", params->GetParameterValue<std::string>("telescope_zmq_source:run_id"));
+    }
     metadata["alignmentVersion"] = assignment->snapshot->version;
     metadata["inputSequence"] = assignment->sequence;
     child.Insert(assignment.get());
