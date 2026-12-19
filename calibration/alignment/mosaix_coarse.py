@@ -52,6 +52,13 @@ def prepare(folder):
             data[event['tf']] = event
     if set(data) != set(range(manifest['frames'])) or len({e['run'] for e in data.values()}) != 1:
         raise ValueError('Incomplete replay or mixed runs')
+    refs, rows = reference_pairs(data)
+    require_layers(rows)
+    return manifest, refs, rows
+
+
+def reference_pairs(data):
+    """Build correlations from TF-indexed, synchronized parent RecHits."""
     refs = []
     rows = {i: [] for i in range(1, 5)}
     for tf in range(len(data)):
@@ -69,9 +76,13 @@ def prepare(folder):
                         raise ValueError('RecHit outside reference planes')
                     pred = a[1:] + (b[1:]-a[1:])*((x-a[0])/(b[0]-a[0]))
                     out.append((index, (y, z), pred, h['cell']))
-    if any(not r for r in rows.values()):
+    return np.asarray(refs, dtype=np.int64).reshape(-1, 3), {
+        i: Pairs(*map(np.asarray, zip(*r))) for i, r in rows.items() if r}
+
+
+def require_layers(rows):
+    if len(rows) != 4:
         raise ValueError('Missing endpoint references or intermediate layer')
-    return manifest, np.array(refs), {i: Pairs(*map(np.asarray, zip(*r))) for i, r in rows.items()}
 
 
 def peak(residual):

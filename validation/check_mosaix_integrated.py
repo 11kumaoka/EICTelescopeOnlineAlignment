@@ -151,12 +151,12 @@ def compare(folder, sample, current, trial):
     return paired(*results, clean)
 
 
-def fit_batch(folder, batches, seq, key, used):
+def fit_batch(folder, batches, seq, key, used, *, run=44):
     stem = f'v0-batch-{seq}'
     receipt = batches/(stem+'.complete.json')
     m = read(receipt)
     ids = {e['tf_id'] for e in m['events']}
-    if (ids & used or m['run_number'] != 44 or m['identity'] != dict(
+    if (ids & used or m['run_number'] != run or m['identity'] != dict(
             mode='yzrx', base_geometry_sha256=key,
             alignment_config_sha256=digest(CONFIG/'mosaix_yzrx.json'))):
         raise ValueError('Overlapping batches or wrong snapshot')

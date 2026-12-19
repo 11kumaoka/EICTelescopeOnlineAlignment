@@ -14,12 +14,19 @@ def decompose(root):
     inputs = root/'inputs'
     truth = denominator(inputs)
     sim = read(inputs/'simulation_qa.json')['event_details']
+    events = read(root/'standard/Y0/mille/v0-batch-0.complete.json')['events']
+    result = projection(sim, truth, events)
+    print(result)
+    write_json(root/'warning.json', result)
+
+
+def projection(sim, truth, events):
     geo = Geometry()
     scale = np.asarray(geo.config['pixel_pitch_mm'])/np.sqrt(12)
     design = np.array([[1., x] for x in geo.config['layer_x_mm']])
     projector = np.eye(6) - design @ np.linalg.pinv(design)
     contributions = []
-    for event in read(root/'standard/Y0/mille/v0-batch-0.complete.json')['events']:
+    for event in events:
         tf = event['tf_id']
         if tf not in truth:
             continue
@@ -34,9 +41,7 @@ def decompose(root):
         contributions.append([np.sum(transported**2), np.sum(quantized**2),
                               2*np.sum(transported*quantized), np.sum((transported+quantized)**2)])
     terms = np.mean(contributions, axis=0)/8
-    result = dict(n=len(contributions), transport=terms[0], pixel=terms[1], cross=terms[2], total=terms[3])
-    print(result)
-    write_json(root/'warning.json', result)
+    return dict(n=len(contributions), transport=terms[0], pixel=terms[1], cross=terms[2], total=terms[3])
 
 
 if __name__ == '__main__':
