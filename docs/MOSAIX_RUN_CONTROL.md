@@ -1,6 +1,6 @@
-# MOSAIX Run Control — Step 2a
+# MOSAIX Run Control — Step 2b
 
-対象は MXTF ACK v3 入力の EICrecon の Configure、Start、状態参照、外部 EOS 終了と出力検証。既存 SVT の
+対象は MXTF ACK v3 入力の EICrecon の Configure、Start、状態参照、外部 EOS または Operator Stop による終了と出力検証。既存 SVT の
 [Run Control](RUN_CONTROL.md) と API、設定、保存領域を分離する。
 Sender、Builder、Pede、品質評価、Web Server は管理しない。
 
@@ -79,7 +79,7 @@ bash environment/run.sh python3 -B -m unittest -v validation.test_mosaix_run_con
 ```
 
 全体の試験手順は [MOSAIX Testbeam](MOSAIX_TESTBEAM.md) を参照。
-既存 validation discovery に新規試験も含まれる。Operator Stop、Graceful Shutdown、ACK 済み TF の Drain は実装対象外。
+既存 validation discovery に新規試験も含まれる。Stop 用の結合試験は末尾を参照。
 
 ## Start と Status
 
@@ -125,9 +125,9 @@ Receiver を適切なインターフェースに bind する。外部にポー�
 | configured | 設定確定済み、未起動 |
 | starting | 起動権を取得。receiver 記録の存在だけでは受信準備を保証しない |
 | running | プロセス生成後に ready.json の schema、PID、Run ID、番号、endpoint、MXTF、ACK v3 が一致 |
-| verifying | EICrecon が終了コード0で終了し、外部 EOS 記録を確認。別プロセスで ROOT 読み戻し中 |
+| verifying | EICrecon が終了コード0で終了し、入力終了と親 TF の Drain を確認。別プロセスで ROOT 読み戻し中 |
 | completed | TF 識別子、子イベント、PODIO、Monitoring、Alignment の検証に成功 |
-| failed | 実行失敗、受信記録不一致、EOS 不足、出力検証失敗など |
+| failed | 実行失敗、受信記録不一致、終了記録不足、出力検証失敗など |
 | incomplete | Configure 未完了、監督プロセス消失、または受信プロセスを確認できない状態 |
 
 --detach の戻り値は起動受付を示す。Sender は running と identity_verified=true
@@ -191,10 +191,10 @@ Sequence と TF ID の不一致は拒否する。既存の単体 Receiver と SV
 | reconstructed.root | 標準 PODIO を再読込し、MosaixPhysicsEvent の inputSequence、tfID、eventID と Track 数を照合 |
 
 1 Run に 1 Stream、Sequence は 0 から連続し、MXTF の TF ID は Sequence と
-等しい。EOS にある Stream ID を全行で共有し、この制約を検査した上で Sequence
+等しい。boundary.json にある Stream ID を全行で共有し、この制約を検査した上で Sequence
 を一時 DB のキーとする。Stream ID のない下流の記録は同じ Run 内の親に結合する。
 子はさらに eventID を使う。入力の総数だけで合否を決めない。各段階で重複を拒否し、
-EOS Sequence 未満の全 TF を照合する。親ごとに必要な子の数を N とし、
+受理件数未満の全 Sequence を照合する。親ごとに必要な子の数を N とし、
 各子の全段階に 0 から N−1 までの ID が一度ずつ現れることを確認する。
 最後に監視 ROOT、Snapshot、Mille バッチと終了コードを含めて正常終了を判定する。
 
@@ -213,8 +213,8 @@ ACK 検証後に残した *.sender-acks を試験側で全件照合する。
 
 Receiver 内には全履歴を保持せず、監査ログはバッファ付きで出力する。
 終了後の検証は一時 SQLite DB（ページキャッシュ目標 4 MiB）を使用する。
-ディスク使用量は TF と子の数に比例する。正常 EOS 時の監査であり、
-プロセス強制終了や電源断後の永続 Queue・再実行保証、Operator Stop、Drain は対象外。
+ディスク使用量は TF と子の数に比例する。正常 EOS と Operator Stop の両方で検証する。
+プロセス強制終了や電源断後の永続 Queue・再実行保証は対象外。
 
 ```bash
 ctest --test-dir build/step1 -R 'MosaixQueueBoundaryTest|MosaixZmqTransportTest' --output-on-failure
@@ -224,3 +224,81 @@ python3 -B -m unittest -v validation.test_mosaix_tf_audit
 境界試験では実際の REQ/REP と同じ登録・応答処理を使い、登録拒否、登録例外、
 ACK 送信例外、ACK 直後の監査例外を注入する。結合試験には実測の複数子 TF、
 空 TF、ヒットありで子 0 件、DATA なしの外部 EOS を含む。
+
+## Step 2b — Operator Stop
+
+上記の inside 配列を使い、Start と同じ固定 Docker コンテナで実行する。
+Receiver が running になれば TF 到着前でも停止できる。
+
+```bash
+"${inside[@]}" stop result/mosaix-runs "$id" --drain-timeout 120
+"${inside[@]}" status result/mosaix-runs "$id"
+```
+
+Stop は要求を永続化して応答する。終了の成否は status で確認する。
+同じ Run に対する再要求は最初の受付時刻・期限を保持して duplicate=true を返す。
+先に外部 EOS で受付が閉じた場合は accepted=false、input_already_closed を返す。
+Run Control は上流や Pede にコマンドを送らない。
+
+| 順序 | 記録と処理 |
+| --- | --- |
+| 1 | Stop は admission.lock を取得し、実行中の Receiver と監督プロセスの識別情報を検査して stop.json を原子的に公開する |
+| 2 | Receiver は新規 DATA の登録を停止し、boundary.json に受理数、Stream ID、Queue 残数、外部 EOS 受信の有無と終了理由を保存する |
+| 3 | FIFO 内の最後の DATA の後に内部の終了通知を置く。親発行完了時に input_end.json、全親の FinishEvent 後に drained.json を保存する |
+| 4 | JANA は入力終了を受けて自然終了する。SIGINT、SIGTERM、強制終了や擬似 EOS は使用しない |
+| 5 | 標準 Writer や各 Processor の Finish 後に監督プロセスが終了コードと理由を termination.json に保存する |
+| 6 | verification.json に TF・子の突合、PODIO の読み戻し、Monitoring、Alignment、完了範囲を記録する |
+| 7 | state.json を completed または failed に更新する |
+
+### 競合時の規則
+
+受理点は容量制限付き FIFO への DATA 登録成功時。Stop の受付点は stop.json の公開時。
+同じ排他ロックの中で判定するため、受信・復号中の TF でも登録が後なら ACK しない。
+登録が先なら ACK 送信前でも Drain に含める。ACK 送信例外は従来どおり異常終了とする。
+Queue の空き待ち中には受付ロックを保持しない。満杯でも終了通知用の 1 枠を確保できる。
+受信待ちでは既存の受信タイムアウト後、満杯待ちでは最大 20 ms 間隔で要求を確認する。
+継続送信する Sender は未受理の要求でタイムアウトし得る。通信再試行・上流停止は上流の責任。
+
+外部 EOS も同じロック下で境界を確定する。Stop 受付が先で、すでに受信処理中の実 EOS
+もあった場合、終了理由は operator_stop、external_eos_received=true とし eos.json も残す。
+外部 EOS が届かなければ eos.json は作成しない。TF 到着前の Stop は stream_id=null。
+Operator Stop は受理済み範囲が完全でも external_stream_complete=false を維持する。
+外部 EOS が先に境界を確定し、検証に成功した場合のみ外部 Stream 完了とする。
+
+### Drain と出力
+
+実行中の phase は stop_requested、draining、finalizing と進む。短い段階は
+ポーリングの間に完了する場合がある。Drain 期限は Stop の要求記録作成時から
+全親の FinishEvent と入力終了の両方が成立するまで。既定 120 秒、指定範囲は
+0 秒超〜86400 秒。単調時計を使い、終了後の ROOT 読み戻し時間は含めない。
+親の完了通知に加え、終了後の検証で必要な全子イベントが一致した場合にのみ
+accepted_tf_complete=true とする。ACK は引き続き Receiver 側の記録に基づく。
+
+期限超過時は phase=drain_timeout、drain_timed_out=true を保持して監督を継続する。
+コンテナを維持して status、progress.json、eicrecon.log と各終了記録を確認する。
+自動 kill・再起動・Run の再利用は行わない。遅れて終了した場合も出力を検証するが、
+終了コード 0 でも最終状態は failed。プロセスが戻らない場合は監督を続ける。
+
+実行中の Tracking、Alignment 選別、Mille 書き込みは中断しない。完成バッチと残件を
+既存の versioned Mille が確定し、未完成分は incomplete、pede_eligible=false のまま
+保存する。Mille の v0.stats.json の eos は既存 Processor の Finish を示す。
+通信上の EOS の根拠は Receiver の eos.json。Pede や外部の計算プロセスの起動・
+停止・待機は行わない。Run は固定 Geometry v0 で、補正適用 mailbox を開かないため
+終了後に計算結果から Geometry が更新される経路はない。
+
+### Stop 結合試験
+
+固定 Docker 内で BUILD_TESTING=ON のビルドを使用する。テスト専用プラグインは
+通常のビルド対象外。実 Receiver の Queue 登録直後、Queue 取り出し前、実 EOS 受信直後、
+子 Physics Event 処理中に待機させて再現性を確保する。通常プラグインにはこの待機処理を
+コンパイルしない。試験側で独立して MosaixMxtfSender を起動し、送信側 ACK ログも照合する。
+
+```bash
+cmake --build build/step1 -j2
+cmake --build build/step1 --target MosaixStopTestSource -j2
+python3 -B -m validation.check_mosaix_stop result/step2b-new \
+  --simulation result/e2e/small/built/frames.jsonl --measured result/step1a/frames.jsonl
+```
+
+実測は EOS 行なしの JSONL を使用する。意図的に EOS を送らない試験では、外部 Sender の
+入力 EOF または通信タイムアウトによる非ゼロ終了を検証する。これは EICrecon の終了コードと別に扱う。

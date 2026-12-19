@@ -1,4 +1,4 @@
-"""Post-EOS MXTF audit. v3 pins one stream and enforces tfID == sequence."""
+"""Post-drain MXTF audit. v3 pins one stream and enforces tfID == sequence."""
 import json
 import sqlite3
 
@@ -15,11 +15,15 @@ class Audit:
     stages = ("queued", "accepted", "ack", "emitted", "finished", "unfolded", "monitored")
     child_stages = ("children", "tracking", "mille", "podio")
 
-    def __init__(self, eos, number):
-        self.stream = unsigned(eos["stream_id"])
-        self.count = unsigned(eos["eos_sequence"])
-        if self.count != unsigned(eos["data_messages_emitted"]):
-            raise ValueError("Inconsistent EOS")
+    def __init__(self, boundary, number):
+        if "accepted" in boundary:
+            self.count = unsigned(boundary["accepted"])
+        else:
+            self.count = unsigned(boundary["eos_sequence"])
+            if self.count != unsigned(boundary["data_messages_emitted"]):
+                raise ValueError("Inconsistent EOS")
+        stream = boundary["stream_id"]
+        self.stream = None if stream is None and not self.count else unsigned(stream)
         self.number = number
         self.reacks = self.reordered = 0
         self.previous = -1

@@ -227,9 +227,18 @@ def _inspect(run):
         termination = _read(run / "termination.json")
         report = _read(run / "verification.json")
         if (termination.get("run_id") != run.name or termination.get("exit_code") != 0
-                or termination.get("reason") != "external_eos" or report.get("run_id") != run.name
+                or termination.get("reason") not in ("external_eos", "operator_stop")
+                or report.get("run_id") != run.name
                 or report.get("passed") is not True or state.get("exit_code") != 0):
             raise ValueError("Invalid completion evidence")
+        if termination["reason"] == "operator_stop" or "drain_timed_out" in termination:
+            if (state.get("drain_timed_out") is not False or termination["drain_timed_out"]
+                    or report["termination_reason"] != termination["reason"]
+                    or report["external_stream_complete"] != (termination["reason"] == "external_eos")
+                    or not all(report.get(key) is True for key in (
+                        "accepted_tf_complete", "ack_identity_verified", "podio_verified",
+                        "monitoring_verified", "alignment_verified"))):
+                raise ValueError("Inconsistent drain verification")
     return dict(**state, manifest=frozen)
 
 
@@ -383,19 +392,106 @@ def _now():
     return datetime.now(timezone.utc).isoformat()
 
 
+def stop(output_directory, run_id, *, drain_timeout=120.0):
+    """Submit once. Only the supervisor updates state.json."""
+    if not RUN_ID.fullmatch(run_id):
+        raise ValueError("Invalid Run ID")
+    if type(drain_timeout) not in (int, float) or not 0 < drain_timeout <= 86400:
+        raise ValueError("Drain timeout must be in (0, 86400] seconds")
+    root = _path(str(output_directory))
+    run = root / run_id
+    if run.is_symlink():
+        raise ValueError("Invalid Run Directory")
+    with (run / "admission.lock").open("r+") as gate:
+        fcntl.flock(gate, fcntl.LOCK_EX)
+        request = run / "stop.json"
+        if request.exists():
+            return dict(_read(request), duplicate=True)
+        state = status(root, run_id)
+        if (run / "boundary.json").exists():
+            return dict(run_id=run_id, accepted=False, reason="input_already_closed")
+        if state["state"] != "running" or not state.get("identity_verified"):
+            raise ValueError("Stop requires the running receiver in its own container")
+        receipt = dict(run_id=run_id, pid=state["receiver"]["pid"], accepted=True,
+                       requested_at=_now(), drain_timeout_seconds=drain_timeout,
+                       deadline_ns=time.monotonic_ns() + int(drain_timeout * 1e9))
+        _save(request, receipt)
+        return dict(receipt, duplicate=False)
+
+
+def _watch_drain(run, state, child):
+    request = None
+    while True:
+        exited = child.poll() is not None
+        if request is None and (run / "stop.json").exists():
+            request = _read(run / "stop.json")
+            state["stop_requested_at"] = request["requested_at"]
+        if request:
+            phase = "stop_requested"
+            if (run / "boundary.json").exists():
+                phase = "draining"
+            drained = run / "drained.json"
+            if drained.exists():
+                end = _read(drained)["monotonic_ns"]
+                phase = "finalizing"
+            else:
+                end = time.monotonic_ns()
+            if end > request["deadline_ns"]:
+                state["drain_timed_out"] = True
+            if state.get("drain_timed_out"):
+                phase = "drain_timeout"
+            if phase != state.get("phase"):
+                state["phase"] = phase
+                _save(run / "state.json", state)
+        if exited:
+            return
+        time.sleep(.025)
+
+
+def _boundary(run, state):
+    """Validate the local cutoff independently of the optional wire EOS."""
+    boundary = _read(run / "boundary.json")
+    pid = state["receiver"]["pid"]
+    count = boundary["accepted"]
+    _integer(count, 0, 2**64 - 1)
+    if boundary["pid"] != pid or boundary["run_id"] != run.name:
+        raise ValueError("Wrong input boundary identity")
+    stopped = (run / "stop.json").exists()
+    if stopped:
+        request = _read(run / "stop.json")
+        if request["run_id"] != run.name or request["pid"] != pid or request["accepted"] is not True:
+            raise ValueError("Wrong stop request identity")
+    expected = "operator_stop" if stopped else "external_eos"
+    external = boundary["external_eos_received"]
+    if (boundary["reason"] != expected or type(external) is not bool
+            or external != (run / "eos.json").exists() or not (external or stopped)):
+        raise ValueError("Inconsistent termination evidence")
+    if external:
+        eos = _receipt(run, state, "eos")
+        if (count, boundary["stream_id"]) != (eos["eos_sequence"], eos["stream_id"]):
+            raise ValueError("External EOS disagrees with admission boundary")
+    for name, key in (("input_end", "emitted"), ("drained", "finished")):
+        evidence = _read(run / (name + ".json"))
+        if evidence["pid"] != pid or evidence[key] != count:
+            raise ValueError(f"Invalid {name} count or owner")
+    return boundary
+
+
 def _supervise(run, state, manifest, log):
     from calibration.reconstruction.operations import environment
 
     code = None
     reason = "launch_failed"
-    eos = None
+    boundary = None
     detail = None
     try:
         state.update(supervisor=_process(os.getpid()), namespace=_namespace())
         _save(run / "state.json", state)
+        (run / "admission.lock").touch(exist_ok=False)
         runtime = _environment()
         # Runtime instrumentation is independent of the frozen physics settings.
         runtime["audit_parameters"] = {
+            "telescope_zmq_source:mxtf_control": str(run),
             "telescope_zmq_source:mxtf_audit": str(run / "transport.log"),
             "MosaixTimeframeSplitter:parent_audit": str(run / "parents.jsonl"),
             "MosaixMonitoring:audit": str(run / "monitored.txt"),
@@ -427,6 +523,7 @@ def _supervise(run, state, manifest, log):
                             raise ProcessLookupError(child.pid)
                         state.update(state="running", receiver=receiver, ready_at=_now())
                         _save(run / "state.json", state)
+                        _watch_drain(run, state, child)
                         break
                     time.sleep(.05)
             finally:
@@ -436,29 +533,43 @@ def _supervise(run, state, manifest, log):
             raise ValueError(f"EICrecon exit {code}")
         reason = "invalid_ready"
         _receipt(run, state, "ready")
-        reason = "missing_or_invalid_eos"
-        eos = _receipt(run, state, "eos")
-        reason = "external_eos"
+        reason = "invalid_stop_boundary" if (run / "stop.json").exists() else "missing_or_invalid_eos"
+        boundary = _boundary(run, state)
+        reason = boundary["reason"]
     except Exception as exc:
         detail = str(exc)
-    termination = dict(run_id=run.name, exit_code=code, reason=reason, ended_at=_now(), error=detail)
+    termination = dict(run_id=run.name, exit_code=code, reason=reason, ended_at=_now(), error=detail,
+                       operator_stop_requested=(run / "stop.json").exists(),
+                       external_eos_received=(run / "eos.json").exists(),
+                       drain_timed_out=state.get("drain_timed_out", False))
     _save(run / "termination.json", termination)
     state.update(exit_code=code, reason=reason, ended_at=termination["ended_at"])
-    if eos is not None:
-        state.update(state="verifying")
+    state.update(termination_reason=reason, external_eos_received=termination["external_eos_received"],
+                 operator_stop_requested=termination["operator_stop_requested"],
+                 drain_timed_out=termination["drain_timed_out"], external_stream_complete=False)
+    if boundary is not None:
+        state.update(state="verifying", phase="verifying")
         _save(run / "state.json", state)
         # Keep native ROOT failures isolated from the state writer.
         try:
             subprocess.run([sys.executable, "-B", "-m", "calibration.mosaix_run_verify", str(run)],
                            cwd=REPO, stdout=log, stderr=subprocess.STDOUT, check=True)
             report = _read(run / "verification.json")
-            if report.get("run_id") != run.name or report.get("passed") is not True:
+            if report.get("run_id") != run.name:
+                raise ValueError("Wrong verification identity")
+            if state["drain_timed_out"]:
+                state["error"] = "Drain exceeded its deadline; see verification.json for late output checks"
+            elif report.get("passed") is not True:
                 raise ValueError("Output verification failed")
-            state.update(state="completed", phase="verified")
+            else:
+                state.update(state="completed", phase="verified",
+                             external_stream_complete=report["external_stream_complete"])
         except Exception as exc:
             state.update(state="failed", reason="verification_failed", error=str(exc))
     else:
         state.update(state="failed", error=detail)
+    if state["drain_timed_out"]:
+        state.update(state="failed", reason="drain_timeout", phase="drain_timeout")
     _save(run / "state.json", state)
     return state
 
@@ -505,13 +616,17 @@ def main():
     show = commands.add_parser("status")
     launch = commands.add_parser("start")
     launch.add_argument("--detach", action="store_true", help="Only in a persistent container")
-    for command in (show, launch):
+    halt = commands.add_parser("stop")
+    halt.add_argument("--drain-timeout", type=float, default=120.0)
+    for command in (show, launch, halt):
         command.add_argument("output_directory")
         command.add_argument("run_id")
     args = parser.parse_args()
     try:
         if args.command == "configure":
             result = configure(args.config, reprocess_of=args.reprocess_of)
+        elif args.command == "stop":
+            result = stop(args.output_directory, args.run_id, drain_timeout=args.drain_timeout)
         elif args.command == "status":
             result = status(args.output_directory, args.run_id)
         else:

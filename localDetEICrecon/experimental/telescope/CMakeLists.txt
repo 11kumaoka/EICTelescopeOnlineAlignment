@@ -171,6 +171,11 @@ if(TELESCOPE_BUILD_ZMQ_EVENT_SOURCE)
   target_link_libraries(TelescopeZmqEventSourceTest PRIVATE
     TelescopeZmqEventSourceCore)
   if(BUILD_TESTING)
+    add_library(MosaixStopTestSource SHARED EXCLUDE_FROM_ALL
+      streaming/TelescopeStreaming.cc streaming/TelescopeZmqEventSource.cc)
+    set_target_properties(MosaixStopTestSource PROPERTIES PREFIX "")
+    target_compile_definitions(MosaixStopTestSource PRIVATE MOSAIX_STOP_TEST_ONLY=1)
+    target_link_libraries(MosaixStopTestSource PRIVATE TelescopeZmqEventSourceCore)
     add_library(MosaixRollbackTestSource SHARED EXCLUDE_FROM_ALL
       streaming/TelescopeStreaming.cc streaming/TelescopeZmqEventSource.cc)
     set_target_properties(MosaixRollbackTestSource PROPERTIES PREFIX "")

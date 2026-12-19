@@ -5,7 +5,7 @@ from pathlib import Path
 import sys
 
 from calibration.mosaix_tf_audit import Audit
-from calibration.mosaix_run_control import _digest, _inspect, _read, _receipt, _save, PODIO_COLLECTIONS
+from calibration.mosaix_run_control import _digest, _inspect, _read, _boundary, _save, PODIO_COLLECTIONS
 
 
 def require(condition, message):
@@ -95,26 +95,35 @@ def alignment(run, config, events, tracks, audit):
     return dict(selected=selected, complete_batches=full, partial_tracks=tail)
 
 
-def verify(run):
+def verify(run, report):
     state = _inspect(run)
     require(state["state"] == "verifying" and state["exit_code"] == 0, "Run not ready for verification")
-    eos = _receipt(run, state, "eos")
+    boundary = _boundary(run, state)
+    report.update(termination_reason=boundary["reason"],
+                  external_eos_received=boundary["external_eos_received"],
+                  drain_timed_out=state["drain_timed_out"])
     manifest = state["manifest"]
     config = manifest["config"]
-    with closing(Audit(eos, config["run_number"])) as audit:
+    with closing(Audit(boundary, config["run_number"])) as audit:
         audit.load(run)
         events, tracks = podio(run, config["run_number"], audit)
+        report.update(podio_verified=True, events=events, tracks=tracks, timeframes=audit.count)
         monitoring(run, manifest, audit.count, events, tracks)
+        report.update(monitoring_verified=True)
         batches = alignment(run, config, events, tracks, audit)
-        return dict(timeframes=audit.count, events=events, tracks=tracks, **batches,
-                    tf_audit=audit.finish(), ack_identity_verified=True)
+        report.update(alignment_verified=True, **batches)
+        report.update(tf_audit=audit.finish(), ack_identity_verified=True, accepted_tf_complete=True)
+        report["external_stream_complete"] = boundary["reason"] == "external_eos"
+        report["passed"] = not state["drain_timed_out"]
 
 
 if __name__ == "__main__":
     directory = Path(sys.argv[1])
-    report = dict(run_id=directory.name, ack_identity_verified=False, passed=False)
+    report = dict(run_id=directory.name, ack_identity_verified=False, passed=False,
+                  accepted_tf_complete=False, external_stream_complete=False,
+                  podio_verified=False, monitoring_verified=False, alignment_verified=False)
     try:
-        report.update(verify(directory), passed=True)
+        verify(directory, report)
     except Exception as exc:
         report["error"] = str(exc)
         raise
