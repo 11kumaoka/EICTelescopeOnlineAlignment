@@ -1,9 +1,10 @@
-"""Configure and inspect MOSAIX MXTF runs. No process lifecycle operations."""
+"""Configure, supervise and inspect MOSAIX MXTF EICrecon runs."""
 import argparse
 from contextlib import contextmanager
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import io
 import ipaddress
 import json
 import math
@@ -13,7 +14,10 @@ import platform
 import re
 import shutil
 import subprocess
+import socket
+import sys
 import tempfile
+import time
 import uuid
 
 from calibration.reconstruction.mosaix import PODIO_COLLECTIONS
@@ -203,10 +207,13 @@ def _inspect(run):
     if not os.path.lexists(state_file):
         return dict(**identity, state="incomplete")
     state = _read(state_file)
-    _fields(state, "run_id run_number state configured_at manifest_sha256")
+    if state.get("state") == "configured":
+        _fields(state, "run_id run_number state configured_at manifest_sha256")
+    elif state.get("state") not in ("starting", "running", "verifying", "completed", "failed", "incomplete"):
+        raise ValueError("Unknown run state")
     datetime.fromisoformat(state["configured_at"] if isinstance(state["configured_at"], str) else "")
     _integer(state["run_number"])
-    if any(state.get(k) != v for k, v in identity.items()) or state.get("state") != "configured":
+    if any(state.get(k) != v for k, v in identity.items()):
         raise ValueError("Invalid run state")
     manifest = run / "manifest.json"
     frozen = _read(manifest)
@@ -216,6 +223,13 @@ def _inspect(run):
         path = run / name
         if path.is_symlink() or not path.is_file() or _digest(path) != frozen["sha256"][name]:
             raise ValueError(f"Snapshot mismatch: {name}")
+    if state["state"] == "completed":
+        termination = _read(run / "termination.json")
+        report = _read(run / "verification.json")
+        if (termination.get("run_id") != run.name or termination.get("exit_code") != 0
+                or termination.get("reason") != "external_eos" or report.get("run_id") != run.name
+                or report.get("passed") is not True or state.get("exit_code") != 0):
+            raise ValueError("Invalid completion evidence")
     return dict(**state, manifest=frozen)
 
 
@@ -224,7 +238,19 @@ def status(output_directory, run_id):
     if not RUN_ID.fullmatch(run_id):
         raise ValueError("Invalid Run ID")
     with _lock(root, False):
-        return _inspect(root / run_id)
+        run = root / run_id
+        result = _inspect(run)
+        if result["state"] in ("starting", "running", "verifying"):
+            try:
+                with _lock(run, False):
+                    # If the supervisor just finished, read its final publication.
+                    result = _inspect(run)
+                    if result["state"] in ("starting", "running", "verifying"):
+                        result.update(state="incomplete", reason="supervisor_lost")
+            except BlockingIOError:
+                result = _inspect(run)
+                _observe(result)
+        return result
 
 
 def configure(config_file, *, reprocess_of=None):
@@ -245,7 +271,8 @@ def configure(config_file, *, reprocess_of=None):
         if reprocess_of is None:
             if previous:
                 raise FileExistsError(f"Run number {number} already reserved in {root}")
-        elif reprocess_of not in previous or _inspect(root / reprocess_of)["state"] != "configured":
+        elif reprocess_of not in previous or _inspect(root / reprocess_of)["state"] not in (
+                "configured", "completed", "failed"):
             raise ValueError("Expected an existing complete Configure for the same run number")
         run = root / f"run-{number}-{uuid.uuid4().hex}"
         run.mkdir(mode=0o700)
@@ -270,6 +297,198 @@ def configure(config_file, *, reprocess_of=None):
         return _inspect(run)
 
 
+IMAGE = "eicweb/eic_xl@sha256:67c914295a92396040c3051360d70786df9c1ee8458264ad0b83cd1a8ccf3d05"
+PROVIDER = REPO / "result/libalgorithms_tracking.so"
+
+
+def _namespace():
+    return dict(host=socket.gethostname(), pid_namespace=os.readlink("/proc/self/ns/pid"),
+                boot=Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+
+
+def _process(pid):
+    proc = Path("/proc") / str(pid)
+    stat = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    if stat[0] == "Z":
+        raise ProcessLookupError(pid)
+    return dict(pid=pid, start_ticks=int(stat[19]), executable=os.readlink(proc / "exe"),
+                argv_sha256=_digest(proc / "cmdline"))
+
+
+def _observe(state):
+    if state["state"] not in ("starting", "running", "verifying"):
+        return
+    state["identity_verified"] = False
+    if not Path("/proc/self/ns/pid").exists() or state["namespace"] != _namespace():
+        state["observation"] = "different_namespace"
+        return
+    try:
+        # Rosetta exposes a different /proc/self/exe to the process itself.
+        owner = state["supervisor"]
+        if _process(owner["pid"])["start_ticks"] != owner["start_ticks"]:
+            raise ProcessLookupError("supervisor")
+        if state["state"] == "running" and _process(state["receiver"]["pid"]) != state["receiver"]:
+            raise ProcessLookupError("receiver")
+        state["identity_verified"] = True
+    except OSError:
+        state["observation"] = "process_unavailable"
+        if state["state"] == "running":
+            state.update(state="incomplete", reason="receiver_not_confirmed")
+
+
+def _preflight(run, saved):
+    if saved["state"] != "configured":
+        raise ValueError("Only a configured run can start")
+    m = saved["manifest"]
+    c = m["config"]
+    if (_validate(c) != run.parent or c["run_number"] != saved["run_number"]
+            or m["schema"] != 1 or m["parameters"] != _parameters(c, run)
+            or m["resource"] != "mosaix-mxtf-ack:" + c["endpoint"]
+            or m["expected_active_layer_mask"] != sum(1 << i for i in c["active_layers"])
+            or m["artifacts"] != ARTIFACTS):
+        raise ValueError("Inconsistent frozen parameters")
+    xml = io.BytesIO()
+    Geometry(_read(run / "geometry.json"), pose=c["geometry"]["pose"]).compact(
+        acts_metadata=True).write(xml, encoding="utf-8", xml_declaration=True)
+    if xml.getvalue() != (run / "geometry.xml").read_bytes():
+        raise ValueError("Geometry XML differs from frozen model")
+    if {p.name for p in run.iterdir()} != {
+            "manifest.json", "geometry.json", "geometry.xml", "environment.json", "state.json"}:
+        raise FileExistsError("Run contains existing outputs or an earlier start attempt")
+    original = _read(run / "environment.json")
+    if (os.getenv("TESTBENCH_IMAGE") != IMAGE or original["image"] != IMAGE
+            or not Path("/.dockerenv").exists() or platform.machine() != "x86_64"):
+        raise ValueError("Use the pinned EIC Docker environment for configure and start")
+    if not PROVIDER.is_file() or original["provider_sha256"] != _digest(PROVIDER):
+        raise ValueError("Missing or changed aligned geometry provider")
+
+
+def _receipt(run, state, kind):
+    receipt = _read(run / (kind + ".json"))
+    endpoint = state["endpoint"].replace("tcp://*:", "tcp://0.0.0.0:")
+    expected = dict(schema=f"telescope-zmq-source-{kind}-v1", protocol="ack-v3",
+                    flatbuffer_identifier="MXTF", payload_encoding="mxtf-flatbuffers",
+                    pid=state["receiver"]["pid"], run_id=run.name, bound_endpoint=endpoint)
+    if kind == "ready":
+        expected["run_number"] = state["run_number"]
+    else:
+        _integer(receipt["eos_sequence"], 0, 2**64 - 1)
+        expected["data_messages_emitted"] = receipt["eos_sequence"]
+    if any(receipt.get(k) != v for k, v in expected.items()):
+        raise ValueError(f"Invalid {kind} receipt")
+    return receipt
+
+
+def _now():
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _supervise(run, state, manifest, log):
+    from calibration.reconstruction.operations import environment
+
+    code = None
+    reason = "launch_failed"
+    eos = None
+    detail = None
+    try:
+        state.update(supervisor=_process(os.getpid()), namespace=_namespace())
+        _save(run / "state.json", state)
+        runtime = _environment()
+        _save(run / "runtime.json", runtime)
+        env = environment(REPO / "build/step1")
+        env["LD_PRELOAD"] = str(PROVIDER)
+        if not runtime["eicrecon"] or runtime["eicrecon"] != _read(run / "environment.json")["eicrecon"]:
+            raise ValueError("EICrecon executable missing or changed")
+        cmd = [runtime["eicrecon"], *(f"-P{k}={v}" for k, v in manifest["parameters"].items()),
+               manifest["resource"]]
+        with subprocess.Popen(cmd, env=env, cwd=run, stdin=subprocess.DEVNULL,
+                              stdout=log, stderr=subprocess.STDOUT) as child:
+            try:
+                state["receiver"] = _process(child.pid)
+                _save(run / "state.json", state)
+                while child.poll() is None:
+                    if (run / "ready.json").exists():
+                        try:
+                            _receipt(run, state, "ready")
+                        except (ValueError, OSError, KeyError) as exc:
+                            state.update(state="failed", reason="invalid_ready", error=str(exc))
+                            _save(run / "state.json", state)
+                            reason = "invalid_ready"
+                            raise
+                        receiver = _process(child.pid)
+                        if receiver["start_ticks"] != state["receiver"]["start_ticks"]:
+                            raise ProcessLookupError(child.pid)
+                        state.update(state="running", receiver=receiver, ready_at=_now())
+                        _save(run / "state.json", state)
+                        break
+                    time.sleep(.05)
+            finally:
+                code = child.wait()
+        if code:
+            reason = "eicrecon_failed" if "ready_at" in state else "startup_failed"
+            raise ValueError(f"EICrecon exit {code}")
+        reason = "invalid_ready"
+        _receipt(run, state, "ready")
+        reason = "missing_or_invalid_eos"
+        eos = _receipt(run, state, "eos")
+        reason = "external_eos"
+    except Exception as exc:
+        detail = str(exc)
+    termination = dict(run_id=run.name, exit_code=code, reason=reason, ended_at=_now(), error=detail)
+    _save(run / "termination.json", termination)
+    state.update(exit_code=code, reason=reason, ended_at=termination["ended_at"])
+    if eos is not None:
+        state.update(state="verifying")
+        _save(run / "state.json", state)
+        # Keep native ROOT failures isolated from the state writer.
+        try:
+            subprocess.run([sys.executable, "-B", "-m", "calibration.mosaix_run_verify", str(run)],
+                           cwd=REPO, stdout=log, stderr=subprocess.STDOUT, check=True)
+            report = _read(run / "verification.json")
+            if report.get("run_id") != run.name or report.get("passed") is not True:
+                raise ValueError("Output verification failed")
+            state.update(state="completed", phase="verified")
+        except Exception as exc:
+            state.update(state="failed", reason="verification_failed", error=str(exc))
+    else:
+        state.update(state="failed", error=detail)
+    _save(run / "state.json", state)
+    return state
+
+
+def start(output_directory, run_id, *, detach=False):
+    root = _path(str(output_directory))
+    if not RUN_ID.fullmatch(run_id):
+        raise ValueError("Invalid Run ID")
+    if detach and os.getpid() == 1:
+        raise ValueError("--detach needs a persistent container. Use foreground start as PID 1")
+    run = root / run_id
+    with _lock(run, True):
+        with _lock(root, True):
+            state = _inspect(run)
+            _preflight(run, state)
+            manifest = state.pop("manifest")
+            state.update(state="starting", started_at=_now(), endpoint=manifest["config"]["endpoint"],
+                         namespace=_namespace(), supervisor=_process(os.getpid()))
+            log = (run / "eicrecon.log").open("xb")
+            _save(run / "state.json", state)
+        with log:
+            if detach:
+                if os.fork():
+                    # The child publishes its own process identity after setsid.
+                    return {k: v for k, v in state.items() if k != "supervisor"}
+                os.setsid()
+                with open(os.devnull, "rb") as null:
+                    os.dup2(null.fileno(), 0)
+                for fd in (1, 2):
+                    os.dup2(log.fileno(), fd)
+                try:
+                    _supervise(run, state, manifest, log)
+                finally:
+                    os._exit(0)
+            return _supervise(run, state, manifest, log)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -277,15 +496,24 @@ def main():
     create.add_argument("config")
     create.add_argument("--reprocess-of")
     show = commands.add_parser("status")
-    show.add_argument("output_directory")
-    show.add_argument("run_id")
+    launch = commands.add_parser("start")
+    launch.add_argument("--detach", action="store_true", help="Only in a persistent container")
+    for command in (show, launch):
+        command.add_argument("output_directory")
+        command.add_argument("run_id")
     args = parser.parse_args()
     try:
-        result = (configure(args.config, reprocess_of=args.reprocess_of)
-                  if args.command == "configure" else status(args.output_directory, args.run_id))
-    except (ValueError, OSError, OverflowError) as exc:
+        if args.command == "configure":
+            result = configure(args.config, reprocess_of=args.reprocess_of)
+        elif args.command == "status":
+            result = status(args.output_directory, args.run_id)
+        else:
+            result = start(args.output_directory, args.run_id, detach=args.detach)
+    except (ValueError, OSError, OverflowError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))
+    if args.command == "start" and result["state"] == "failed":
+        sys.exit(1)
 
 
 if __name__ == "__main__":

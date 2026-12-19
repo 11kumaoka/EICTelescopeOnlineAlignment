@@ -1,6 +1,6 @@
-# MOSAIX Run Control — Step 1b
+# MOSAIX Run Control — Step 1c
 
-対象は MXTF ACK v3 入力の EICrecon の Configure と状態参照。既存 SVT の
+対象は MXTF ACK v3 入力の EICrecon の Configure、Start、状態参照、外部 EOS 終了と出力検証。既存 SVT の
 [Run Control](RUN_CONTROL.md) と API、設定、保存領域を分離する。
 Sender、Builder、Pede、品質評価、Web Server は管理しない。
 
@@ -34,8 +34,8 @@ BlockingIOError、書き込み失敗は OSError として扱う。競合後は�
 | run_number | telescope_zmq_source:run_number → EventHeader。運用上 1〜2147483647 の整数 |
 | 自動生成 run_id | telescope_zmq_source:run_id。受信記録、Snapshot、ディレクトリ名に共通 |
 | geometry.config / pose | geometry.mosaix の JSON と姿勢名。ACTS メタデータ付き XML を生成し dd4hep:xml_files に固定。任意の外部 XML は受け付けない |
-| endpoint | mosaix-mxtf-ack: に続く TCP bind アドレス。IPv4 または * と 1〜65535。ポートの空きや接続性は未確認 |
-| active_layers | MXTF activeLayerMask の期待値をビット和で保存。0〜5 の異なる 3〜6 層。受信側に上書き用の JANA 設定はない。照合は後続 Step |
+| endpoint | mosaix-mxtf-ack: に続く TCP bind アドレス。IPv4 または * と 1〜65535。ポート競合は実際の bind 時に検出 |
+| active_layers | MXTF activeLayerMask の期待値をビット和で保存。0〜5 の異なる 3〜6 層。受信側に上書き用の JANA 設定はない。受信後に Monitoring ROOT で照合 |
 | workers | nthreads。運用範囲 1〜256 |
 | clustering | MosaixSplitting:MosaixHitReconstruction:enableClustering |
 | unfolder | mosaix_split_timeframes=1。MosaixTimeframeSplitter:min_track_hits は 3〜有効層数、search_window_range は非負 |
@@ -56,14 +56,14 @@ JSON 経由の桁落ちを避けるため境界値は十進文字列。運転中
 
 同一の実体ディレクトリ内に run-番号- で始まる予約があれば通常の Configure を拒否する。
 別ルートや退避・削除済みの履歴は対象外。同じ番号の再処理には同じルート内の
-検証可能な configured Run ID が必要。元 ID を reprocess_of に記録する。
+検証可能な configured / completed / failed Run ID が必要。元 ID を reprocess_of に記録する。
 Run ID は run-番号-UUIDv4（ハイフンなし）。同一ルート内は排他的 mkdir で衝突時も
 上書きを防止する。独立したルート間の一意性は UUID に依存する。
 
 - manifest.json は確定設定、解決済み JANA 設定、入力 resource、期待マスク、成果物の相対パス、入力 SHA-256 を保持する。
-- geometry.json と geometry.xml は入力と解決結果。environment.json は Configure 時点の Git HEAD、制御コードと provider の SHA-256、Docker イメージ、Python、OS、EICrecon パス、Mille prefix を記録する。実行時の確認は後続 Step。
+- geometry.json と geometry.xml は入力と解決結果。environment.json は Configure 時点の Git HEAD、制御コードと provider の SHA-256、Docker イメージ、Python、OS、EICrecon パス、Mille prefix を記録する。Start 時に runtime.json も記録し、固定イメージ・provider・実行パスを照合する。
 - state.json は Run ID、番号、UTC 日時、状態、manifest の SHA-256 を保持する。確定済み Run の編集 API は設けない。
-- eicrecon.log、ready/progress/eos.json、children.jsonl、tracks.jsonl、標準10コレクションの reconstructed.root、monitoring.root、snapshots/、mille/、termination.json、verification.json は保存先のみ予約する。プラグインが新規作成する出力は事前に作成しない。
+- eicrecon.log、ready/progress/eos.json、children.jsonl、tracks.jsonl、標準10コレクションの reconstructed.root、monitoring.root、snapshots/、mille/、termination.json、verification.json はConfigure 時は保存先のみ予約し、Start 以降に生成する。プラグインが新規作成する出力は事前に作成しない。
 
 ローカル POSIX ファイルシステム上で保存ルートの flock を使用し、Configure は排他、
 status は共有とする。JSON は同じディレクトリ内の一時ファイルを fsync 後に
@@ -79,5 +79,79 @@ bash environment/run.sh python3 -B -m unittest -v validation.test_mosaix_run_con
 ```
 
 全体の試験手順は [MOSAIX Testbeam](MOSAIX_TESTBEAM.md) を参照。
-既存 validation discovery に新規試験も含まれる。Start、Stop、Graceful Shutdown、
-ACK 済み TF の Drain は実装対象外。
+既存 validation discovery に新規試験も含まれる。Operator Stop、Graceful Shutdown、ACK 済み TF の Drain は実装対象外。
+
+## Start と Status
+
+[ビルド手順](MOSAIX_TESTBEAM.md) の build/step1、result/libalgorithms_tracking.so、
+external/current を使用する。Step 1b の固定 Docker で Configure した Run も、
+同じマウント・provider と整合する場合はそのまま起動できる。Start は入力設定や
+外部 Geometry の編集を取り込まない。保存した Geometry JSON から XML を再生成して
+照合し、全 JANA パラメータ、入力 resource、マスク、出力先を再計算する。
+イベント分割・Tracking・Mille を必須にしており、最小ヒット数が Active Layers
+を超える場合や対応パラメータの不一致は拒否する。4層では6層の採用条件を緩和しない。
+
+通常は前述のホスト側 rc 配列を使い、次のコマンドで終了確認まで待機する。
+
+```bash
+"${rc[@]}" start result/mosaix-runs "$id"
+```
+
+複数の CLI を同じコンテナで使う場合は、別端末で次のようにコンテナを維持する。
+表示された hostname が通常の Docker の短いコンテナ ID。起動時は
+TESTBENCH_CONTAINER、TESTBENCH_IMAGE、TESTBENCH_PLATFORM を unset し、
+MILLEPEDE_PREFIX=/work/external/current を export しておく。
+
+```bash
+bash environment/run.sh bash -ec 'hostname; exec sleep infinity'
+```
+
+操作端末で cid に表示された ID、id に Configure で取得した Run ID を設定する。
+次の配列は Docker 内のログイン環境で CLI を呼び出す。終了検証が完了するまで
+コンテナを維持する。短命な docker run --rm では --detach を使用しない。
+
+```bash
+inside=(docker exec "$cid" bash -lc 'cd /work && exec python3 -B -m calibration.mosaix_run_control "$@"' rc)
+"${inside[@]}" start result/mosaix-runs "$id" --detach
+"${inside[@]}" status result/mosaix-runs "$id"
+```
+
+外部 Sender は独立に起動する。設定例の 127.0.0.1 は同一ネットワーク名前空間専用。
+別コンテナの Sender にはプライベートネットワーク上の到達可能なアドレスを用い、
+Receiver を適切なインターフェースに bind する。外部にポートを公開しない。
+
+| 状態 | 意味 |
+| --- | --- |
+| configured | 設定確定済み、未起動 |
+| starting | 起動権を取得。receiver 記録の存在だけでは受信準備を保証しない |
+| running | プロセス生成後に ready.json の schema、PID、Run ID、番号、endpoint、MXTF、ACK v3 が一致 |
+| verifying | EICrecon が終了コード0で終了し、外部 EOS 記録を確認。別プロセスで ROOT 読み戻し中 |
+| completed | PODIO、Monitoring、Alignment の検証に成功 |
+| failed | 実行失敗、受信記録不一致、EOS 不足、出力検証失敗など |
+| incomplete | Configure 未完了、監督プロセス消失、または受信プロセスを確認できない状態 |
+
+--detach の戻り値は起動受付を示す。Sender は running と identity_verified=true
+を確認してから送信する。Status は Run ごとの flock、hostname、Linux の boot ID、
+PID namespace、プロセス開始 tick、Receiver の実行ファイルとコマンドラインの
+ハッシュを使う。別 namespace では保存状態と identity_verified=false を返す。
+PID だけを使った操作や、無通信時間による異常判定はしない。監督プロセス消失時は
+状態ファイルを上書きせず incomplete を報告する。再起動は同一 Run に対して行わない。
+
+termination.json は終了コードと終了理由、verification.json は読み戻したイベント数、
+トラック数、Mille の採用数・完全バッチ数・残数を記録する。外部 EOS は既存の
+Receiver が発行した eos.json を照合する。ACK 識別子ごとの突合は未実施で、
+ack_identity_verified=false として区別する。未完成 Mille バッチは採用済みの
+残りとして保存し、完全バッチとは区別する。Pede によるフィットや Geometry の
+自動切替は行わない。
+
+## 外部 Sender を使う結合試験
+
+```bash
+bash environment/run.sh python3 -B -m validation.check_mosaix_run_control \
+  result/step1c-new --simulation result/e2e/small/built/frames.jsonl \
+  --measured result/step1a/frames.jsonl
+```
+
+出力先は新規ディレクトリを指定する。Simulation は EOS 行付き、実測は TF のみの
+JSONL を使う。テストドライバが別プロセスの既存 MosaixMxtfSender に入力を渡す。
+Run Control 自身には送信機能を持たせない。
