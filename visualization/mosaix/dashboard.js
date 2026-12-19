@@ -7,8 +7,12 @@ const plots = $('#plots');
 const notice = $('#notice');
 const dialog = $('dialog');
 const views = {
-  correlations: ref => ['x', 'y'].flatMap(axis => layers.filter(i => i !== ref).map(i => ({
-    name: `corr_${axis}_ref${ref}_l${i}`, title: `L${ref} × L${i}`, layer: i, axis, option: 'COLZ'
+  correlations: (ref, tag = '') => ['x', 'y'].flatMap(axis => layers.filter(i => i !== ref).map(i => ({
+    name: `corr_${axis}${tag}_ref${ref}_l${i}`, title: `L${ref} × L${i}`, layer: i, axis, option: 'COLZ'
+  }))),
+  windows: ref => ['window', 'time'].flatMap(kind => layers.filter(i => i !== ref).map(i => ({
+    name: `delta_${kind}_ref${ref}_l${i}`, title: `L${i} − L${ref}`, layer: i,
+    option: kind === 'time' ? 'COLZ' : 'HIST'
   }))),
   hits: () => layers.map(i => ({name: `hit_xy_l${i}`, title: `Layer ${i}`, layer: i, option: 'COLZ'})),
   quality: () => [
@@ -148,13 +152,23 @@ async function load(retry = true) {
     const fields = summary(meta);
     if (Object.values(meta.entries).some(value => !Number.isSafeInteger(value) || value < 0))
       throw new Error('Invalid histogram entries');
-    const enabled = Object.hasOwn(meta, 'track_summary') || Object.keys(meta.entries).length === 35;
-    if (Object.keys(meta.entries).length !== (enabled ? 35 : 18))
+    const enabled = Object.hasOwn(meta, 'track_summary') || Object.hasOwn(meta.entries, 'track_chi2');
+    const hasWindows = views.windows(meta.reference_layer).some(spec => Object.hasOwn(meta.entries, spec.name));
+    if (Object.keys(meta.entries).length !== (enabled ? 35 : 18) + (hasWindows ? 40 : 0))
       throw new Error('Incomplete histogram set');
+    const sheets = [];
     for (const [view, makeSpecs] of Object.entries(views)) {
+      if (view === 'windows' && !hasWindows) continue;
+      if (view === 'correlations' && hasWindows) {
+        sheets.push([view, makeSpecs(meta.reference_layer), 'overlap']);
+        for (const radius of [0, 1, 2])
+          sheets.push([view, makeSpecs(meta.reference_layer, '_w' + radius), radius]);
+      } else sheets.push([view, makeSpecs(meta.reference_layer)]);
+    }
+    for (const [view, specs, radius] of sheets) {
       const sheet = element('section', undefined, 'sheet ' + view);
+      if (radius !== undefined) sheet.dataset.radius = radius;
       stage.append(sheet);
-      const specs = makeSpecs(meta.reference_layer);
       const tracks = view === 'tracks';
       let grid = sheet;
       if (tracks) {
@@ -203,7 +217,7 @@ async function load(retry = true) {
           hist.fFillColor = spec.residual === 'y' ? 38 : 30;
           if (!hist.fEntries) hist.fMaximum = 1;
         }
-        if (!tracks && view !== 'quality' && hist.fEntries) {
+        if (!tracks && view !== 'quality' && spec.option === 'COLZ' && hist.fEntries) {
           // Show singleton bins alongside hot pixels without clipping the peak.
           const peak = hist.fArray.reduce((a, b) => Math.max(a, b), 0);
           if (peak >= 10) {
@@ -249,6 +263,10 @@ async function load(retry = true) {
     $('#timestamp').title = acquired.toLocaleString();
     $('#file').textContent = caption;
     if (old) dispose(old);
+    $('#window-control').hidden = !hasWindows;
+    $('[data-tab=windows]').hidden = !hasWindows;
+    if (!hasWindows && plots.dataset.view === 'windows') $('[data-tab=correlations]').click();
+    selectRadius();
     return meta;
   } catch (error) {
     dispose(stage);
@@ -314,6 +332,7 @@ async function refresh() {
   $('#refresh').disabled = true;
   try {
     current = await load();
+    await updateSubTF(current);
     notice.hidden = !!current;
     notice.className = '';
     notice.textContent = current ? '' : 'Waiting for the first snapshot…';
@@ -332,6 +351,12 @@ async function refresh() {
 $('#close').onclick = () => dialog.close();
 dialog.onclose = () => { JSROOT.cleanup($('#detail')); schedule(); };
 $('#interval').onchange = schedule;
+function selectRadius() {
+  plots.querySelectorAll('#active [data-radius]').forEach(sheet => {
+    sheet.hidden = sheet.dataset.radius !== $('#radius').value;
+  });
+}
+$('#radius').onchange = selectRadius;
 $('#refresh').onclick = refresh;
 $('#toggle').onclick = () => {
   paused = !paused;

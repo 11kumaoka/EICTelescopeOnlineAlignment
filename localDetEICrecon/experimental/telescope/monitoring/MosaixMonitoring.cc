@@ -74,6 +74,7 @@ std::optional<Interval> window(const Info& tf, const Info::Hit& hit) {
 struct Hit {
   double x, y;
   std::optional<Interval> time;
+  std::optional<std::uint64_t> relative;
 };
 
 template <class Hist, class... Args>
@@ -194,11 +195,16 @@ public:
       const auto point = hit.getPosition();
       if (!std::isfinite(point.y) || !std::isfinite(point.z))
         throw std::runtime_error("MOSAIX RecHit has a non-finite transverse position");
-      hits[tf->hits[id.index].layer].push_back({point.y, point.z, windows[id.index]});
+      const auto& meta = tf->hits[id.index];
+      hits[meta.layer].push_back({point.y, point.z, windows[id.index],
+          meta.nominal ? std::optional{meta.nominal->relativeWindow} : std::nullopt});
     }
 
     std::lock_guard lock(data->mutex);
     data->checkMask(mask);
+    const auto now = std::chrono::steady_clock::now();
+    if (!origin) origin = now;
+    const double elapsed = std::chrono::duration<double>(now - *origin).count();
     auto& totals = data->totals;
     if (!cfg.auditPath.empty()) {
       std::ofstream audit;
@@ -226,7 +232,10 @@ public:
         if (counts[layer][category])
           layerQuality->Fill(layer + .5, category + .5, counts[layer][category]);
       for (const auto& hit : hits[layer]) maps[layer]->Fill(hit.x, hit.y);
-      if (layer != cfg.reference) correlate(layer, hits[cfg.reference], hits[layer]);
+      if (layer == cfg.reference) continue;
+      correlate(layer, hits[cfg.reference], hits[layer]);
+      if (tf->timeBasis != Info::TimeBasis::BoardTicks)
+        correlateWindows(layer, hits[cfg.reference], hits[layer], elapsed);
     }
     if (statistics) statistics->change(header.getRunNumber(), [&](auto& run) {
       ++run.processed;
@@ -275,6 +284,14 @@ private:
     for (unsigned layer = 0; layer < layers; ++layer) {
       visit(*maps[layer]);
       if (layer != cfg.reference) { visit(*xx[layer]); visit(*yy[layer]); }
+      const auto& plots = windowsByLayer[layer];
+      if (!plots.delta) continue;
+      visit(*plots.delta);
+      visit(*plots.trend);
+      for (unsigned radius = 0; radius <= 2; ++radius) {
+        visit(*plots.x[radius]);
+        visit(*plots.y[radius]);
+      }
     }
   }
 
@@ -298,6 +315,53 @@ private:
       copy.histograms.push_back(std::move(clone));
     });
     return copy;
+  }
+
+  struct WindowPlots {
+    std::array<std::unique_ptr<TH2D>, 3> x, y;
+    std::unique_ptr<TH1D> delta;
+    std::unique_ptr<TH2D> trend;
+  };
+  std::array<WindowPlots, layers> windowsByLayer;
+  std::optional<std::chrono::steady_clock::time_point> origin;
+
+  void correlateWindows(unsigned layer, const std::vector<Hit>& reference,
+                        const std::vector<Hit>& other, double elapsed) {
+    auto& plots = windowsByLayer[layer];
+    if (!plots.delta) {
+      const auto suffix = "_ref" + std::to_string(cfg.reference) + "_l" + std::to_string(layer);
+      plots.delta = histogram<TH1D>(("delta_window" + suffix).c_str(),
+          "All TF pairs;Target - reference [windows];Hit pairs", 65, -32.5, 32.5);
+      plots.trend = histogram<TH2D>(("delta_time" + suffix).c_str(),
+          "All TF pairs;Monitor elapsed [s];Target - reference [windows]", 120, 0., 60., 65, -32.5, 32.5);
+      plots.trend->SetCanExtend(TH1::kXaxis);
+      for (unsigned radius = 0; radius <= 2; ++radius) {
+        const auto tag = "_w" + std::to_string(radius) + suffix;
+        plots.x[radius] = histogram<TH2D>(("corr_x" + tag).c_str(),
+            "Window correlation;Reference X [mm];Layer X [mm]",
+            cfg.xBins, cfg.xMin, cfg.xMax, cfg.xBins, cfg.xMin, cfg.xMax);
+        plots.y[radius] = histogram<TH2D>(("corr_y" + tag).c_str(),
+            "Window correlation;Reference Y [mm];Layer Y [mm]",
+            cfg.yBins, cfg.yMin, cfg.yMax, cfg.yBins, cfg.yMin, cfg.yMax);
+      }
+    }
+    // Relative IDs already span Window16 wrap. TF boundaries are not cyclic.
+    // Subtract before conversion to preserve small differences above 2^53.
+    for (const auto& ref : reference) {
+      if (!ref.relative) continue;
+      for (const auto& target : other) {
+        if (!target.relative) continue;
+        const auto a = *ref.relative, b = *target.relative;
+        const auto distance = b >= a ? b - a : a - b;
+        const double delta = (b >= a ? 1. : -1.) * distance;
+        plots.delta->Fill(delta);
+        plots.trend->Fill(elapsed, delta);
+        for (auto radius = distance; radius <= 2; ++radius) {
+          plots.x[radius]->Fill(ref.x, target.x);
+          plots.y[radius]->Fill(ref.y, target.y);
+        }
+      }
+    }
   }
 
   void correlate(unsigned layer, const std::vector<Hit>& reference, const std::vector<Hit>& other) {

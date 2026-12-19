@@ -108,6 +108,10 @@ the `MosaixMonitoring:` prefix.
 
 ## Histograms and timing
 
+See [Window Correlation Monitoring](MOSAIX_WINDOW_MONITORING.md) for the
+±0/1/2 selector, signed window differences, timing basis and replay results.
+Nominal inputs add 40 plots to the original 18 (35 with tracks).
+
 - `hit_xy_l0` through `hit_xy_l5` include all reconstructed parent hits.
 - `corr_x_ref0_l1` and its counterparts contain one entry per pair whose
   half-open windows overlap within the same parent. The horizontal coordinate
@@ -119,7 +123,7 @@ the `MosaixMonitoring:` prefix.
   retain their own windows. Nominal windows use their rational start and
   duration. Board-time windows use their two rational endpoints in the common
   board clock. Late hits, unresolved times and incomplete board windows are
-  counted and excluded from correlations.
+  counted and excluded from the original overlap correlations.
 - `timeframes` counts all parents, empty parents, incomplete parents and
   parents with unknown coverage. `layer_quality` distinguishes no raw hits
   from reported layer coverage issues, and counts late, incomplete-window
@@ -251,7 +255,7 @@ to enable snapshots. The same parameters work with ETFB and MXTF.
 | `snapshotRetentionSeconds` | 60 | Positive grace period after a snapshot is superseded |
 
 Use a directory on a filesystem supporting hard links and atomic rename.
-The writer clones the 18 detached histograms and copies counters under the
+The writer clones the detached histograms and copies counters under the
 fill mutex at a TF boundary. Serialization, close, publication and cleanup
 run outside that mutex. There is no request queue. A slow write delays the
 next capture. Unchanged counts skip publication. At EOS the processor wakes
@@ -370,7 +374,7 @@ uploads or remote resources are enabled.
 The browser fetches an uncached index and downloads each new ROOT file
 in a single GET. JSROOT reads the complete ArrayBuffer locally. This
 avoids range requests racing retention. The client checks the embedded
-metadata and each histogram's entries, then swaps all 18 or 35 staged plots and
+metadata and each histogram's entries, then swaps all staged plots and
 the header together. It schedules the next poll after completion. A
 missing ROOT file triggers one immediate index retry. Errors leave the
 previous display intact. New histogram views can be registered in
@@ -630,10 +634,10 @@ Histogram と統計は Snapshot 内の全 Run・全 Alignment version の累積�
 Track のみが対象。ヒストグラムの範囲外も含めるため、通常の ROOT の
 GetMean、GetStdDev と異なる場合がある。表示は小数 4 桁。
 
-- Hit のみの 18 Histogram では Track monitoring disabled と表示する。
+- Hit のみの 18 または 58 Histogram では Track monitoring disabled と表示する。
 - Track 有効時は 0 Track の PhysicsEvent も数える。未使用層は Inactive、
   使用層で測定点がない場合は No residuals、計算できない平均・標準偏差は N/A。
-- 35 個の名前と Entries、ROOT 内のメタデータと latest.json、Track 集計件数を
+- 35 または 75 個の名前と Entries、ROOT 内のメタデータと latest.json、Track 集計件数を
   確認後に全タブを切り替える。失敗時は最後の成功画面を保持する。
 
 ### Chrome での再検証

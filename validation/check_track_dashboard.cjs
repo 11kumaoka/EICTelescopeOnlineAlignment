@@ -40,7 +40,7 @@ async function verify(page, directory, name) {
   const fields = await page.locator('#active .tracks dd').allTextContents();
   assert.deepEqual(fields, measured ? ['13','0','N/A','0','0'] :
     ['192','168',expected.track_chi2_ndf[0],'917','917']);
-  assert.equal(await page.locator('#active article').count(), 35);
+  assert.equal(await page.locator('#active article').count(), Object.keys(meta.entries).length);
   assert.equal(await page.locator('#active .tracks article').count(), 17);
   for (const [key, count] of Object.entries(meta.entries)) {
     const card = page.locator('#active [data-hist="' + key + '"]');
@@ -58,7 +58,7 @@ async function verify(page, directory, name) {
   }
   await page.mouse.move(0, 0);
   await snap(page, name);
-  console.log(name, 'all 35 counts and unbinned statistics verified', fields);
+  console.log(name, 'all counts and unbinned statistics verified', fields);
 }
 
 async function replay(browser) {
