@@ -28,10 +28,13 @@ class Audit:
         self.reacks = self.reordered = 0
         self.previous = -1
         self.errors = []
+        self.invalid_children = set()
         self.db = sqlite3.connect("")
         self.db.executescript("""
             PRAGMA cache_size=-4096;
             PRAGMA journal_mode=OFF;
+            CREATE TABLE physics(seq INTEGER, idx INTEGER, event INTEGER UNIQUE,
+                                 child_pos INTEGER, track_pos INTEGER, PRIMARY KEY(seq,idx)) WITHOUT ROWID;
             CREATE TABLE tf(seq INTEGER PRIMARY KEY, mask INTEGER DEFAULT 0, expected INTEGER);
             CREATE TABLE child(seq INTEGER, idx INTEGER, mask INTEGER DEFAULT 0,
                                tracks INTEGER, selected INTEGER, PRIMARY KEY(seq,idx)) WITHOUT ROWID;
@@ -98,11 +101,16 @@ class Audit:
                 OR selected=excluded.selected)
         """, (seq, idx, bit, tracks, selected))
         if not change.rowcount:
+            self.invalid_children.add(stage)
             self.problem(f"duplicate or inconsistent {stage} {(self.stream, seq, tf, idx)}")
 
     def check_run(self, number):
         if unsigned(number) != self.number:
             raise ValueError("Wrong run number in audit")
+
+    def check_version(self, version):
+        if unsigned(version) != 0:
+            raise ValueError(f"Unexpected Geometry version {version}")
 
     def load(self, run):
         with (run / "transport.log").open() as lines:
@@ -111,30 +119,79 @@ class Audit:
             with (run / "parents.jsonl").open() as lines:
                 for row in map(json.loads, lines):
                     self.check_run(row["run"])
+                    self.check_version(row["alignmentVersion"])
                     self.parent("unfolded", row["inputSequence"], row["tfID"], row["children"])
         if self.count or (run / "monitored.txt").exists():
             with (run / "monitored.txt").open() as lines:
                 for line in lines:
                     number, tf, version = map(int, line.split())
                     self.check_run(number)
+                    self.check_version(version)
                     self.parent("monitored", tf, tf)
-        with (run / "children.jsonl").open() as lines:
-            for row in map(json.loads, lines):
+        # Keep offsets instead of retaining all fitted states in memory.
+        with (run / "children.jsonl").open("rb") as lines:
+            while True:
+                pos = lines.tell()
+                line = lines.readline()
+                if not line:
+                    break
+                row = json.loads(line)
                 self.check_run(row["run"])
+                self.check_version(row["alignmentVersion"])
                 self.child("children", row["inputSequence"], row["tfID"], row["eventID"])
-        with (run / "tracks.jsonl").open() as lines:
-            for row in map(json.loads, lines):
+                self.db.execute("INSERT INTO physics VALUES(?,?,?,?,NULL)",
+                                (row["tfID"], row["eventID"], unsigned(row["physicsEventNumber"]), pos))
+        self.events, last = self.db.execute("SELECT count(*), max(event) FROM physics").fetchone()
+        if self.events and last != self.events - 1:
+            raise ValueError("Gap in physicsEventNumber")
+        with (run / "tracks.jsonl").open("rb") as lines:
+            while True:
+                pos = lines.tell()
+                line = lines.readline()
+                if not line:
+                    break
+                row = json.loads(line)
+                selected = [track for track, decision in zip(row["resolvedTracks"],
+                            row["alignmentDecisions"], strict=True) if decision == "accepted"]
+                if selected != row["alignmentTracks"]:
+                    raise ValueError("Resolved and selected tracks disagree")
                 self.child("tracking", row["tfID"], row["tfID"], row["eventID"],
-                           len(row["resolvedTracks"]), len(row["alignmentTracks"]))
+                           len(row["resolvedTracks"]), len(selected))
+                self.db.execute("UPDATE physics SET track_pos=? WHERE seq=? AND idx=?",
+                                (pos, row["tfID"], row["eventID"]))
 
-    def finish(self):
+    def references(self, meta, children, tracks):
+        self.check_run(meta["run"])
+        self.check_version(meta["alignmentVersion"])
+        self.identity(meta["inputSequence"], meta["tfID"])
+        key = (meta["tfID"], unsigned(meta["eventID"]), unsigned(meta["physicsEventNumber"]))
+        offsets = self.db.execute("SELECT child_pos, track_pos FROM physics WHERE seq=? AND idx=? AND event=?",
+                                  key).fetchone()
+        if not offsets or None in offsets:
+            raise ValueError(f"Missing child or tracking audit for {key}")
+        children.seek(offsets[0])
+        tracks.seek(offsets[1])
+        return json.loads(children.readline()), json.loads(tracks.readline())
+
+    def totals(self):
+        return self.db.execute("SELECT coalesce(sum(tracks),0), coalesce(sum(selected),0) FROM child").fetchone()
+
+    def check_output(self, stage):
+        bit = 1 << self.child_stages.index(stage)
+        count = self.db.execute("SELECT count(*) FROM child WHERE mask & ?", (bit,)).fetchone()[0]
+        if count != self.events or stage in self.invalid_children:
+            raise ValueError(f"Inconsistent {stage} child identities or track counts")
+
+    def finish(self, *, outputs=True):
         # Every child key is unique. Exactly N distinct indices in [0,N)
         # proves complete coverage, even for parents with no children.
         expected = empty = 0
+        required = self.child_stages if outputs else ("children", "tracking")
+        child_mask = sum(1 << self.child_stages.index(stage) for stage in required)
         rows = self.db.execute("""
-            SELECT tf.seq, tf.mask, expected, count(idx), max(idx), sum(child.mask != ?)
+            SELECT tf.seq, tf.mask, expected, count(idx), max(idx), sum((child.mask & ?) != ?)
             FROM tf LEFT JOIN child USING(seq) GROUP BY tf.seq ORDER BY tf.seq
-        """, ((1 << len(self.child_stages)) - 1,))
+        """, (child_mask, child_mask))
         for seq, mask, n, children, last, bad in rows:
             if seq != expected:
                 self.problem(f"missing TF {(self.stream, expected, expected)}")

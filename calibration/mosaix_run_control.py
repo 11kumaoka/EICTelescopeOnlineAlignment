@@ -156,7 +156,11 @@ def _parameters(c, run):
 
 
 def _digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def _environment():
@@ -345,13 +349,16 @@ def _observe(state):
             state.update(state="incomplete", reason="receiver_not_confirmed")
 
 
-def _preflight(run, saved):
-    if saved["state"] != "configured":
-        raise ValueError("Only a configured run can start")
+def _validate_frozen(run, saved, *, replay=False):
     m = saved["manifest"]
     c = m["config"]
-    if (_validate(c) != run.parent or c["run_number"] != saved["run_number"]
-            or m["schema"] != 1 or m["parameters"] != _parameters(c, run)
+    declared = _validate(c) / run.name
+    params = _parameters(c, declared)
+    if replay and (run / "barrier.ready").is_file():
+        # Archived integration-test runs use the instrumented source.
+        params["plugins"] = params["plugins"].replace("TelescopeStreaming", "MosaixStopTestSource")
+    if ((not replay and declared != run) or c["run_number"] != saved["run_number"]
+            or m["schema"] != 1 or m["parameters"] != params
             or m["resource"] != "mosaix-mxtf-ack:" + c["endpoint"]
             or m["expected_active_layer_mask"] != sum(1 << i for i in c["active_layers"])
             or m["artifacts"] != ARTIFACTS):
@@ -361,6 +368,12 @@ def _preflight(run, saved):
         acts_metadata=True).write(xml, encoding="utf-8", xml_declaration=True)
     if xml.getvalue() != (run / "geometry.xml").read_bytes():
         raise ValueError("Geometry XML differs from frozen model")
+
+
+def _preflight(run, saved):
+    if saved["state"] != "configured":
+        raise ValueError("Only a configured run can start")
+    _validate_frozen(run, saved)
     if {p.name for p in run.iterdir()} != {
             "manifest.json", "geometry.json", "geometry.xml", "environment.json", "state.json"}:
         raise FileExistsError("Run contains existing outputs or an earlier start attempt")
@@ -552,9 +565,8 @@ def _supervise(run, state, manifest, log):
         _save(run / "state.json", state)
         # Keep native ROOT failures isolated from the state writer.
         try:
-            subprocess.run([sys.executable, "-B", "-m", "calibration.mosaix_run_verify", str(run)],
-                           cwd=REPO, stdout=log, stderr=subprocess.STDOUT, check=True)
-            report = _read(run / "verification.json")
+            report = _run_verifier(run, automatic=True, log=log)
+            _save(run / "verification.json", report)
             if report.get("run_id") != run.name:
                 raise ValueError("Wrong verification identity")
             if state["drain_timed_out"]:
@@ -607,6 +619,41 @@ def start(output_directory, run_id, *, detach=False):
             return _supervise(run, state, manifest, log)
 
 
+def _run_verifier(run, *, automatic=False, log=subprocess.DEVNULL):
+    # Keep native ROOT failures and diagnostics away from the CLI JSON stream.
+    with tempfile.TemporaryFile() as output:
+        proc = subprocess.run([sys.executable, "-B", "-m", "calibration.mosaix_run_verify",
+                               str(run), str(output.fileno()), "auto" if automatic else "recheck"],
+                              cwd=REPO, pass_fds=(output.fileno(),), stdout=log, stderr=subprocess.STDOUT)
+        if proc.returncode:
+            return dict(run_id=run.name, passed=False, data_verified=False,
+                        error=f"Verifier process exited with {proc.returncode}")
+        output.seek(0)
+        return json.load(output)
+
+
+def verify(output_directory, run_id):
+    """Recheck a closed run without writing anywhere in its directory."""
+    root = _path(str(output_directory))
+    run = root / run_id
+    if not RUN_ID.fullmatch(run_id) or run.is_symlink() or not run.is_dir():
+        raise ValueError("Invalid Run Directory")
+    with _lock(run, False):
+        state = _read(run / "state.json")
+        if state["state"] not in ("completed", "failed"):
+            raise ValueError("Verify requires a terminal state")
+        report = _run_verifier(run)
+        history = root / "rechecks"
+        history.mkdir(exist_ok=True)
+        if history.is_symlink():
+            raise ValueError("Unsafe recheck directory")
+        path = history / (run_id + "-" + uuid.uuid4().hex + ".json")
+        report.update(original_state=state["state"], original_reason=state.get("reason"),
+                      verified_at=_now(), report_path=str(path))
+        _save(path, report)
+        return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -618,13 +665,15 @@ def main():
     launch.add_argument("--detach", action="store_true", help="Only in a persistent container")
     halt = commands.add_parser("stop")
     halt.add_argument("--drain-timeout", type=float, default=120.0)
-    for command in (show, launch, halt):
+    for command in (show, launch, halt, commands.add_parser("verify")):
         command.add_argument("output_directory")
         command.add_argument("run_id")
     args = parser.parse_args()
     try:
         if args.command == "configure":
             result = configure(args.config, reprocess_of=args.reprocess_of)
+        elif args.command == "verify":
+            result = verify(args.output_directory, args.run_id)
         elif args.command == "stop":
             result = stop(args.output_directory, args.run_id, drain_timeout=args.drain_timeout)
         elif args.command == "status":
@@ -634,7 +683,8 @@ def main():
     except (ValueError, OSError, OverflowError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))
-    if args.command == "start" and result["state"] == "failed":
+    if ((args.command == "start" and result["state"] == "failed")
+            or (args.command == "verify" and not result["passed"])):
         sys.exit(1)
 
 

@@ -11,6 +11,7 @@ import time
 
 import ROOT
 
+from calibration.reconstruction.mosaix_snapshot import compare_snapshot
 from geometry.mosaix import Geometry
 from geometry.mosaix.cellid import decode
 from validation.check_mosaix_children import write_fixture, verify_tracking
@@ -162,15 +163,7 @@ def validate(root, out, workers, result):
     require(meta['timeframes'] == len(result[0]), meta['file'])
     histograms = {}
     with ROOT.TFile.Open(str(out / 'monitoring.root')) as final, ROOT.TFile.Open(str(directory / meta['file'])) as snap:
-        require(json.loads(str(final.Get('track_summary').GetString())) == meta['track_summary'], 'EOS summary')
-        require(json.loads(str(snap.Get('snapshot_metadata').GetString())) == meta, 'Snapshot metadata')
-        require(len(meta['entries']) == 35, 'Missing hit or track histograms')
-        for name, entries in meta['entries'].items():
-            a, b = final.Get(name), snap.Get(name)
-            require(a.GetEntries() == b.GetEntries() == entries, name)
-            bins = tuple(memoryview(a.GetArray())[:a.GetNcells()])
-            require(bins == tuple(memoryview(b.GetArray())[:b.GetNcells()]), name)
-            histograms[name] = bins
+        histograms = {name: tuple(bins) for name, bins in compare_snapshot(final, snap, meta)}
         for key in ('track_chi2', 'track_chi2_ndf', 'track_ndf', 'track_measurements', 'tracks_per_event',
                     *(f'residual_{a}_l{i}' for a in 'xy' for i in range(6))):
             hist = final.Get(key)

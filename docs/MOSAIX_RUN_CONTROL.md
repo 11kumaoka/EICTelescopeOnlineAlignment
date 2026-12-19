@@ -1,4 +1,4 @@
-# MOSAIX Run Control — Step 2b
+# MOSAIX Run Control — Step 2c
 
 対象は MXTF ACK v3 入力の EICrecon の Configure、Start、状態参照、外部 EOS または Operator Stop による終了と出力検証。既存 SVT の
 [Run Control](RUN_CONTROL.md) と API、設定、保存領域を分離する。
@@ -206,7 +206,7 @@ monitoring.root の検証は常に実施する。
 verification.json の tf_audit に各段階の照合件数、子 0 件の TF 数、再 ACK 回数、
 完了順が直前より小さくなった回数を記録する。ack_identity_verified と
 receiver_ack_verified は Receiver 側の確認。Sender 側の受信は Run Control からは
-観測できないため sender_ack_verified=false とする。結合試験では独立の Sender が
+観測できないため tf_audit.sender_ack_verified=false とする。結合試験では独立の Sender が
 ACK 検証後に残した *.sender-acks を試験側で全件照合する。
 
 ### 適用範囲と試験
@@ -302,3 +302,65 @@ python3 -B -m validation.check_mosaix_stop result/step2b-new \
 
 実測は EOS 行なしの JSONL を使用する。意図的に EOS を送らない試験では、外部 Sender の
 入力 EOF または通信タイムアウトによる非ゼロ終了を検証する。これは EICrecon の終了コードと別に扱う。
+
+## Step 2c — 終了済み Run の Verify
+
+固定 EIC Docker 内で、終了時と同じ検証処理を新しいプロセスで実行する。
+冒頭で定義した rc と、終了済み Run の id を用いる。
+
+```bash
+"${rc[@]}" verify result/mosaix-runs "$id"
+```
+
+Python では `calibration.mosaix_run_control.verify(output_directory, run_id)` が
+JSON と同じ辞書を返す。Run Directory を共有ロックし、completed と failed のみを受け付ける。
+Supervisor がロック中の場合や incomplete、verifying を含む未確定状態では実行を拒否する。
+元の state.json、termination.json、verification.json、設定、監査ログ、成果物は読み取り専用。
+再検証ごとに出力先直下の `rechecks/<Run ID>-<UUID>.json` に保存する。
+このため出力先の履歴領域には書き込み権限が必要。Run Directory の複製を検証する場合も
+Run ID を保持する。manifest の絶対パスは設定照合に使い、ファイルは指定した Run 内から読む。
+
+| 結果 | 意味 |
+| --- | --- |
+| original_state / original_reason | 保存された最終状態と理由。再検証による変更なし |
+| exit_code / process_succeeded | EICrecon の終了コードと 0 終了の確認 |
+| termination_reason / external_eos_received | 受付終了の理由と実 EOS の観測。Stop と EOS の競合時には両方を記録 |
+| drain_timed_out | Drain の期限超過。Step 2a の外部 EOS はこの機構がなく null |
+| accepted_tf_complete / ack_identity_verified | 受理した全 TF と子の処理記録、Receiver の ACK 記録を識別子単位で照合 |
+| sender_ack_verified | Sender の受信は観測できず null。既存 tf_audit 内の false は未確認を示す |
+| external_stream_complete | 外部 EOS が終了理由で、受付境界と処理監査が一致した場合のみ true |
+| podio_verified / monitoring_verified / alignment_verified | 各保存先の読み戻し。errors に検出箇所を記録 |
+| files_verified / data_verified | 出力間の照合まで完了し、監査も含めた検証に成功したか |
+| passed | 元の Run の成功と再検証成功をともに要求。Drain タイムアウト後の data_verified=true でも false |
+
+CLI は passed=true で 0、検証不合格で 1、引数不正・実行拒否・履歴保存不可で 2 を返す。
+前提の記録が欠ける場合は error を確認する。未到達の検査は成功と判定しない。
+Step 2a は eos.json を境界に使う。識別子監査導入前の Run は完全性を証明できない。
+
+### 照合内容と限界
+
+* manifest と凍結ファイルの SHA-256、設定から再生成した JANA パラメータと Geometry XML、
+  Run Number、ready、受付終了、Drain、終了理由の整合を確認する。現行の固定 Geometry は v0。
+* SQLite の一時索引に子と Tracking ログの位置を記録し、Worker の出力順に依存せず照合する。
+  TF 内の子 ID と Run 内の physicsEventNumber の両方で欠損と重複を検出する。
+  標準 PODIO の EventHeader、メタデータ、Hit、Seed、Trajectory、Resolved Track の値と参照を突合する。
+* Monitoring の TF・Event・Track 数、最終 Snapshot の Run、層、Version、各ヒストグラムの
+  エントリ数とビンを照合する。TF がない場合と Snapshot 無効時は最終 Snapshot を要求しない。
+* 選択された Alignment Track から journal、Batch 内のレコード番号と受領記録をたどり、
+  完成・未完成それぞれのバイナリの SHA-256、デコード件数、適格性、Geometry と Fit の識別情報を検証する。
+  Pede の再計算や物理精度の判定は行わない。記録一式の同時改ざんを証明する外部署名機構はない。
+
+### 再現試験と今後の統合時の確認
+
+空の出力先で Step 1c と Step 2b の結合試験を全ケース実施した後、次を実行する。
+破損試験は一時領域の複製だけを変更し、各 Verify 前後で Run 内のファイルの SHA-256 と更新時刻を比較する。
+
+```bash
+bash environment/run.sh python3 -B -m unittest -v validation.test_mosaix_verify
+bash environment/run.sh python3 -B -m validation.check_mosaix_verify result/step2c/external result/step2c/stop
+```
+
+将来の Rotation、Coarse Alignment 統合時は Version 遷移前後の親子割当、回転・並進を含む
+Geometry と Batch、ラベル、未完成 Batch の分離、旧 v0 Run の再検証を試験する。
+Monitoring 改善時は旧・新 Snapshot の項目とビンの対応、Unfolder 改善時は子 0 件・複数件、
+順序逆転、Event ID の連続性、Worker 数による差の有無を再確認する。
