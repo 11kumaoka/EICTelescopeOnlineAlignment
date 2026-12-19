@@ -5,6 +5,8 @@ import json
 import math
 import re
 
+from .alignment_chi2 import audit_for
+
 
 def require(condition):
     if not condition:
@@ -100,6 +102,7 @@ def run_data(root):
     jobs = box/'jobs' if box.exists() else root/'jobs'
     require(not directory.is_symlink() and not box.is_symlink())
     history, applied, groups = {}, {}, {}
+    batches = []
     identity = None
 
     def identify(doc):
@@ -140,6 +143,8 @@ def run_data(root):
         rows = group(v, m['batch_size'], m['snapshot_sha256'])
         require(n not in rows)
         rows[n] = batch(m, jobs/stem, applied.get(m['fit_id']))
+        if m['pede_eligible']:
+            batches.append((path, m['receipt_sha256'], rows[n]))
     # A standalone worker has no mailbox. Before the first sealed batch,
     # the source ready file supplies the run ID for the collecting row.
     if not identity and stats and (root/'ready.json').exists():
@@ -160,6 +165,12 @@ def run_data(root):
                            count=s['batch_tracks'], status='collecting', estimates=[], output=None)
     if not groups:
         return None
+    if batches:
+        try:
+            audit_for(root).match(root, batches)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            # Older runs may lack the track audit. Keep fit results usable.
+            pass
     surfaces = read(directory/'surfaces.json')
     fixed = sorted({p['layer'] for p in surfaces if not p['labels']})
     ids = set()

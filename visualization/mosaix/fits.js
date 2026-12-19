@@ -5,6 +5,49 @@ const fitLabels = {
   fitted_with_warnings: 'Fitted with warnings', failed: 'Failed', incomplete: 'Incomplete'
 };
 
+// Keep a single track-set axis across geometry changes, even when the
+// detail table is filtered to one version. Failed or missing fits leave gaps.
+function chi2History(run, choose) {
+  const section = element('div', undefined, 'chi2-history');
+  const means = [], sums = [], sets = [], segments = [];
+  let unavailable = 0;
+  for (const group of run.versions) {
+    const rows = group.rows.filter(r => r.count === group.size && r.status !== 'collecting');
+    if (!rows.length) continue;
+    segments.push({start:sets.length, end:sets.length + rows.length - 1, version:group.version});
+    let sum = 0, n = 0, missing = false;
+    for (const row of rows) {
+      const index = sets.length;
+      sets.push({group, row});
+      if (!['fitted', 'fitted_with_warnings'].includes(row.status)) continue;
+      if (!Number.isFinite(row.chi2_sum)) {
+        missing = true;
+        ++unavailable;
+        continue;
+      }
+      sum += row.chi2_sum;
+      n += row.count;
+      sums.push({v:index, y:row.chi2_sum, n:row.count, breakBefore:row === rows[0],
+        color:layerColors[group.version % layerColors.length],
+        label:'Geometry v' + group.version + ' · batch ' + row.sequence +
+          ' · mean χ² ' + decimal(row.chi2_sum / row.count) + ' · Σχ²'});
+    }
+    if (n && !missing) means.push({v:group.version, y:sum / n, n});
+  }
+  const caption = element('div', undefined, 'track-note');
+  caption.textContent = 'ACTS χ² · Fitted sets only · Iteration 0 = initial geometry · Dashed lines mark geometry changes';
+  if (unavailable) caption.textContent += ' · Missing track data for ' + format(unavailable) + ' fitted sets';
+  if (!sets.length) caption.textContent += ' · Waiting for a complete set';
+  section.append(caption);
+  const line = (label, points) => [{label, points, color:'#007976'}];
+  section.append(versionChart('Mean χ² per track', line('Mean χ²', means), run.versions.at(-1).version,
+    v => choose(v), {xLabel:'Alignment iteration', xTick:String, focus:true}));
+  section.append(versionChart('Total χ² per track set', line('Σχ²', sums), sets.length ? sets.length - 1 : undefined,
+    i => choose(sets[i].group.version, sets[i].row.id),
+    {xLabel:'Alignment track set', xTick:i => format(i + 1), segments, focus:true}));
+  return section;
+}
+
 function startFits() {
   const panel = $('#fits');
   let data;
@@ -48,7 +91,14 @@ function startFits() {
     const detail = element('div', undefined, 'align-detail fit-detail');
     const bottom = element('div', undefined, 'fit-bottom');
     bottom.append(list, detail);
-    panel.replaceChildren(controls, charts, bottom);
+    const history = chi2History(run, (v, id) => {
+      version = v;
+      batch = id;
+      render();
+      const chosen = panel.querySelector('tr[aria-selected=true]');
+      if (chosen) chosen.closest('.fit-list').scrollTop = Math.max(0, chosen.offsetTop - 40);
+    });
+    panel.replaceChildren(controls, history, charts, bottom);
     if (!selected) {
       list.append(element('p', 'No batches in this geometry version.', 'track-note'));
       return;
@@ -96,6 +146,9 @@ function startFits() {
     const heading = element('div', undefined, 'align-heading');
     heading.append(element('strong', 'v' + group.version + ' · ' + format(end(selected)) + ' tracks'),
       element('code', selected.id));
+    if (selected.estimates.length && Number.isFinite(selected.chi2_sum))
+      heading.append(element('span', 'Σχ² ' + decimal(selected.chi2_sum) +
+        ' · Mean χ² ' + decimal(selected.chi2_sum / selected.count)));
     detail.append(heading);
     const params = table(detail, ['Layer', ...Array.from(columns, ([p, unit]) => p + ' (' + unit + ')')]);
     for (const i of layers) {
