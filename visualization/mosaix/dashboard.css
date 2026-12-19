@@ -21,6 +21,9 @@ i {border-radius:100%;width:8px;height:8px;background:#45dec2;box-shadow:0 0 0 4
 .paused i {background:#ffbe59}
 #refresh {color:#082f38;background:#52e0cc;border-color:#52e0cc}
 #refresh:hover {background:#86eddb}
+#map-range:not([hidden]) {display:flex;flex-wrap:wrap;align-items:center;gap:10px;justify-content:space-between;background:#def6f1;color:#105650;border-left:4px solid var(--teal);padding:9px 14px;margin:12px 0;font-variant-numeric:tabular-nums}
+#cumulative {color:white;background:#086962;border-radius:6px;padding:7px 12px}
+#cumulative:hover {background:#054b46}
 main {padding:20px var(--pad) 12px}
 dl {display:flex;align-items:stretch;background:white;border:1px solid var(--border);border-radius:10px;padding:16px 0;font-variant-numeric:tabular-nums}
 dl div {flex:auto;padding:1px clamp(12px,1.55vw,30px);min-width:0;overflow-wrap:anywhere}

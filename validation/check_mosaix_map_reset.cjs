@@ -1,0 +1,79 @@
+// Usage: node validation/check_mosaix_map_reset.cjs SNAPSHOTS [SCREENSHOT.png]
+// Uses two saved ROOT snapshots without modifying their published index.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const {spawn} = require('node:child_process');
+const {once} = require('node:events');
+const {chromium} = require('playwright');
+
+async function main() {
+  const [directory, screenshot] = process.argv.slice(2);
+  const files = fs.readdirSync(directory).filter(f => /^snapshot_\d+\.root$/.test(f)).sort();
+  assert(files.length >= 2);
+  const server = spawn('python3', ['-Bu', 'visualization/mosaix/server.py', '--port', '0',
+    '--snapshots', directory], {stdio:['ignore','pipe','inherit']});
+  let browser;
+  try {
+    const [line] = await Promise.race([once(server.stdout,'data'),once(server,'exit').then(() => {
+      throw Error('Server did not start');
+    })]);
+    browser = await chromium.launch({channel:'chrome'});
+    const page = await browser.newPage({viewport:{width:1600,height:1000}});
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    let index;
+    await page.route('**/latest.json', route => route.fulfill(index ? {json:index} : {status:404}));
+    await page.goto(line.toString().trim());
+    await page.click('#toggle');
+    const [first,last] = await page.evaluate(async names => Promise.all(names.map(async name => {
+      const file = await JSROOT.openFile(await (await fetch('/'+name)).arrayBuffer());
+      return JSON.parse((await file.readObject('snapshot_metadata')).fString);
+    })), [files[0],files.at(-1)]);
+    assert(last.timeframes > first.timeframes, 'Need snapshots with different TF counts');
+    const click = async selector => {
+      await page.click(selector);
+      await page.waitForSelector('#refresh:enabled');
+      assert(await page.isHidden('#notice'), await page.textContent('#notice'));
+    };
+    async function verify(start) {
+      const counts = await page.locator('#active article[data-hist]').evaluateAll(nodes =>
+        Object.fromEntries(nodes.map(node => [node.dataset.hist,node.querySelector('.count')?.textContent])));
+      for (const [name,value] of Object.entries(index.entries)) {
+        if (!/^(hit_xy_|corr_|delta_window_|timeframes$)/.test(name) || counts[name] === 'Inactive') continue;
+        const delta = start && /^(hit_xy_|corr_)/.test(name) ? start.entries[name] : 0;
+        assert.equal(Number(counts[name]?.split(' ')[0].replaceAll(',','')),value-delta,name);
+      }
+      assert.equal(await page.isVisible('#map-range'),!!start);
+      assert.equal(await page.textContent('#mode'),'Paused');
+      assert.equal(await page.locator('#summary dd').nth(3).textContent(),index.timeframes.toLocaleString('en-US'));
+      console.log(index.snapshot_id, start ? await page.textContent('#map-range span') : 'cumulative');
+    }
+    index = first;
+    await click('#refresh');
+    await verify();
+    await click('#reset-maps');
+    await verify(first);
+    index = last;
+    await click('#refresh');
+    await verify(first);
+    if (screenshot) await page.screenshot({path:screenshot});
+    await click('#reset-maps');
+    await verify(last);
+    await click('#cumulative');
+    await verify();
+    // Resume polling with a baseline. The next publication must remain a delta.
+    index = first;
+    await click('#reset-maps');
+    await page.selectOption('#interval','1');
+    await click('#toggle');
+    index = last;
+    await page.waitForSelector('#active[data-snapshot="' + last.snapshot_id + '"]', {state:'attached'});
+    await page.click('#toggle');
+    await verify(first);
+    assert.deepEqual(errors,[]);
+  } finally {
+    if (browser) await browser.close();
+    server.kill();
+  }
+}
+main().catch(err => { console.error(err); process.exitCode = 1; });

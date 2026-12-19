@@ -36,6 +36,7 @@
     </label>
     <button id="toggle"><svg><use href="#pause"/></svg><span>Pause</span></button>
     <button id="refresh"><svg viewBox="0 0 24 24"><path d="M21 4v6h-6M3 20v-6h6M20 9A8.5 8.5 0 0 0 4 8m0 7a8.5 8.5 0 0 0 16 1"/></svg>Refresh</button>
+    <button id="reset-maps" disabled title="Start Hit maps and Correlations at zero from the latest published snapshot in this tab">Reset maps</button>
   </div>
 </header>
 <main>
@@ -57,6 +58,10 @@
     <span id="timestamp"></span>
   </nav>
   <div id="notice" role="status">Waiting for the first snapshot…</div>
+  <div id="map-range" hidden>
+    <span role="status"></span>
+    <button id="cumulative">Show cumulative</button>
+  </div>
   <div id="plots" data-view="correlations">
     <section id="statistics"></section>
     <section id="fits" hidden></section>

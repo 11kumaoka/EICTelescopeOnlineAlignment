@@ -38,6 +38,42 @@ const views = {
 };
 
 let current, timer, busy = false, paused = false;
+let baseline;
+
+// Only this browser tab owns the baseline. ROOT snapshots remain cumulative.
+function mapRange(meta, action) {
+  if (action === 'reset') return {meta, maps: new Map()};
+  if (!baseline || action === 'cumulative') return;
+  const start = baseline.meta;
+  const runs = m => Object.keys(m.run_numbers).sort().join(',');
+  if (meta.run_id !== start.run_id || runs(meta) !== runs(start) ||
+      meta.reference_layer !== start.reference_layer || meta.active_layer_mask !== start.active_layer_mask ||
+      meta.snapshot_id < start.snapshot_id || meta.timeframes < start.timeframes ||
+      meta.captured_unix_ms < start.captured_unix_ms) return;
+  return baseline;
+}
+
+function subtractMap(hist, range, reset) {
+  // SnapshotWriter uses fixed-width, unit-weight TH2D maps. Include flow bins.
+  const axes = [hist.fXaxis, hist.fYaxis].flatMap(a => [a.fNbins, a.fXmin, a.fXmax]);
+  const sums = ['fEntries','fTsumw','fTsumw2','fTsumwx','fTsumwx2','fTsumwy','fTsumwy2','fTsumwxy'];
+  if (reset) range.maps.set(hist.fName, {
+    axes, bins: hist.fArray.slice(), totals: sums.map(k => hist[k])
+  });
+  const start = range.maps.get(hist.fName);
+  if (!start || start.bins.length !== hist.fArray.length || axes.some((x,i) => x !== start.axes[i]))
+    throw new Error('Map axes changed · Show cumulative to clear the baseline');
+  let count = 0;
+  for (let i = 0; i < hist.fArray.length; ++i) {
+    const delta = hist.fArray[i] - start.bins[i];
+    if (delta < 0) throw new Error('Map counts decreased · Show cumulative to clear the baseline');
+    hist.fArray[i] = delta;
+    if (hist.fSumw2?.length) hist.fSumw2[i] = delta;
+    count += delta;
+  }
+  sums.forEach((key,i) => { hist[key] -= start.totals[i]; });
+  if (count !== hist.fEntries) throw new Error('Inconsistent map delta for ' + hist.fName);
+}
 
 function element(tag, text, cls) {
   const node = document.createElement(tag);
@@ -159,7 +195,7 @@ async function fetchData(path, json = false) {
   return json ? response.json() : response.arrayBuffer();
 }
 
-async function load(retry = true) {
+async function load(action, retry = true) {
   const meta = await fetchData('latest.json', true);
   if (!meta) return null;
   if (!Number.isSafeInteger(meta.snapshot_id) || meta.snapshot_id < 1 ||
@@ -169,13 +205,13 @@ async function load(retry = true) {
   const mask = meta.active_layer_mask ?? 63;
   if (!Number.isInteger(mask) || mask < 1 || mask > 63 || !(mask & (1 << meta.reference_layer)))
     throw new Error('Invalid active layer mask or inactive reference');
-  if (current && meta.snapshot_id === current.snapshot_id &&
+  if (!action && current && meta.run_id === current.run_id && meta.snapshot_id === current.snapshot_id &&
       meta.captured_unix_ms === current.captured_unix_ms) return current;
   let bytes;
   try {
     bytes = await fetchData(meta.file);
   } catch (error) {
-    if (retry && error.expired) return load(false);
+    if (retry && error.expired) return load(action, false);
     throw error;
   }
   if (new DataView(bytes).getUint32(0) !== 0x726f6f74) throw new Error('Invalid ROOT file');
@@ -186,6 +222,7 @@ async function load(retry = true) {
   const stage = element('div', undefined, 'staging');
   plots.append(stage);
   try {
+    const range = mapRange(meta, action);
     const fields = summary(meta);
     if (Object.values(meta.entries).some(value => !Number.isSafeInteger(value) || value < 0))
       throw new Error('Invalid histogram entries');
@@ -240,6 +277,8 @@ async function load(retry = true) {
           ? hist._typename !== 'TGraph' || hist.fNpoints !== spec.points
           : (tracks && hist._typename !== 'TH1D') || hist.fEntries !== meta.entries[spec.name]))
           throw new Error('Inconsistent histogram ' + spec.name);
+        if (range && (view === 'hits' || view === 'correlations'))
+          subtractMap(hist, range, action === 'reset');
         const card = element('article');
         card.dataset.hist = spec.name;
         const head = element('div', undefined, 'card-head');
@@ -317,6 +356,18 @@ async function load(retry = true) {
     const timestamp = 'Retrieved ' + acquired.toLocaleTimeString('en-GB');
     const caption = meta.file + '  ·  Captured ' + time.toLocaleString('en-GB');
     const old = $('#active');
+    // Commit the new baseline only after every histogram was validated and drawn.
+    const banner = $('#map-range');
+    if (range) {
+      const start = range.meta;
+      const hits = layers.reduce((n,i) => n + meta.entries['hit_xy_l'+i] - start.entries['hit_xy_l'+i], 0);
+      banner.querySelector('span').textContent = 'Hit maps & correlations since #' + start.snapshot_id +
+        ' (' + new Date(start.captured_unix_ms).toLocaleTimeString('en-GB') + ') · ' +
+        format(meta.timeframes - start.timeframes) + ' TF · ' + format(hits) +
+        ' hits · Run totals unchanged';
+    }
+    banner.hidden = !range;
+    baseline = range;
     stage.className = '';
     stage.id = 'active';
     stage.dataset.snapshot = meta.snapshot_id;
@@ -401,13 +452,14 @@ function schedule() {
     timer = setTimeout(refresh, Number($('#interval').value) * 1000);
 }
 
-async function refresh() {
+async function refresh(action) {
   if (busy || dialog.open) return;
   busy = true;
   clearTimeout(timer);
   $('#refresh').disabled = true;
+  $('#reset-maps').disabled = $('#cumulative').disabled = true;
   try {
-    current = await load();
+    current = await load(action);
     await updateSubTF(current);
     notice.hidden = !!current;
     notice.className = '';
@@ -420,6 +472,8 @@ async function refresh() {
   } finally {
     busy = false;
     $('#refresh').disabled = false;
+    $('#reset-maps').disabled = !current;
+    $('#cumulative').disabled = false;
     schedule();
   }
 }
@@ -435,7 +489,9 @@ function selectRadius() {
   });
 }
 $('#radius').onchange = $('#pairs').onchange = selectRadius;
-$('#refresh').onclick = refresh;
+$('#refresh').onclick = () => refresh();
+$('#reset-maps').onclick = () => refresh('reset');
+$('#cumulative').onclick = () => refresh('cumulative');
 $('#toggle').onclick = () => {
   paused = !paused;
   $('.controls').classList.toggle('paused', paused);

@@ -371,6 +371,22 @@ uploads or remote resources are enabled.
   the writer timestamp. Both use local time. An unchanged snapshot gives
   no indication of DAQ health.
 
+### Reset maps during a run
+
+Click **Reset maps** to start Hit maps and Correlations at zero in this
+browser tab. The dashboard reads the latest published ROOT snapshot, even
+when paused. The banner shows its ID and capture time, followed by the
+number of TFs and hits since that snapshot. The boundary is the displayed
+snapshot time, which may precede the click. No new snapshot is requested.
+
+On each automatic update or manual **Refresh**, the browser subtracts the
+saved counts bin by bin, including flow bins, for every layer, pair and
+window selection. **Pause** still suspends automatic updates. **Reset maps**
+again chooses a new starting point. **Show cumulative** or a page reload
+restores the full view. A change of run, active mask or reference layer
+also clears the starting point. Run totals, other views, ROOT files,
+reconstruction, alignment and other browser tabs are unaffected.
+
 The browser fetches an uncached index and downloads each new ROOT file
 in a single GET. JSROOT reads the complete ArrayBuffer locally. This
 avoids range requests racing retention. The client checks the embedded
