@@ -17,6 +17,7 @@ if not __package__:
 
 from visualization.mosaix.fit_monitor import monitor
 from visualization.mosaix.geometry_monitor import geometry_monitor
+from visualization.mosaix.statistics_monitor import statistics_monitor
 
 HERE = Path(__file__).resolve().parent
 BUNDLE = HERE.parents[1] / "external/jsroot-7.10.1/jsroot.js"
@@ -24,6 +25,7 @@ SHA256 = "9b249e68171cea7018377f195670ddf559aeb45144e1df190e7059d5e167dda8"
 ASSETS = {
     "/": (HERE / "index.html", "text/html; charset=utf-8"),
     "/dashboard.css": (HERE / "dashboard.css", "text/css"),
+    "/statistics.js": (HERE / "statistics.js", "text/javascript"),
     "/geometry.js": (HERE / "geometry.js", "text/javascript"),
     "/fits.js": (HERE / "fits.js", "text/javascript"),
     "/alignment.js": (HERE / "alignment.js", "text/javascript"),
@@ -58,12 +60,16 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get("Host") not in ("localhost" + suffix, "127.0.0.1" + suffix):
             return self.send_error(403)
         route = self.path.partition("?")[0]
-        if route in ("/fits.json", "/geometry.json"):
-            project = monitor if route == "/fits.json" else geometry_monitor
+        if route in ("/fits.json", "/geometry.json", "/statistics.json"):
             try:
-                payload = json.dumps(project(self.runs), allow_nan=False).encode()
+                if route == "/statistics.json":
+                    data = statistics_monitor([self.directory, *(p / "snapshots" for p in self.runs)])
+                else:
+                    project = monitor if route == "/fits.json" else geometry_monitor
+                    data = project(self.runs)
+                payload = json.dumps(data, allow_nan=False).encode()
             except (OSError, ValueError, KeyError, TypeError, OverflowError):
-                return self.send_error(503, "Alignment metadata unavailable or inconsistent")
+                return self.send_error(503, "Monitoring metadata unavailable or inconsistent")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))

@@ -355,3 +355,4 @@ window.addEventListener('resize', () => {
 refresh();
 startFits();
 startGeometry();
+startStatistics();

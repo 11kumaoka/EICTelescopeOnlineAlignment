@@ -1,3 +1,4 @@
+#include "../monitoring/RunStatistics.h"
 // Six-plane MOSAIX alignment, one official double precision record per selected track.
 #include "AlignmentContextFactory.h"
 #include "VersionedMille.h"
@@ -363,6 +364,12 @@ public:
       monitor(context->version, state, false);
     }
 #endif
+    if (auto stats = mosaix::monitoring::RunStatistics::get(GetApplication()))
+      stats->change(metadata.runNumber, [&](auto& counters) {
+        counters.tracks += decisions->values.size();
+        counters.records += entry["tracks"].size();
+        counters.committed[context->version] += entry["tracks"].size();
+      });
     journal << entry.dump() << '\n';
   }
 

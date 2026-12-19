@@ -180,3 +180,14 @@ dialog::backdrop {background:#0c2039a6}
 .geometry-detail tr:nth-child(2)>th {text-align:right}
 .restore-key {padding:3px 7px;background:#fff0de;color:#914700;border-radius:4px;font-size:12px;font-weight:600}
 @media(max-width:1430px){.geometry-bottom {grid-template-columns:minmax(0,1fr)}}
+
+#statistics, main:has([data-view=statistics]) :is(#summary,#timestamp,#notice,footer) {display:none}
+[data-view=statistics] #statistics {display:grid;gap:14px}
+#statistics dl {display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));row-gap:16px}
+#statistics .align-heading {gap:6px 16px}
+#statistics .layer-key {padding:0;gap:0;font-size:12px}
+#statistics .layer-key[aria-pressed=false] {opacity:.65;text-decoration:line-through}
+#statistics .version-chart {display:flex;flex-direction:column}
+#statistics svg {margin-top:auto}
+#statistics select {max-width:65vw}
+#statistics svg {max-height:185px}

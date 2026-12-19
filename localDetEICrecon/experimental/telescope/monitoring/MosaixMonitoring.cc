@@ -1,3 +1,6 @@
+#include "StatisticsWriter.h"
+#include <unordered_map>
+#include <bit>
 #include "MosaixTimeframeInfo.h"
 #include "TrackMonitoring.h"
 #include "../alignment/AlignmentContextFactory.h"
@@ -118,10 +121,13 @@ public:
   }
 
   void Init() override {
-    if (!cfg.snapshots.enabled) return;
+    statistics = mosaix::monitoring::RunStatistics::get(GetApplication());
     auto* params = GetApplication()->GetJParameterManager();
     if (params->Exists("telescope_zmq_source:run_id"))
       cfg.snapshots.runId = params->GetParameterValue<std::string>("telescope_zmq_source:run_id");
+    if (statistics)
+      sampler = mosaix::monitoring::startStatistics(GetApplication(), cfg.snapshots, data, statistics);
+    if (!cfg.snapshots.enabled) return;
     writer = mosaix::monitoring::startWriter(cfg.snapshots, cfg.reference,
         [this](std::uint64_t previous) { return capture(previous); });
   }
@@ -152,8 +158,14 @@ public:
       counts[layer][0] = (mask >> layer) & 1u;
     std::vector<std::optional<Interval>> windows;
     windows.reserve(raw->size());
+    std::unordered_map<std::uint64_t, unsigned> occupied;
+    bool nominal = tf->timeBasis != Info::TimeBasis::BoardTicks;
     for (const auto& meta : tf->hits) {
       auto& count = counts.at(meta.layer);
+      if (statistics && nominal) {
+        if (meta.nominal) occupied[meta.nominal->relativeWindow] |= 1u << meta.layer;
+        else nominal = false;
+      }
       count[0] = 0;
       count[2] += meta.late;
       const bool incomplete = tf->timeBasis == Info::TimeBasis::BoardTicks &&
@@ -216,9 +228,23 @@ public:
       for (const auto& hit : hits[layer]) maps[layer]->Fill(hit.x, hit.y);
       if (layer != cfg.reference) correlate(layer, hits[cfg.reference], hits[layer]);
     }
+    if (statistics) statistics->change(header.getRunNumber(), [&](auto& run) {
+      ++run.processed;
+      run.mask = mask;
+      run.windows &= nominal;
+      run.beam += occupied.size();
+      for (auto [index, bits] : occupied) {
+        run.coincident += std::popcount(bits) >= 2;
+        for (unsigned i = 0; i < layers; ++i) run.layers[i] += (bits >> i) & 1u;
+      }
+    });
   }
 
   void Finish() override {
+    if (sampler.joinable()) {
+      sampler.request_stop();
+      sampler.join();
+    }
     if (writer.joinable()) {
       writer.request_stop();
       writer.join();
@@ -303,7 +329,8 @@ private:
   std::unique_ptr<TH2D> layerQuality;
   std::array<std::unique_ptr<TH2D>, layers> maps, xx, yy;
   // Destroy first, so the capture callback cannot outlive any of its inputs.
-  std::jthread writer;
+  std::shared_ptr<mosaix::monitoring::RunStatistics> statistics;
+  std::jthread writer, sampler;
 };
 // In the pinned JANA topology the Fold child port is routed to Map2 at the
 // parent level. With a Timeslice processor present, that hands it a recycled
@@ -355,6 +382,9 @@ extern "C" void InitPlugin(JApplication* app) {
                            "Dedicated directory for ROOT snapshots and latest.json");
   app->SetDefaultParameter("MosaixMonitoring:snapshotRetentionSeconds", cfg.snapshots.retentionSeconds,
                            "Keep superseded snapshots for at least this many seconds");
+  bool statistics = cfg.snapshots.enabled;
+  app->SetDefaultParameter("MosaixMonitoring:statisticsEnabled", statistics, "Sample per-run statistics");
+  if (statistics) app->ProvideService(std::make_shared<mosaix::monitoring::RunStatistics>());
   auto state = std::make_shared<mosaix::monitoring::MonitoringState>();
   app->Add(new MosaixMonitoring(std::move(cfg), state));
   mosaix::monitoring::configureTracks(app, state);

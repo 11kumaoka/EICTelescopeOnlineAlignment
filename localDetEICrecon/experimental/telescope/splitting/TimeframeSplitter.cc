@@ -1,3 +1,4 @@
+#include "../monitoring/RunStatistics.h"
 #include "TimeframeSplitter.h"
 #include "MosaixCandidatePaths.h"
 #include "MosaixParentHitView.h"
@@ -133,6 +134,8 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
                                                      int child_idx) {
   if (child_idx == 0) {
     buildPhysicsEventMap(parent);
+    if (auto stats = mosaix::monitoring::RunStatistics::get(GetApplication()))
+      stats->change(parent.GetRunNumber(), [&](auto& run) { run.candidates += m_physicsEventMap.size(); });
     if (!m_parentAudit().empty()) {
       using Assignment = ::telescope::GeometryAlignmentService::Assignment;
       const auto assignments = parent.Get<Assignment>(::telescope::kMosaixAlignmentAssignment, false);
