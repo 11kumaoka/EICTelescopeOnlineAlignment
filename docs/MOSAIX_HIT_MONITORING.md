@@ -445,9 +445,12 @@ bash visualization/mosaix/prepare.sh
 
 ### 2. 入力確認と Web Server 起動
 
+ホスト上で保存済みの実測入力を指定する。別の場所に保管している場合は
+`MOSAIX_MEASURED_FRAMES` に同じ `frames.jsonl` のパスを設定する。
+
 ```sh
 python3 -B -m validation.monitor_measured_mxtf prepare "$r/measured" \
-  --input "$HOME/eic/EICTelescopeOnlineAlignment-real-data/result/step3/final/measured/frames.jsonl"
+  --input "${MOSAIX_MEASURED_FRAMES:-$HOME/eic/archive/EICTelescopeOnlineAlignment/20261219/measured/frames.jsonl}"
 python3 -Bu visualization/mosaix/server.py --snapshots "$r/measured/snapshots" --port 8080
 ```
 
