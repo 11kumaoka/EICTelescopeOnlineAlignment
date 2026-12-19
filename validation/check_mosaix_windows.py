@@ -28,6 +28,13 @@ def cross_boundary(frames, ref, layer):
 def verify(path, frames, reference):
     import ROOT
     with ROOT.TFile.Open(str(path)) as source:
+        for i in range(5):
+            gaps = [abs(a[4]-b[4]) for f in frames for a in f['hits'] if a[0] == i
+                    for b in f['hits'] if b[0] == i+1]
+            for tag, limit in (('', 0), ('_w0', 0), ('_w1', 1), ('_w2', 2)):
+                for axis in 'xy':
+                    name = f'corr_{axis}{tag}_adj{i}_l{i+1}'
+                    assert source.Get(name).GetEntries() == sum(g <= limit for g in gaps), name
         for layer in range(6):
             if layer == reference:
                 continue

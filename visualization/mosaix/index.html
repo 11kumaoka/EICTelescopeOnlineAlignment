@@ -42,6 +42,9 @@
   <div id="summary"></div>
   <nav aria-label="Histogram views">
     <button data-tab="correlations" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M7 16h.5M11 13h.5M14 8h.5M18 6h.5M17 11h.5M10 17h.5"/></svg>Correlations</button>
+    <label id="pair-control" hidden>Pairs
+      <select id="pairs"><option value="adjacent" selected>Adjacent</option><option value="reference">Reference</option></select>
+    </label>
     <label id="window-control" hidden>Window
       <select id="radius"><option value="overlap">Overlap</option><option value="0">±0</option><option value="1">±1</option><option value="2" selected>±2</option></select>
     </label>

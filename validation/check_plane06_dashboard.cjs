@@ -29,6 +29,18 @@ async function main() {
     const expected = ['00','01','02','06','03','04'];
     const meta = JSON.parse(fs.readFileSync(path.join(run,'snapshots/latest.json'),'utf8'));
     assert.equal(meta.entries.track_multiplicity,meta.timeframes);
+    if (meta.entries.corr_x_adj0_l1 !== undefined) {
+      assert.equal(await page.inputValue('#pairs'),'adjacent');
+      for (const radius of ['overlap','0','1','2']) {
+        await page.selectOption('#radius',radius);
+        const tag = radius==='overlap' ? '' : '_w'+radius;
+        assert.deepEqual(await page.locator('#active .correlations:not([hidden]) article').evaluateAll(nodes=>nodes.map(n=>n.dataset.hist)),
+          ['x','y'].flatMap(a=>[0,1,2,3,4].map(i=>'corr_'+a+tag+'_adj'+i+'_l'+(i+1))));
+      }
+      await shot('adjacent');
+      await page.selectOption('#pairs','reference');
+      await page.waitForSelector('#active [data-hist="corr_x_w2_ref0_l3"]');
+    }
     for (const [view,hist] of [['correlations','corr_x_w2_ref0_l3'],['windows','delta_window_ref0_l3'],
                                ['hits','hit_xy_l3'],['tracks','residual_x_l3']]) {
       await click(view);

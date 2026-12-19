@@ -12,9 +12,12 @@ const plots = $('#plots');
 const notice = $('#notice');
 const dialog = $('dialog');
 const views = {
-  correlations: (ref, tag = '') => ['x', 'y'].flatMap(axis => layers.filter(i => i !== ref).map(i => ({
-    name: `corr_${axis}${tag}_ref${ref}_l${i}`, title: `${layerLabel(ref)} × ${layerLabel(i)}`, layer: i, axis, option: 'COLZ'
-  }))),
+  correlations: (ref, tag = '', adjacent = false) => ['x', 'y'].flatMap(axis =>
+    layers.filter(i => adjacent ? i > 0 : i !== ref).map(i => {
+      const left = adjacent ? i - 1 : ref;
+      return {name: `corr_${axis}${tag}_${adjacent ? 'adj' : 'ref'}${left}_l${i}`,
+              title: `${layerLabel(left)} × ${layerLabel(i)}`, left, layer: i, axis, option: 'COLZ'};
+    })),
   windows: ref => ['window', 'time'].flatMap(kind => layers.filter(i => i !== ref).map(i => ({
     name: `delta_${kind}_ref${ref}_l${i}`, title: `${layerLabel(i)} − ${layerLabel(ref)}`, layer: i,
     option: kind === 'time' ? 'COLZ' : 'HIST'
@@ -188,20 +191,26 @@ async function load(retry = true) {
       throw new Error('Invalid histogram entries');
     const enabled = Object.hasOwn(meta, 'track_summary') || Object.hasOwn(meta.entries, 'track_chi2');
     const hasWindows = views.windows(meta.reference_layer).some(spec => Object.hasOwn(meta.entries, spec.name));
+    const adjacent = Object.hasOwn(meta.entries, 'corr_x_adj0_l1');
     const timeframePlots = Object.hasOwn(meta, 'mean_tracks_window');
-    if (Object.keys(meta.entries).length !== (enabled ? (timeframePlots ? 36 : 35) : 18) + (hasWindows ? 40 : 0))
+    if (Object.keys(meta.entries).length !== (enabled ? (timeframePlots ? 36 : 35) : 18) + (hasWindows ? 40 : 0) + (adjacent ? (hasWindows ? 40 : 10) : 0))
       throw new Error('Incomplete histogram set');
     const sheets = [];
     for (const [view, makeSpecs] of Object.entries(views)) {
       if (view === 'windows' && !hasWindows) continue;
-      if (view === 'correlations' && hasWindows) {
-        sheets.push([view, makeSpecs(meta.reference_layer), 'overlap']);
-        for (const radius of [0, 1, 2])
-          sheets.push([view, makeSpecs(meta.reference_layer, '_w' + radius), radius]);
+      if (view === 'correlations') {
+        for (const pairs of adjacent ? ['adjacent', 'reference'] : ['reference']) {
+          for (const radius of hasWindows ? ['overlap', 0, 1, 2] : ['overlap']) {
+            const tag = radius === 'overlap' ? '' : '_w' + radius;
+            sheets.push([view, makeSpecs(meta.reference_layer, tag, pairs === 'adjacent'),
+                         hasWindows ? radius : undefined, pairs]);
+          }
+        }
       } else sheets.push([view, makeSpecs(meta.reference_layer)]);
     }
-    for (const [view, specs, radius] of sheets) {
+    for (const [view, specs, radius, pairs] of sheets) {
       const sheet = element('section', undefined, 'sheet ' + view);
+      if (pairs) sheet.dataset.pairs = pairs;
       if (radius !== undefined) sheet.dataset.radius = radius;
       stage.append(sheet);
       const tracks = view === 'tracks';
@@ -242,14 +251,15 @@ async function load(retry = true) {
         if (spec.axis) {
           const axis = spec.axis.toUpperCase();
           head.append(element('span', axis + '–' + axis, 'axis ' + spec.axis));
-          hist.fXaxis.fTitle = `${layerLabel(meta.reference_layer)} ${axis} [mm]`;
+          hist.fXaxis.fTitle = `${layerLabel(spec.left)} ${axis} [mm]`;
           hist.fYaxis.fTitle = `${layerLabel(spec.layer)} ${axis} [mm]`;
         }
-        if (spec.layer !== undefined && !(mask & (1 << spec.layer))) {
+        const inactive = [spec.left, spec.layer].find(i => i !== undefined && !(mask & (1 << i)));
+        if (inactive !== undefined) {
           if (hist.fEntries) throw new Error('Entries on inactive layer ' + spec.layer);
           card.className = 'inactive';
           head.append(element('strong', spec.title), element('span', 'Inactive', 'count'));
-          card.append(head, element('div', layerLabel(spec.layer, true) + ' excluded from run', 'excluded'));
+          card.append(head, element('div', layerLabel(inactive, true) + ' excluded from run', 'excluded'));
           grid.append(card);
           continue;
         }
@@ -315,6 +325,7 @@ async function load(retry = true) {
     $('#timestamp').title = acquired.toLocaleString();
     $('#file').textContent = caption;
     if (old) dispose(old);
+    $('#pair-control').hidden = !adjacent;
     $('#window-control').hidden = !hasWindows;
     $('[data-tab=windows]').hidden = !hasWindows;
     if (!hasWindows && plots.dataset.view === 'windows') $('[data-tab=correlations]').click();
@@ -417,11 +428,13 @@ $('#close').onclick = () => dialog.close();
 dialog.onclose = () => { JSROOT.cleanup($('#detail')); schedule(); };
 $('#interval').onchange = schedule;
 function selectRadius() {
-  plots.querySelectorAll('#active [data-radius]').forEach(sheet => {
-    sheet.hidden = sheet.dataset.radius !== $('#radius').value;
+  const mode = $('#pair-control').hidden ? 'reference' : $('#pairs').value;
+  plots.querySelectorAll('#active [data-pairs]').forEach(sheet => {
+    sheet.hidden = sheet.dataset.pairs !== mode ||
+      (sheet.dataset.radius !== undefined && sheet.dataset.radius !== $('#radius').value);
   });
 }
-$('#radius').onchange = selectRadius;
+$('#radius').onchange = $('#pairs').onchange = selectRadius;
 $('#refresh').onclick = refresh;
 $('#toggle').onclick = () => {
   paused = !paused;

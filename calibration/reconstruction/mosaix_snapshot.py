@@ -4,6 +4,12 @@ import json
 
 def compare_snapshot(final, snap, meta):
     expected = 75 if any(k.startswith("delta_window_") for k in meta["entries"]) else 35
+    if "corr_x_adj0_l1" in meta["entries"]:
+        tags = ("", "_w0", "_w1", "_w2") if expected == 75 else ("",)
+        pairs = {f"corr_{axis}{tag}_adj{i}_l{i+1}" for axis in "xy" for tag in tags for i in range(5)}
+        if not pairs <= meta["entries"].keys():
+            raise ValueError("Incomplete adjacent correlations")
+        expected += len(pairs)
     if "mean_tracks_window" in meta:
         expected += 1
         if meta["entries"].get("track_multiplicity") != meta["timeframes"]:

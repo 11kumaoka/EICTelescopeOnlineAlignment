@@ -39,6 +39,12 @@ namespace {
 using Info = eic::telescope::streaming::MosaixTimeframeInfo;
 using Time = boost::multiprecision::cpp_rational;
 constexpr unsigned layers = 6;
+// First bank: fixed reference vs target. Second bank: consecutive physical layers.
+constexpr unsigned pairSlots = layers + layers - 1;
+std::string pairSuffix(unsigned slot, unsigned reference) {
+  if (slot < layers) return "_ref" + std::to_string(reference) + "_l" + std::to_string(slot);
+  return "_adj" + std::to_string(slot - layers) + "_l" + std::to_string(slot - layers + 1);
+}
 
 struct Configuration {
   std::string output = "monitoring.root";
@@ -115,8 +121,10 @@ public:
       maps[layer] = histogram<TH2D>(("hit_xy_l" + id).c_str(), ("Layer " + id +
           ";Monitoring X [mm];Monitoring Y [mm]").c_str(),
           cfg.xBins, cfg.xMin, cfg.xMax, cfg.yBins, cfg.yMin, cfg.yMax);
+    }
+    for (unsigned layer = 0; layer < pairSlots; ++layer) {
       if (layer == cfg.reference) continue;
-      const auto suffix = "_ref" + std::to_string(cfg.reference) + "_l" + id;
+      const auto suffix = pairSuffix(layer, cfg.reference);
       xx[layer] = histogram<TH2D>(("corr_x" + suffix).c_str(),
           "Overlapping windows;Reference X [mm];Layer X [mm]",
           cfg.xBins, cfg.xMin, cfg.xMax, cfg.xBins, cfg.xMin, cfg.xMax);
@@ -238,10 +246,15 @@ public:
         if (counts[layer][category])
           layerQuality->Fill(layer + .5, category + .5, counts[layer][category]);
       for (const auto& hit : hits[layer]) maps[layer]->Fill(hit.x, hit.y);
+    }
+    // Pair hits directly within this TF, with identical timing cuts for both views.
+    for (unsigned layer = 0; layer < pairSlots; ++layer) {
       if (layer == cfg.reference) continue;
-      correlate(layer, hits[cfg.reference], hits[layer]);
+      const unsigned left = layer < layers ? cfg.reference : layer - layers;
+      const unsigned right = layer < layers ? layer : left + 1;
+      correlate(layer, hits[left], hits[right]);
       if (tf->timeBasis != Info::TimeBasis::BoardTicks)
-        correlateWindows(layer, hits[cfg.reference], hits[layer], offset);
+        correlateWindows(layer, hits[left], hits[right], offset);
     }
     if (statistics) statistics->change(header.getRunNumber(), [&](auto& run) {
       ++run.processed;
@@ -291,11 +304,15 @@ private:
     visit(*layerQuality);
     for (unsigned layer = 0; layer < layers; ++layer) {
       visit(*maps[layer]);
+    }
+    for (unsigned layer = 0; layer < pairSlots; ++layer) {
       if (layer != cfg.reference) { visit(*xx[layer]); visit(*yy[layer]); }
       const auto& plots = windowsByLayer[layer];
-      if (!plots.delta) continue;
-      visit(*plots.delta);
-      visit(*plots.trend);
+      if (!plots.x[0]) continue;
+      if (plots.delta) {
+        visit(*plots.delta);
+        visit(*plots.trend);
+      }
       for (unsigned radius = 0; radius <= 2; ++radius) {
         visit(*plots.x[radius]);
         visit(*plots.y[radius]);
@@ -331,7 +348,7 @@ private:
     std::unique_ptr<TH1D> delta;
     std::unique_ptr<TH2D> trend;
   };
-  std::array<WindowPlots, layers> windowsByLayer;
+  std::array<WindowPlots, pairSlots> windowsByLayer;
   // MXTF carries only TF-local IDs. Read a monotonic log once, retaining only
   // entries for earlier parents still in flight on other JANA workers.
   std::ifstream acquisition;
@@ -374,13 +391,15 @@ private:
   void correlateWindows(unsigned layer, const std::vector<Hit>& reference,
                         const std::vector<Hit>& other, std::optional<std::uint64_t> offset) {
     auto& plots = windowsByLayer[layer];
-    if (!plots.delta) {
-      const auto suffix = "_ref" + std::to_string(cfg.reference) + "_l" + std::to_string(layer);
-      plots.delta = histogram<TH1D>(("delta_window" + suffix).c_str(),
-          "All TF pairs;Target - reference [windows];Hit pairs", 65, -32.5, 32.5);
-      plots.trend = histogram<TH2D>(("delta_time" + suffix).c_str(),
-          "All TF pairs;Acquisition elapsed [s];Target - reference [windows]", 256, 0., 0.0128, 65, -32.5, 32.5);
-      plots.trend->SetCanExtend(TH1::kXaxis);
+    if (!plots.x[0]) {
+      const auto suffix = pairSuffix(layer, cfg.reference);
+      if (layer < layers) {
+        plots.delta = histogram<TH1D>(("delta_window" + suffix).c_str(),
+            "All TF pairs;Target - reference [windows];Hit pairs", 65, -32.5, 32.5);
+        plots.trend = histogram<TH2D>(("delta_time" + suffix).c_str(),
+            "All TF pairs;Acquisition elapsed [s];Target - reference [windows]", 256, 0., 0.0128, 65, -32.5, 32.5);
+        plots.trend->SetCanExtend(TH1::kXaxis);
+      }
       for (unsigned radius = 0; radius <= 2; ++radius) {
         const auto tag = "_w" + std::to_string(radius) + suffix;
         plots.x[radius] = histogram<TH2D>(("corr_x" + tag).c_str(),
@@ -402,8 +421,8 @@ private:
         const auto a = *ref.relative, b = *target.relative;
         const auto distance = b >= a ? b - a : a - b;
         const double delta = (b >= a ? 1. : -1.) * distance;
-        plots.delta->Fill(delta);
-        if (timed) plots.trend->Fill(elapsed, delta);
+        if (plots.delta) plots.delta->Fill(delta);
+        if (timed && plots.trend) plots.trend->Fill(elapsed, delta);
         for (auto radius = distance; radius <= 2; ++radius) {
           plots.x[radius]->Fill(ref.x, target.x);
           plots.y[radius]->Fill(ref.y, target.y);
@@ -439,7 +458,8 @@ private:
   std::shared_ptr<mosaix::monitoring::MonitoringState> data;
   std::unique_ptr<TH1D> quality;
   std::unique_ptr<TH2D> layerQuality;
-  std::array<std::unique_ptr<TH2D>, layers> maps, xx, yy;
+  std::array<std::unique_ptr<TH2D>, layers> maps;
+  std::array<std::unique_ptr<TH2D>, pairSlots> xx, yy;
   // Destroy first, so the capture callback cannot outlive any of its inputs.
   std::shared_ptr<mosaix::monitoring::RunStatistics> statistics;
   std::jthread writer, sampler;

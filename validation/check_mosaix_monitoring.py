@@ -105,6 +105,8 @@ def read_root(root, reference, hit_counts, correlation_counts, *, windows=False)
     expected = dict(zip(maps + correlations, hit_counts + correlation_counts, strict=True))
     extra = {f"{prefix}_ref{reference}_l{i}" for i in range(6) if i != reference
              for prefix in ("delta_window", "delta_time", *(f"corr_{a}_w{r}" for a in "xy" for r in range(3)))} if windows else set()
+    tags = ("", "_w0", "_w1", "_w2") if windows else ("",)
+    extra.update(f"corr_{a}{tag}_adj{i}_l{i+1}" for a in "xy" for tag in tags for i in range(5))
     if {key.GetName() for key in source.GetListOfKeys()} != expected.keys() | extra | {"timeframes", "layer_quality"}:
         raise ValueError("Unexpected ROOT histogram inventory")
     for name, count in expected.items():
