@@ -43,7 +43,13 @@
     <div><h2>Active Layers <span id="layerCount"></span></h2>
       <p>6層の Geometry を保持し、読み出す層を選択します。</p>
       <div id="layers"></div>
-      <label id="plane06-control" class="switch" hidden><input name="monitorOnly06" type="checkbox" checked>P06 · L3 は Hit Monitoring のみ（Tracking・Alignment から除外）</label>
+      <label id="plane06-control" hidden>Tracking / Alignment
+        <select name="plane06Mode">
+          <option value="any5">6層追跡・任意の5層以上で補正</option>
+          <option value="exclude">5層追跡・P06はHit監視のみ</option>
+          <option value="all6">6層追跡・全6層必須</option>
+        </select>
+      </label>
     </div>
     <svg id="planes" viewBox="0 0 266 102" aria-label="読み出し層の模式図" role="img"></svg>
   </section>

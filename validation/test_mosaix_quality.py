@@ -15,6 +15,26 @@ from research_common import digest
 
 
 class QualityTest(unittest.TestCase):
+    def test_mixed_mille_records(self):
+        from calibration.alignment.versioned_pede import independent_solution
+
+        labels = [800102, 800103, 800202, 800203]
+        def block(rows, keys):
+            return [(0., 1., {i + 1: 1.}, {}) for i in range(4)] + [
+                (0., 1., {}, {k: 1.}) for k in keys] + [(0., 1., {}, {})] * (rows - 4 - len(keys))
+
+        full = block(12, labels)
+        with patch('calibration.alignment.versioned_pede.records') as records:
+            records.return_value = [full, block(10, labels), block(10, labels[2:])]
+            independent_solution(None, labels, 3, True, 6, 5)
+            with self.assertRaises(ValueError):
+                independent_solution(None, labels, 3, True)
+            for invalid in (block(8, labels), block(10, labels[1:]), block(10, []),
+                            block(10, labels + [800902]), block(12, labels[2:])):
+                records.return_value = [full, invalid]
+                with self.assertRaises(ValueError):
+                    independent_solution(None, labels, 2, True, 6, 5)
+
     def test_five_plane_holdout(self):
         def sample(path, run, column, mask=31, count=5):
             data = dict(timeframe_id=0, run=run, active_layer_mask=mask,

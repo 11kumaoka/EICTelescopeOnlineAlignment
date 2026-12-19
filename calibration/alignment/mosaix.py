@@ -38,10 +38,15 @@ def settings(path):
                       labels=[[800002+100*i,800003+100*i] for i in range(1,5)]):
         return {}
     if (config.get('schema') != 'mosaix-layer-rigid-v1' or 'fixed_layers' not in config
-            or config.get('mode') not in MODES or set(config)-{'schema','mode','fixed_layers','target_layers','active_layers'}):
+            or config.get('mode') not in MODES or set(config)-{'schema','mode','fixed_layers','target_layers','active_layers','min_layers'}):
         raise ValueError('Invalid MOSAIX configuration')
     fixed, targets = layer_sets(config)
     fields = {} if config['mode'] == 'yz' else dict(mode=config['mode'])
+    if 'min_layers' in config:
+        if (type(config['min_layers']) is not int or config['min_layers'] != 5
+                or len(config.get('active_layers', range(6))) != 6):
+            raise ValueError('min_layers requires five of six MOSAIX layers')
+        fields['min_layers'] = 5
     if 'active_layers' in config:
         fields['active_layers'] = sorted(config['active_layers'])
     if fixed != (0,5) or 'target_layers' in config or 'active_layers' in config:

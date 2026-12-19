@@ -74,11 +74,17 @@ inline nlohmann::json mosaixSettings(const std::string& path) {
   const auto mode = config.at("mode").get<std::string>();
   mosaixModel(mode);
   if (config.at("schema")!="mosaix-layer-rigid-v1" || !config.contains("fixed_layers") ||
-      config.size()!=3u+config.contains("target_layers")+config.contains("active_layers"))
+      config.size()!=3u+config.contains("target_layers")+config.contains("active_layers")+config.contains("min_layers"))
     throw std::invalid_argument("Invalid MOSAIX alignment configuration");
   auto targets = mosaixTargets(config);
   auto fixed = mosaixLayers(config.at("fixed_layers"));
   Json fields = Json::object();
+  if (config.contains("min_layers")) {
+    if (!config.at("min_layers").is_number_integer() || config.at("min_layers") != 5 ||
+        mosaixActiveLayers(config).size() != 6)
+      throw std::invalid_argument("min_layers requires five of six MOSAIX layers");
+    fields["min_layers"] = 5;
+  }
   if (mode!="yz") fields["mode"]=mode;
   // Keep the historical identity byte-for-byte for existing runs.
   if (config.contains("active_layers")) fields["active_layers"] = mosaixActiveLayers(config);

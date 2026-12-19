@@ -191,10 +191,13 @@ class MosaixMilleProcessor final : public JEventProcessor {
           !states.emplace(sensor.layer, state).second)
         throw std::runtime_error("Inconsistent MOSAIX track, measurement or surface");
     }
-    if (states.size() != activeLayers.size() || track.nOutliers() != 0 ||
-        !std::all_of(activeLayers.begin(), activeLayers.end(), [&](int layer) { return states.count(layer); }))
+    if (states.size() < identity.value("min_layers", activeLayers.size()) || track.nOutliers() != 0 ||
+        !std::all_of(states.begin(), states.end(), [&](const auto& entry) {
+          return std::find(activeLayers.begin(), activeLayers.end(), entry.first) != activeLayers.end();
+        }))
       throw std::runtime_error("Invalid MOSAIX alignment selection / active_layers configuration");
-    const auto& first = states.at(activeLayers.front());
+    // A missing upstream hit changes the local reference, never the fixed geometry.
+    const auto& first = states.begin()->second;
     Acts::BoundTrackParameters reference(first.referenceSurface().getSharedPtr(), first.smoothed(),
                                          first.smoothedCovariance(), track.particleHypothesis());
     if (diagnostics) report["reference"] = matrix(reference.parameters().head<4>());

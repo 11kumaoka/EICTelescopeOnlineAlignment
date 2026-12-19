@@ -143,7 +143,7 @@ function select(id) {
 }
 const active = () => [...$("layers").querySelectorAll("input:checked")].map(box=>Number(box.value));
 const planeLabel = (p,i) => "P"+String(p).padStart(2,"0")+" · L"+i;
-const monitorOnly06 = () => !$("plane06-control").hidden && fields.monitorOnly06.checked;
+const monitorOnly06 = () => !$("plane06-control").hidden && fields.plane06Mode.value === "exclude";
 function detector() {
   const order = options.daq_planes?.[fields.geometry.value];
   $("plane06-control").hidden = order?.join(",") !== "0,1,2,6,3,4";
@@ -175,7 +175,8 @@ function config() {
     endpoint:val("endpoint"),active_layers:active(),workers:num("workers"),clustering:flag("clustering"),
     unfolder:{min_track_hits:num("hits"),search_window_range:num("window")},
     tracking:{chi2_cut_off:num("cut"),...(monitorOnly06() ? {layers:[0,1,2,4,5]} : {})},
-    alignment:{accepted_tracks_per_batch:num("batch"),diagnostics:flag("diagnostics")},
+    alignment:{accepted_tracks_per_batch:num("batch"),diagnostics:flag("diagnostics"),
+      ...(!$("plane06-control").hidden && val("plane06Mode")==="any5" ? {min_layers:5} : {})},
     monitoring:{reference_layer:num("reference"),snapshots:flag("snapshots")},output_directory:val("output")};
 }
 async function act(action) {
@@ -225,7 +226,7 @@ async function init() {
   detector();
   $("layers").onchange = detector;
   fields.geometry.onchange = detector;
-  fields.monitorOnly06.onchange = detector;
+  fields.plane06Mode.onchange = detector;
   form.onsubmit = event=>{event.preventDefault();act("configure");};
   $("filter").oninput = drawHistory;
   $("refresh").onclick = $("status").onclick = ()=>refresh(true);

@@ -9,7 +9,7 @@ from .mxcr import read_header
 from .mxtf import check_width
 
 
-def prepare(directory, number, reference, *, track_plane06=False):
+def prepare(directory, number, reference, *, track_plane06=None):
     if type(number) is not int or not 1 <= number < 2**31:
         raise ValueError('Invalid Run Number')
     for name in ('planes.json', 'run.json'):
@@ -60,7 +60,9 @@ def prepare(directory, number, reference, *, track_plane06=False):
     config = json.loads((repo / 'calibration/config/mosaix_run_example.json').read_text())
     config['run_number'] = number
     # Keep Plane 06 in readout and monitoring, including as a possible reference.
-    if not track_plane06:
+    if track_plane06 is None:
+        config['alignment']['min_layers'] = 5
+    elif not track_plane06:
         config['tracking']['layers'] = [i for i, plane in enumerate(PLANE06) if plane != 6]
     config['geometry']['config'] = str(geometry)
     config['monitoring'].update(reference_layer=PLANE06.index(reference), builder_acquisition=True)
@@ -74,8 +76,11 @@ if __name__ == '__main__':
     parser.add_argument('directory', type=Path)
     parser.add_argument('--run-number', type=int, required=True)
     parser.add_argument('--reference-plane', type=int, choices=PLANE06, default=0)
-    parser.add_argument('--track-plane06', action='store_true',
-                        help='Include Plane 06 in tracking and alignment as well as monitoring')
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument('--track-plane06', action='store_true', default=None,
+                       help='Require all six layers for alignment instead of any five')
+    modes.add_argument('--monitor-only-plane06', dest='track_plane06', action='store_false',
+                       help='Exclude Plane 06 from tracking and alignment')
     args = parser.parse_args()
     try:
         prepare(args.directory.resolve(), args.run_number, args.reference_plane,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MosaixAlignmentSelection.h"
+#include "../alignment/MosaixParameters.h"
 #include "MosaixCandidatePaths.h"
 
 #include <ActsExamples/EventData/IndexSourceLink.hpp>
@@ -35,6 +36,7 @@ class MosaixAlignmentTrackSelection_factory
   Output<Acts::ConstVectorTrackContainer> m_selectedTracks{this};
   Output<Acts::ConstVectorMultiTrajectory> m_selectedStates{this};
   Output<MosaixAlignmentDecisions> m_decisions{this};
+  unsigned m_minLayers = 0;
   Service<DD4hep_service> m_geometry{this};
   const dd4hep::DDSegmentation::BitFieldCoder* m_decoder = nullptr;
 
@@ -65,6 +67,15 @@ class MosaixAlignmentTrackSelection_factory
 
 public:
   void Configure() {
+    // Share the exact same selection policy with the Mille writer.
+    auto manager = GetApplication()->GetJParameterManager();
+    if (manager->Exists("MosaixSplitting:alignmentConfig")) {
+      const auto settings = ::telescope::mosaixSettings(
+          manager->GetParameterValue<std::string>("MosaixSplitting:alignmentConfig"));
+      m_minLayers = settings.value("min_layers", 0u);
+      if (m_minLayers && m_requiredLayerMask() != 0x3f)
+        throw std::invalid_argument("Five-of-six alignment requires six tracking layers");
+    }
     m_decoder = m_geometry().detector()->readout("MosaixHits").idSpec().decoder();
     if (m_requiredLayerMask() > 0x3f || std::bitset<6>(m_requiredLayerMask()).count() < 4)
       throw std::invalid_argument("MOSAIX alignment requires at least four valid layers");
@@ -78,7 +89,7 @@ public:
     if (m_paths().size() != 1 || !m_paths().front())
       throw std::runtime_error("Missing MOSAIX alignment layer mask");
     const auto actualMask = m_paths().front()->activeLayerMask;
-    if (m_requiredLayerMask() != 0x3f && actualMask != m_requiredLayerMask())
+    if ((m_minLayers || m_requiredLayerMask() != 0x3f) && actualMask != m_requiredLayerMask())
       throw std::runtime_error("MOSAIX alignment selection mask differs from MXTF active layer mask");
 
     const Acts::TrackContainer input(*m_tracks().front(), *m_states().front());
@@ -89,7 +100,7 @@ public:
     for (const auto track : input) {
       const auto decision = alignmentDecision(track, [this](const auto& state) {
         return layerOf(state);
-      }, m_requiredLayerMask());
+      }, m_requiredLayerMask(), m_minLayers);
       decisions->values.push_back(decision);
       // As in AmbiguitySolver, copy the full trajectory, including source
       // links into the original PhysicsEvent's measurement collection.

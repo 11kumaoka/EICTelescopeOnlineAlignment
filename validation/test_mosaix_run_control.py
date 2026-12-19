@@ -56,6 +56,20 @@ class ConfigureTests(unittest.TestCase):
     def test_switch(self):
         self.invalid("clustering", ["false", 1, None])
 
+    def test_any_five_of_six(self):
+        alignment = self.c["alignment"]
+        self.invalid("alignment", [dict(alignment, min_layers=x) for x in (4, 7, True, 5.0)])
+        self.c["alignment"] = dict(alignment, min_layers=5)
+        self.invalid("tracking", [dict(self.c["tracking"], layers=[0,1,2,4,5])])
+        self.c["tracking"].pop("layers")
+        self.write()
+        saved = rc.configure(self.file)
+        self.assertEqual(saved["manifest"]["parameters"]["MosaixTimeframeSplitter:tracking_layer_mask"], 63)
+        model = json.loads((self.root / saved["run_id"] / "alignment.json").read_text())
+        self.assertEqual(model["min_layers"], 5)
+        self.assertEqual(model["fixed_layers"], [0,5])
+        self.assertEqual(model["target_layers"], [1,2,3,4])
+
     def test_tracking_subset(self):
         tracking = self.c["tracking"]
         self.invalid("tracking", [dict(tracking, layers=x) for x in

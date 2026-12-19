@@ -30,9 +30,14 @@ def finite_vector(values, count, name, *, positive=False):
 def validate_config(config):
     required = {"layer_x_mm", "module_size_mm", "tube_radial_margins_mm", "tube_length_mm"}
     optional = {"daq_planes", "passive_plane05_x_mm", "tile_spacing_mm", "tile_poses", "pixel_pitch_mm", "sensor_thickness_mm", "updates"}
+    optional.add("flip_plane06_x")
     if not isinstance(config, dict) or required - config.keys() or config.keys() - required - optional:
         raise ValueError("Unexpected MOSAIX geometry configuration fields")
     config = copy.deepcopy(config)
+    if "flip_plane06_x" in config:
+        from .planes import PLANE06
+        if type(config["flip_plane06_x"]) is not bool or config.get("daq_planes") != list(PLANE06):
+            raise ValueError("flip_plane06_x requires a boolean and the Plane 06 layout")
     if "daq_planes" in config:
         from .planes import PLANE06, plane_order
         order = plane_order(config["daq_planes"])
@@ -90,6 +95,12 @@ def layer_frame(radius, layer):
 def pose_frames(config):
     """Apply ordered Global corrections about the current Layer pivot."""
     current = [layer_frame(x, layer) for layer, x in enumerate(config["layer_x_mm"])]
+    if config.get("flip_plane06_x"):
+        # Monitoring X is global Y. Turn the complete plane about global Z
+        # at its own centre, keeping a right-handed frame and all CellIDs.
+        layer = config["daq_planes"].index(6)
+        frame = current[layer]
+        current[layer] = frame.updated(axis_rotation("z", math.pi), pivot=frame.translation)
     poses = {"nominal": current}
     for index, updates in enumerate(config["updates"], 1):
         name = {1: "corrected", 2: "repeated"}.get(index, f"update_{index}")

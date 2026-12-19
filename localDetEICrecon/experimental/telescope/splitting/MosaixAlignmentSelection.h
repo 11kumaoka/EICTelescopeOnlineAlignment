@@ -15,7 +15,7 @@ struct MosaixAlignmentDecisions {
 // Layer lookup returns an empty optional for an invalid measurement association.
 template <typename Track, typename LayerLookup>
 AlignmentDecision alignmentDecision(const Track& track, LayerLookup layerOf,
-                                    unsigned requiredMask = 0x3f) {
+                                    unsigned requiredMask = 0x3f, unsigned minimum = 0) {
   const std::bitset<6> required(requiredMask);
   if (track.nOutliers() != 0) return AlignmentDecision::Outlier;
   std::bitset<6> layers;
@@ -30,8 +30,8 @@ AlignmentDecision alignmentDecision(const Track& track, LayerLookup layerOf,
     else layers.set(*layer);
   }
   if (invalid || count != track.nMeasurements()) return AlignmentDecision::InvalidState;
-  if (count != required.count()) return AlignmentDecision::MeasurementCount;
-  if (layers != required) return AlignmentDecision::DuplicateLayer;
+  if (count < (minimum ? minimum : required.count()) || count > required.count()) return AlignmentDecision::MeasurementCount;
+  if (layers.count() != count || (layers & ~required).any()) return AlignmentDecision::DuplicateLayer;
   return AlignmentDecision::Accepted;
 }
 

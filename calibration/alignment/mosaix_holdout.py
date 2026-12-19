@@ -145,6 +145,8 @@ def summarize(tracks, active=range(6)):
 def paired(before, after, clean, active=range(6)):
     common = set(clean)
     for _, _, selected, _ in (before, after):
+        # Keep the paired quality comparison on identical full-layer samples.
+        common.intersection_update(t[0] for t in selected if set(active) <= set(dict(t[4])))
         common.intersection_update(i for i, n in Counter(t[0] for t in selected).items() if n == 1)
     if len(common) < 2:
         raise ValueError('Too few unique common tracks')
@@ -195,12 +197,12 @@ def evaluate(folder, args, active, candidate, stream, clean, n, *, target=None):
     if candidate is not None and (candidate['identity'] != identity or
             [e['label'] for e in candidate['estimates']] != list(model(identity))):
         raise ValueError('Holdout proposal does not match the parent')
-    if 'fixed_layers' in identity or 'mode' in identity:
+    if 'fixed_layers' in identity or 'mode' in identity or 'min_layers' in identity:
         prefix = '-PMosaixSplitting:alignmentConfig='
         command = read(args.batches.parent/'replay.json')['receiver']
         path, = [Path(v[len(prefix):]) for v in command if v.startswith(prefix)]
         if digest(path) != identity['alignment_config_sha256'] or any(
-                settings(path).get(k) != identity.get(k) for k in ('mode','fixed_layers','target_layers','active_layers')):
+                settings(path).get(k) != identity.get(k) for k in ('mode','fixed_layers','target_layers','active_layers','min_layers')):
             raise ValueError('Changed Holdout alignment configuration')
         extra = [prefix+str(path.resolve())]
     active_layers = identity.get('active_layers', list(range(6)))

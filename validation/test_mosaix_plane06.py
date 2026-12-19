@@ -12,6 +12,21 @@ from visualization.mosaix.server import run_planes
 
 
 class Plane06(unittest.TestCase):
+    def test_optional_transverse_flip(self):
+        base = Geometry(inserted(375))
+        flipped = Geometry(inserted(375, flip_plane06_x=True))
+        flipped.compact(acts_metadata=True)
+        for layer in range(6):
+            for tile in range(12):
+                for col, row in ((0, 0), (155, 443), (39, 237)):
+                    x, y, z = base.pixel_global(layer, tile, col, row)
+                    expected = (x, -y if layer == 3 else y, z)
+                    actual = flipped.pixel_global(layer, tile, col, row)
+                    for a, b in zip(actual, expected):
+                        self.assertAlmostEqual(a, b, places=10)
+        with self.assertRaises(ValueError):
+            Geometry(dict(Geometry().config, flip_plane06_x=True))
+
     def test_replay_wiring(self):
         from mosaixReplayer.mxcr_export import header
         from mosaixReplayer.plane06_config import prepare
@@ -37,9 +52,18 @@ class Plane06(unittest.TestCase):
             run = json.loads((root/'run.json').read_text())
             self.assertEqual(run['monitoring']['reference_layer'], 3)
             self.assertEqual(run['active_layers'], list(range(6)))
-            self.assertEqual(run['tracking']['layers'], [0,1,2,4,5])
+            self.assertNotIn('layers', run['tracking'])
+            self.assertEqual(run['alignment']['min_layers'], 5)
             with self.assertRaises(FileExistsError):
                 prepare(root, 42, 0)
+            for include in (False, True):
+                (root/'planes.json').unlink()
+                (root/'run.json').unlink()
+                prepare(root, 43, 0, track_plane06=include)
+                run = json.loads((root/'run.json').read_text())
+                self.assertNotIn('min_layers', run['alignment'])
+                self.assertEqual(run['tracking'].get('layers', list(range(6))),
+                                 list(range(6)) if include else [0,1,2,4,5])
 
     def test_layout(self):
         for x in (370., 375., 380.):

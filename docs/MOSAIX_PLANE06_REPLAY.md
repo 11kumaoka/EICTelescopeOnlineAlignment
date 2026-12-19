@@ -2,11 +2,22 @@
 
 対象は同じ Run の 50 µs/window のファイル 6 本。P05 は非読出しのまま設置する。
 P00 → P01 → P02 → P06 → P03 → P04 の順に L0〜5、mask 63。
-新規の plane06_config は P06（L3）を Hit Monitoring に残し、
-tracking.layers を [0,1,2,4,5]（mask 55）にする。Alignment は L0・L5 固定、L1・L2・L4 補正。
-全層で追跡する場合は生成時に --track-plane06 を付ける。既存 run.json は自動変更されない。
-既存設定では tracking 内に `"layers": [0,1,2,4,5]` を追加し、新規 Run を Configure する。
-Web Run Control では新配置の「P06 · L3 は Hit Monitoring のみ」を使用する。
+新しい Run の設定は次の3通り。全モードで6層の Hit を監視し、L0・L5 を固定する。
+
+| plane06_config オプション | Tracking | Alignment の必要測定層 | 補正対象 |
+|---|---|---|---|
+| なし（既定） | 全6層 | 任意の5層以上 | L1・L2・L3（P06）・L4 |
+| `--monitor-only-plane06` | P06を除く5層 | その5層すべて | L1・L2・L4 |
+| `--track-plane06` | 全6層 | 全6層 | L1・L2・L3・L4 |
+
+Web Run Control の「Tracking / Alignment」でも選択できる。既存 Run は変更しない。
+既存 run.json をコピーして新しい Run 番号で Configure する場合、既定の運転には
+`tracking.layers` を削除し、`alignment` に `"min_layers": 5` を追加する。
+P06 除外に戻すには `min_layers` を削除し、`tracking` に `"layers": [0,1,2,4,5]` を指定する。
+どちらも省略すると全6層必須。反転は別途 Geometry で指定する。
+層数は外れ値のない Track 上の異なる測定層で数える。欠測の座標は補わない。
+独立検証のペア比較は引き続き全層に測定のあるサンプルを使う。
+
 [統合版](MOSAIX_TESTBEAM.md)の初期インストール済み PC で、以下は同じ Bash セッションで行う。
 外部データのファイル名や配線を推定しない。実測 X は従来 Geometry と同じ原点からの mm 値。
 375 mm は試験専用。既存 Run は終了を確認してから更新する。
@@ -60,6 +71,20 @@ inside06() { docker exec "$cid" bash -lc 'cd /work && exec "$@"' replay "$@"; }
 control06() { inside06 python3 -B -m calibration.mosaix_run_control "$@"; }
 inside06 python3 -B -m geometry.mosaix.planes --plane06-x-mm "$x" --output "$d/geometry.json" || exit 1
 ~~~
+
+### P06 の横座標を一時的に反転する場合
+
+上の Geometry 生成コマンドを次のコマンドに置き換える。出力先は新しい作業ディレクトリを使う。
+
+~~~bash
+inside06 python3 -B -m geometry.mosaix.planes --plane06-x-mm "$x" --flip-plane06-x --output "$d/geometry.json"
+~~~
+
+P06（L3）全体を中心の鉛直軸まわりに 180° 回転する。Monitoring X（global Y）は符号が反転し、
+Monitoring Y（global Z）とビーム軸上の設置位置は維持される。面法線も反転する。
+親 RecHit の再構成から有効。GTA 配線、ピクセル番号、CellID は変えない。別途左右交換を重ねない。
+通常向きに戻す場合はオプションを外して新しい Geometry と Run を生成する。
+既存 Run と保存済み ROOT には遡及しない。
 
 ## 3. 入力ファイル・chip・GTA の指定
 

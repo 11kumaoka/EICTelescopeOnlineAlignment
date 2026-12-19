@@ -109,7 +109,14 @@ def _validate(c):
     cut = c["tracking"]["chi2_cut_off"]
     if type(cut) not in (int, float) or not 0 < cut < math.inf:
         raise ValueError("Expected positive finite CKF cut")
-    _fields(c["alignment"], "accepted_tracks_per_batch diagnostics")
+    alignment = c["alignment"]
+    if isinstance(alignment, dict) and "min_layers" in alignment:
+        _fields(alignment, "accepted_tracks_per_batch diagnostics min_layers")
+        _integer(alignment["min_layers"], 5, 6)
+        if len(tracking.get("layers", layers)) != 6:
+            raise ValueError("min_layers requires six tracking layers")
+    else:
+        _fields(alignment, "accepted_tracks_per_batch diagnostics")
     _integer(c["alignment"]["accepted_tracks_per_batch"])
     monitoring = c["monitoring"]
     if isinstance(monitoring, dict) and "builder_acquisition" in monitoring:
@@ -140,8 +147,8 @@ def _parameters(c, run):
     files = {key: str(run / name) for key, name in ARTIFACTS.items()}
     source = "telescope_zmq_source:"
     selection = {}
-    if "layers" in c["tracking"]:
-        mask = sum(1 << i for i in c["tracking"]["layers"])
+    if "layers" in c["tracking"] or c["alignment"].get("min_layers") == 5:
+        mask = sum(1 << i for i in c["tracking"].get("layers", c["active_layers"]))
         selection = {"MosaixTimeframeSplitter:tracking_layer_mask": mask,
                      "MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask": mask,
                      "MosaixSplitting:alignmentConfig": str(run / "alignment.json")}
@@ -343,12 +350,14 @@ def configure(config_file, *, reprocess_of=None):
                                 ("geometry.json", "geometry.xml", "environment.json")})
         if "daq_planes" in geometry:
             manifest["daq_planes"] = geometry["daq_planes"]
-        if _five_planes(c) or "layers" in c["tracking"]:
+        if "MosaixSplitting:alignmentConfig" in manifest["parameters"]:
             alignment = run / "alignment.json"
             model = _read(REPO / "calibration/alignment/config/mosaix_five_yz.json")
-            if "layers" in c["tracking"]:
-                used = sorted(c["tracking"]["layers"])
+            if "layers" in c["tracking"] or c["alignment"].get("min_layers") == 5:
+                used = sorted(c["tracking"].get("layers", c["active_layers"]))
                 model.update(active_layers=used, fixed_layers=[used[0], used[-1]], target_layers=used[1:-1])
+            if c["alignment"].get("min_layers") == 5:
+                model["min_layers"] = 5
             _save(alignment, model)
             manifest["sha256"][alignment.name] = _digest(alignment)
         _save(run / "manifest.json", manifest)
