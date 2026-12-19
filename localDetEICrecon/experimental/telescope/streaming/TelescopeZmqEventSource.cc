@@ -1,3 +1,4 @@
+#include "../monitoring/RunStatistics.h"
 #include "../alignment/MosaixApproval.h"
 #include "../alignment/AlignmentContextFactory.h"
 #include "TelescopeZmqEventSource.h"
@@ -982,6 +983,18 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
           {"version",m_alignmentVersion},{"first_sequence",received.sequence},
           {"identity",m_alignmentIdentity},{"applied_unix_ns",std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count()}});
+      }
+    }
+    if (parent) {
+      if (auto stats = mosaix::monitoring::RunStatistics::get(GetApplication())) {
+        stats->change(event.GetRunNumber(), [&](auto& run) {
+          ++run.received;
+          if (run.version != m_alignmentVersion) {
+            if (m_active.contains("restore_version")) ++run.rollbacks;
+            else ++run.updates;
+            run.version = m_alignmentVersion;
+          }
+        });
       }
     }
     ++m_dataMessagesEmitted;

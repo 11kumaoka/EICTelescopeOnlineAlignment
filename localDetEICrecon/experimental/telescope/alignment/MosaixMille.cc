@@ -1,3 +1,4 @@
+#include "../monitoring/RunStatistics.h"
 // Six-plane MOSAIX alignment, one official double precision record per selected track.
 #include "AlignmentContextFactory.h"
 #include "VersionedMille.h"
@@ -294,14 +295,18 @@ public:
 #ifdef TELESCOPE_MILLE_ZMQ
     auto& state = batches[context->version];
     auto before = state.count;
-    size_t accepted = 0;
+    // Selection copies accepted tracks in resolved order. ActsToTracks writes
+    // that same resolved order, including tracks skipped by selection.
+    std::vector<size_t> podioIndices;
     if (batchSize) {
       if (!run) run = metadata.runNumber;
       if (*run != metadata.runNumber) throw std::runtime_error("Use a new batch directory per run");
-      for (auto decision : decisions->values) {
+      entry["resolved_tracks"] = decisions->values.size();
+      for (size_t index = 0; index < decisions->values.size(); ++index) {
+        auto decision = decisions->values[index];
         ++state.resolved;
         switch (decision) {
-          case AlignmentDecision::Accepted: ++accepted; break;
+          case AlignmentDecision::Accepted: podioIndices.push_back(index); break;
           case AlignmentDecision::MeasurementCount: ++state.rejected["measurementCount"]; break;
           case AlignmentDecision::Outlier: ++state.rejected["outlier"]; break;
           case AlignmentDecision::InvalidState: ++state.rejected["invalidState"]; break;
@@ -328,6 +333,7 @@ public:
       versioned::replaceJson(directory / ("v"+std::to_string(context->version)+".surfaces.json"),
                              {{"snapshot_sha256",state.snapshotHash},{"positions",positions}});
     }
+    if (batchSize) entry["run_id"] = runId;
 #endif
     for (const auto& [id, transform] : (*snapshot)->correction)
       if (!sensors.at(id).surface->localToGlobalTransform(context->geometry).isApprox(transform))
@@ -338,11 +344,13 @@ public:
 #ifdef TELESCOPE_MILLE_ZMQ
       if (batchSize) {
         auto& current = state.current;
+        const auto index = podioIndices.at(track.index());
+        report["podio_track_index"] = index;
         report["batch_sequence"] = current.ordinal;
         report["batch_record"] = current.events.size();
         report["committed_unix_ns"] = nowNs();
         current.events.push_back({{"run_number",metadata.runNumber},{"tf_id",entry["tf"]},
-            {"event_number",entry["event"]},{"track_index",track.index()},
+            {"event_number",entry["event"]},{"track_index",track.index()},{"podio_track_index",index},
             {"version",context->version},{"input_sequence",context->sequence},
             {"record",current.events.size()},{"committed_unix_ns",report["committed_unix_ns"]}});
         if (current.events.size() == batchSize) seal(context->version, state);
@@ -352,10 +360,16 @@ public:
     }
 #ifdef TELESCOPE_MILLE_ZMQ
     if (batchSize) {
-      if (state.count-before != accepted) throw std::runtime_error("MOSAIX selection count mismatch");
+      if (state.count-before != podioIndices.size()) throw std::runtime_error("MOSAIX selection count mismatch");
       monitor(context->version, state, false);
     }
 #endif
+    if (auto stats = mosaix::monitoring::RunStatistics::get(GetApplication()))
+      stats->change(metadata.runNumber, [&](auto& counters) {
+        counters.tracks += decisions->values.size();
+        counters.records += entry["tracks"].size();
+        counters.committed[context->version] += entry["tracks"].size();
+      });
     journal << entry.dump() << '\n';
   }
 

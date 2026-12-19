@@ -714,3 +714,217 @@ Run 42 の [v0](mosaix-dashboard/alignment-v0.png) は 3 Tracks、
 [模擬データ](mosaix-dashboard/alignment-synthetic.png) では Run 42 と 73 の分離、
 欠番、少数統計、停止・再開と 3 Snapshot の自動更新を確認した。
 [検証ログ抜粋](mosaix-dashboard/step4a-validation.txt)
+
+## MOSAIX Monitoring Step 2 — 独立 Batch の Fit 結果
+
+[Step 1 の Run ディレクトリ](MOSAIX_PODIO.md#step-1--alignment進捗の統合) を
+ホストの Dashboard に指定する。Run 開始前から起動できる。
+
+```sh
+python3 -B visualization/mosaix/server.py --port 8080 \
+  --snapshots result/w4/snapshots --alignment-run result/w4
+```
+
+[Dashboard](http://127.0.0.1:8080/) の **Alignment → Alignment fits** を開く。
+複数の実行を比較するには `--alignment-run result/w1` などを追加する。
+Fit run は Run ID と Run number の組で選ぶ。各組につき 1 ディレクトリを指定する。
+ヘッダーと下段の Snapshot statistics は常に `--snapshots` の内容で、
+Fit run の切り替えは上段の Fit 表示にだけ作用する。
+`--alignment-run` を省略すると従来の Snapshot 表示のみになる。
+
+- **Geometry** は入力版。初期表示は最新の版。選択した版の点か Batch 行を
+  クリックすると、完全な Batch ID と 6 層の提案値・統計誤差を確認できる。
+  選択中の版と Batch はデータ更新時も維持する。
+- **Tracks** はその Batch 内の採用本数。**End** は版内の終了 Track 数。
+  [v1 の画面](mosaix-dashboard/fits-v1.png) では、横軸 2,000 の点は
+  v1 の 1,001〜2,000 本目だけから得た Fit。各層の点は誤差棒の重なりを
+  避けるため同じ目盛の周囲に並べる。縦軸は提案値で、誤差棒は Worker の ±1σ。
+- **Correction** は Geometry 発行履歴に基づく適用結果。
+  [v0 の画面](mosaix-dashboard/fits-v0.png) の 1,000 本目は警告付きで
+  v1 に適用済み。後の版への適用や Rollback で過去の Fit を書き換えない。
+- **Fixed** は `mille/surfaces.json` にグローバルラベルがない層。
+  未評価の自由度は N/A。結果の `estimates` にある layer、parameter
+  （または axis）、unit、value、error からグラフを作る。
+  並進 mm は µm、回転 rad は mrad に値と誤差を同じ倍率で変換する。
+  例えば Rx の結果があれば回転グラフが増える。現行の Y/Z Fit で回転は未評価。
+
+### オンライン更新
+
+Alignment タブは `/fits.json` を選択した間隔で取得する。Pause、Resume、
+Refresh は Snapshot と共通。ROOT ファイルの更新や EOS に依存しないため、
+終了後の Worker 結果も反映する。ブラウザに全 Track のリストは送らない。
+
+| Fit status | 情報源 |
+|---|---|
+| Collecting | `mille/v*.stats.json` の未封印分。Run ID は Geometry 履歴、receipt または ready.json から取得 |
+| Pending | 完全 receipt 発行済み、Worker 結果待ち |
+| Fitting | `mailbox/jobs/v*-batch-*/result.json` が running |
+| Fitted / Fitted with warnings | 同ファイルの fitted / fitted_with_warnings |
+| Failed | Worker が failed を記録 |
+| Incomplete | 不完全 receipt 発行済み |
+
+単独 Fit は `mailbox/` のない Run の `jobs/` を読む。
+点を描くのは Worker が正常または警告付きで完了したパラメータのみ。
+`mailbox/v*.json` の fit_id と結果ハッシュが一致したときに適用先を表示する。
+Run、版、snapshot、receipt、結果の識別情報に矛盾があれば Fit 表示を停止して
+再取得する。ポーリング間隔より短い中間状態は見えない場合がある。
+
+### Chrome 検証
+
+Step 1 の 7,200 TF Run と、3 本単位の失敗試験用 Run を使う。
+第 3 引数は新規出力先。Chrome と Playwright の準備は上記と同じ。
+
+```sh
+NODE_PATH="$PWD/external/dashboard-test/node_modules" \
+  node validation/check_fit_dashboard.cjs result/w4 result/multi2/workers-1 result/fit-web
+```
+
+4 件の完全 Batch の 32 組の提案値・誤差と 2 件の Incomplete を照合する。
+別の一時ディレクトリで Snapshot を固定し、Worker 状態と適用履歴を順次公開する。
+12 自由度の表示試験で追加する Rx は合成データ。元の Run は変更しない。
+
+## MOSAIX Monitoring Step 3 — Geometry history
+
+Step 2 と同じサーバーで **Alignment → Geometry history** を開く。
+`--alignment-run` を複数指定したときは、Geometry history の Run で
+Run ID と Run number を選ぶ。上段の Fit run と下段の Snapshot 統計の
+選択はそれぞれ独立している。サーバーは各ディレクトリを読み取り専用で利用する。
+
+```sh
+python3 -B visualization/mosaix/server.py --snapshots result/w4/snapshots \
+  --alignment-run result/w4 --alignment-run result/rollback \
+  --alignment-run ../EICTelescopeOnlineAlignment-alignment-robustness/result/repeat
+```
+
+- [Y/Z 更新](mosaix-dashboard/geometry-yz.png) の上段 **Applied** は親版から
+  当該版への実際の変化、下段 **Cumulative from v0** は初期配置からの変化。
+  v0 には適用前の版がないため、Applied は N/A。
+  Step 2 で未評価の軸も、Surface の姿勢から変化がないことを確認できれば 0 になる。
+- [Y/Z/Rx の連続更新](mosaix-dashboard/geometry-yzrx.png) では、
+  **Axes** から Y/Z/Rx、並進 XYZ、回転 Rx/Ry/Rz を切り替えられる。
+  横軸は Geometry Version。点が重なる場合に備えて同じ版の各層をわずかに
+  横にずらしている。Layers で 1 層だけに絞り込める。
+- 点または更新行を選択すると、更新前と更新後の累積値と今回の適用値を
+  6 層分表示する。時刻は UTC、First sequence は新しい版の最初の入力番号。
+  Batch ID は表で短縮し、選択した行の完全な ID を詳細に表示する。
+  Batch を使わない更新は Other とし、更新種別にマウスを置くと schema を確認できる。
+- [Rollback](mosaix-dashboard/geometry-rollback.png) は再発行された版を帯で示す。
+  例では v2 から v1 の配置を v3 として復元する。復元先の snapshot 識別情報を照合し、
+  72 Tile の位置と姿勢の一致を検査する。比較できないときは Restore check N/A。
+
+### データと計算
+
+`/geometry.json` は `mailbox/v*.json` の v0 と applied が true の発行版だけを
+読み、Fit 結果や提案の有無に依存しない。ROOT の更新と独立してポーリングする。
+Geometry 発行直後は最初の子イベントの処理まで Surface が未出力の場合がある。
+この間は履歴を表示し、算出できない欄は N/A にして次回以降に再取得する。
+Coarse Alignment 等の更新も、同じ Run の識別情報、版、親版、各 snapshot の
+SHA-256、適用フラグ、対応する Surface を発行することで同じ計算を利用できる。
+
+`mille/v<V>.surfaces.json` の snapshot_sha256 を発行履歴と照合し、各層で
+Tile 0〜11 の volume と剛体変換を確認する。層中心 c は 12 Tile 原点の
+グローバル座標の平均。基準版 a、対象版 b に対して並進は c_b − c_a、
+回転は各 Tile の局所→グローバルの回転行列から Q = R_b R_aᵀ を作り、
+SO(3) の主値 log(Q) をグローバル回転ベクトルとして表示する。
+累積値は a = v0 として毎回直接評価する。
+各 Tile で Q が一致し、p_b − c_b = Q (p_a − c_a) が成立することを確認する。
+許容差は位置 1e-8 mm、回転行列の各行の距離 1e-10。
+欠測、識別情報の不一致、非剛体の変化は該当する層・比較を N/A とし、
+その点を描画しない。単位は並進 µm、回転 mrad。
+
+### 検証
+
+リポジトリ直下から実行する。Chrome 試験の第 4 引数は新規出力先。
+自動更新試験では snapshot を固定し、一時 Run に発行履歴と Surface を
+時間差で公開する。
+
+```sh
+r=../EICTelescopeOnlineAlignment-alignment-robustness/result
+python3 -B -m unittest validation.test_mosaix_geometry_monitor
+python3 -B -m validation.check_geometry_monitor result/w1 result/w4 result/rollback \
+  "$r/conv" "$r/repeat" "$r/roll"
+NODE_PATH="$PWD/external/dashboard-test/node_modules" \
+  node validation/check_geometry_dashboard.cjs result/w4 result/rollback "$r/repeat" result/geometry-web-check
+```
+
+## Statistics タブ
+
+[Chrome の画面例](mosaix-dashboard/statistics.png)。
+`MosaixMonitoring:statisticsEnabled` の既定値は `snapshotEnabled` と同じ。
+個別に 0/1 で指定できる。受信側の `snapshotDirectory` に
+`statistics-<UUID>.jsonl` を追加する。1 回の起動につき 1 ファイルとし、
+同じ run ID と run number でも起動をまたいで合算しない。
+各行はその run number についての累積値と現在値。最初の DATA 受理からの
+単調時計による秒数を elapsed として、別スレッドが約 1 秒間隔と Finish 時に
+書き出す。final は受信側の最終集計を表す。後続の Fit 完了は待たない。
+ROOT スナップショットの書き出し失敗や更新間隔には依存しない。
+
+```sh
+python3 -B visualization/mosaix/server.py --snapshots result/stat4/snapshots \
+  --alignment-run result/stat4 --alignment-run result/stat-measured
+```
+
+Statistics は上記の snapshots と各 --alignment-run 配下の snapshots を検索する。
+Run 欄は ID、番号、起動ごとの UUID の先頭を表示する。更新間隔、Pause、Refresh
+は他タブと共通。グラフの凡例をクリックすると系列を個別に表示・非表示にできる。
+最後の未完行は次回まで読み飛ばす。長い履歴では描画用に約 900 点まで間引き、
+直近 2 点は保持する。TF/s は表示点間の増分を実経過秒数で割った値。
+停止中や処理待ちも時間に含める。サーバーは要求ごとに履歴を読み直すため、
+長時間運転ではディスク使用量と読み出し時間に注意し、Run ごとに保存先を分ける。
+
+| 表示 | 取得段階と定義 |
+| --- | --- |
+| Received TF | TelescopeZmqEventSource が親 DATA を復号し Geometry を割り当てて JANA に渡すときに加算する。FIFO 内の未処理メッセージ、EOS、破損入力を除く。 |
+| Processed TF | 子処理が終了した親の MosaixMonitoring でヒストグラム更新まで完了した数。空 TF、子 0 件も含む。 |
+| Beam-hit windows | 処理済みの各 TF で RawHit がある相対 Window 番号の種類数を加算する。 |
+| Coincident windows | 同じ集合のうち 2 層以上のビットが立った Window 数。 |
+| Per-layer hit windows | 各 Layer のビットが立った Window 数。非稼働層は N/A。 |
+| Physics event candidates | TimeframeSplitter で親ごとに候補マップ確定直後にそのサイズを 1 回加算する。 |
+| Reconstructed | MosaixMille の選別判定リストの長さ。曖昧性解消後の不採用 Track も含む。Mille 未使用時は trackEnabled の解決済み Track 統計を使う。 |
+| Alignment | Mille の commitRecord が完了した Track 数。子イベントごとに記録済み一覧の長さを加算し、未完 Batch も含める。採用率はこの値を Reconstructed で割り、分母 0 は N/A。 |
+| Remaining tracks | 現在値。受信側の現行 Geometry の記録数を N、独立 Batch サイズを B として B − (N mod B)。ちょうど満杯なら次の B 本。旧版の遅延完了は旧版の N のみに反映する。 |
+| Geometry | 最後の受理 TF で有効な版。初期状態は v0。 |
+| Alignment updates / Rollbacks | 受理 TF の版遷移ごとに restore_version ありを復元、それ以外を更新として排他的に集計する。予定変更やテスト変位も有効になれば更新に含める。未適用の提案は除く。 |
+
+処理段階が異なるため、処理中には親と子の集計時点に差がある。
+reconstructOnly では候補は N/A、Mille 未使用時の Alignment と
+versioned Batch 無効時の Remaining も N/A となる。
+
+### Window と同期
+
+MXTF の hit.window は共通の TF 内相対番号。周期トリガー方式では
+各層の初回トリガーからの相対位置を共通原点にそろえ、hit-correlation 方式では
+上流の同期済み番号を受け取る。受信側で再同期しない。
+幅は integration_window_ps（試験では 50,000,000 ps = 50 µs）。
+32 bit の RawTrackerHit.timeStamp には範囲外の代替値があるため、
+RawHit と同じ添字の MosaixTimeframeInfo の nominal.relativeWindow を使う。
+TF ごとに Layer のビット和を作り、境界をまたいで結合しない。
+同一 Window の複数 Pixel、重複セル、複数粒子は Beam-hit では 1 回だけ数える。
+粒子数、Trigger 数、Track 数とは別の占有指標である。
+
+MXTF への投影は hits と late_hits を同じ形式で収録し、Late フラグは残らない。
+送信されたものは割り当て先で含め、TF 確定後に上流で除外されたものは遡及しない。
+active_layer_mask に含まれる無発火層は 0、部分層でも Coincident の条件は 2 層。
+直接 MXCR の nominal Window も TF 内で集計する。共通の番号がない旧 BoardTicks
+入力には時刻幅からの推定を行わず Window 系を N/A とする。
+
+### 再検証
+
+固定 EIC Docker の build/step1 と result/libalgorithms_tracking.so を用いる例。
+出力先には新しい名前を指定する。性能比較は送信開始から受信プロセス終了まで、
+4 workers、先頭 4 TF と直線 Track 3,000 TF、統計 OFF/ON/ON/OFF/OFF/ON の順。
+Tracking、ROOT Snapshot、監査を両条件で有効にし、--mille で独立 Batch 記録も行う。
+
+```sh
+python3 -B -m validation.check_mosaix_statistics --truth result/e2e/full \
+  result/stat1 result/stat4 result/stathit result/stat-measured
+python3 -B -m validation.check_mosaix_statistics --replay result/stat-pair
+python3 -B -m validation.check_mosaix_statistics --replay result/stat-perf-mille --benchmark 3000 --mille
+```
+
+ホストの Chrome と Playwright では次のコマンドで保存済みの行を順に追加し、
+ROOT 固定中の表示更新と Run 切り替えを確認できる。
+
+```sh
+node validation/check_statistics_dashboard.cjs result/stat4 result/stat-measured result/stat-web
+```

@@ -55,12 +55,12 @@ def relation(obj, collection):
     return oid.index
 
 
-def verify(out):
+def verify(out, filename="reconstructed.root"):
     import ROOT
     from podio import root_io
 
     ROOT.gSystem.Load('libedm4eic')
-    reader = root_io.Reader(str(out/'reconstructed.root'))
+    reader = root_io.Reader(str(out/filename))
     children = records(out, 'children')
     tracks = records(out, 'tracks')
     pending = {}

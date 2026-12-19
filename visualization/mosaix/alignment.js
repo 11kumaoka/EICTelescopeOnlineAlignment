@@ -11,6 +11,8 @@ function alignmentMoments(row) {
   return {n, mean, sigma: Math.sqrt(variance), error: n > 1 ? Math.sqrt(variance / (n - 1)) : undefined};
 }
 
+const layerColors = ['#007976', '#6551bc', '#c15a14', '#2872c1', '#b33573', '#617c16'];
+
 function alignmentView(meta, enabled) {
   const sheet = element('section', undefined, 'sheet alignment');
   const summary = meta.track_summary ?? {};
@@ -21,7 +23,7 @@ function alignmentView(meta, enabled) {
     return sheet;
   }
 
-  const colors = ['#007976', '#6551bc', '#c15a14', '#2872c1', '#b33573', '#617c16'];
+  const colors = layerColors;
   const mask = meta.active_layer_mask ?? 63;
   const active = layers.filter(i => mask & (1 << i));
   const controls = element('div', undefined, 'align-controls');
@@ -131,7 +133,7 @@ function alignmentView(meta, enabled) {
       charts.append(versionChart(title, lines, versions.at(-1), v => {
         version.value = String(v);
         inspect();
-      }, counts));
+      }, {counts}));
     }
     plot('Mean χ² / NDF', [null], g => {
       const {mean, error, n} = alignmentMoments(g.chi2_ndf);
@@ -157,7 +159,7 @@ function alignmentView(meta, enabled) {
 }
 
 // Use numeric spacing, and break the line across missing versions or measurements.
-function versionChart(title, lines, last, inspect, counts) {
+function versionChart(title, lines, last, inspect, {counts, batchSize, rollback, display = decimal} = {}) {
   const card = element('div', undefined, 'version-chart');
   card.append(element('strong', title));
   function svg(tag, attrs, text) {
@@ -166,16 +168,24 @@ function versionChart(title, lines, last, inspect, counts) {
     if (text !== undefined) node.textContent = text;
     return node;
   }
-  const graph = svg('svg', {viewBox:'0 0 450 188', role:'img', 'aria-label': title + ' by alignment version'});
+  const axis = batchSize ? 'Batch end · alignment tracks' : rollback ? 'Geometry version' : 'Alignment version';
+  const tick = v => batchSize ? format((v + 1) * batchSize) : 'v' + v;
+  const graph = svg('svg', {viewBox:'0 0 450 188', role:'img', 'aria-label': title + ' by ' + axis});
   card.append(graph);
-  const x = v => last ? 60 + v / last * 365 : 240;
+  const x = v => last ? (batchSize || rollback ? 82 + v / last * 318 : 60 + v / last * 365) : 240;
+  if (rollback) for (const v of rollback) {
+    graph.append(svg('rect', {x:x(v)-16, y:7, width:32, height:138, fill:'#fff0de', 'data-rollback':v}));
+  }
   let low = 0, high = 0, size = 0;
   for (const line of lines) for (const p of line.points) {
     low = Math.min(low, p.y - (p.error ?? 0));
     high = Math.max(high, p.y + (p.error ?? 0));
     ++size;
   }
-  if (high === low) high = 1;
+  if (high === low) {
+    high = 1;
+    if (rollback) low = -1;
+  }
   const y = value => 139 - 122 * (value - low) / (high - low);
   if (size) {
     const ticks = counts ? Math.min(high, 4) : 4;
@@ -187,23 +197,24 @@ function versionChart(title, lines, last, inspect, counts) {
     }
   } else graph.append(svg('text', {x:240, y:85}, 'N/A'));
   if (last !== undefined) {
-    const step = Math.max(1, Math.ceil(last / 7));
+    const step = Math.max(1, Math.ceil(last / (batchSize ? 5 : 7)));
     for (let v = 0; v <= last; v += step) {
       if (v && last - v < step) break;
-      graph.append(svg('text', {x:x(v), y:157}, 'v' + v));
+      graph.append(svg('text', {x:x(v), y:157}, tick(v)));
     }
-    if (last) graph.append(svg('text', {x:x(last), y:157}, 'v' + last));
+    if (last) graph.append(svg('text', {x:x(last), y:157}, tick(last)));
   }
-  graph.append(svg('text', {x:240, y:180}, 'Alignment version'));
+  graph.append(svg('text', {x:240, y:180}, axis));
+  const markers = [];
   for (const {color, label, points} of lines) {
     let prev;
     for (const p of points) {
-      const cx = x(p.v), cy = y(p.y);
-      if (prev && p.v === prev.v + 1)
-        graph.append(svg('line', {x1:x(prev.v), y1:y(prev.y), x2:cx, y2:cy, stroke:color, 'stroke-width':1.8}));
-      const point = svg('g', {'data-version':p.v, 'data-series':label});
+      const cx = x(p.v) + (p.offset ?? 0), cy = y(p.y);
+      if (!batchSize && prev && p.v === prev.v + 1)
+        graph.append(svg('line', {x1:x(prev.v) + (prev.offset ?? 0), y1:y(prev.y), x2:cx, y2:cy, stroke:color, 'stroke-width':1.8}));
+      const point = svg('g', {[batchSize ? 'data-batch' : 'data-version']:p.v, 'data-series':label});
       const error = p.error === undefined ? '' : ' ± ' + decimal(p.error);
-      point.append(svg('title', {}, label + ' · v' + p.v + ' · ' + decimal(p.y) + error +
+      point.append(svg('title', {}, label + ' · ' + tick(p.v) + ' · ' + display(p.y) + error +
         (p.n === undefined ? '' : ' · n = ' + p.n)));
       if (p.error !== undefined) {
         const top = y(p.y + p.error), bottom = y(p.y - p.error);
@@ -211,9 +222,40 @@ function versionChart(title, lines, last, inspect, counts) {
       }
       point.append(svg('circle', {cx, cy, r:4, fill:color, stroke:'white'}));
       point.onclick = () => inspect(p.v);
-      graph.append(point);
+      markers.push(point);
       prev = p;
     }
   }
+  for (const point of markers) graph.append(point);
   return card;
+}
+
+// Worker results and applied geometry can each change after the last ROOT snapshot.
+function pollAlignment(url, panel, label, render, view = 'alignment') {
+  let last, timer, updating = false;
+  async function poll(event) {
+    clearTimeout(timer);
+    if ((paused && event?.currentTarget !== $('#refresh')) || plots.dataset.view !== view || updating) return;
+    updating = true;
+    try {
+      const response = await fetch(url, {cache:'no-store'});
+      if (!response.ok) throw Error();
+      const raw = await response.text();
+      if (raw !== last) {
+        render(JSON.parse(raw));
+        last = raw;
+      }
+    } catch {
+      last = undefined;
+      panel.hidden = false;
+      panel.replaceChildren(element('div', label + ' data unavailable or inconsistent · Retrying…', 'track-note'));
+    } finally {
+      updating = false;
+      if (!paused && plots.dataset.view === view)
+        timer = setTimeout(poll, Number($('#interval').value) * 1000);
+    }
+  }
+  for (const button of document.querySelectorAll('[data-tab], #toggle, #refresh'))
+    button.addEventListener('click', poll);
+  $('#interval').addEventListener('change', poll);
 }

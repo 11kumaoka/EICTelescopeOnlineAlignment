@@ -1,9 +1,11 @@
+#include "../monitoring/RunStatistics.h"
 #include "TimeframeSplitter.h"
 #include "MosaixCandidatePaths.h"
 #include "MosaixParentHitView.h"
 #include "MosaixTimeframeInfo.h"
 #include "../alignment/AlignmentContextFactory.h"
 
+#include <JANA/JApplication.h>
 #include <JANA/JEvent.h>
 #include <JANA/Utils/JTypeInfo.h>
 #include <nlohmann/json.hpp>
@@ -132,6 +134,8 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
                                                      int child_idx) {
   if (child_idx == 0) {
     buildPhysicsEventMap(parent);
+    if (auto stats = mosaix::monitoring::RunStatistics::get(GetApplication()))
+      stats->change(parent.GetRunNumber(), [&](auto& run) { run.candidates += m_physicsEventMap.size(); });
     if (!m_parentAudit().empty()) {
       using Assignment = ::telescope::GeometryAlignmentService::Assignment;
       const auto assignments = parent.Get<Assignment>(::telescope::kMosaixAlignmentAssignment, false);
@@ -244,6 +248,11 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
         alignments.front()->sequence != tf->index)
       throw std::runtime_error("MOSAIX parent alignment identity mismatch");
     auto assignment = std::make_unique<Assignment>(*alignments.front());
+    if (auto* app = GetApplication()) {
+      auto* params = app->GetJParameterManager();
+      if (params->Exists("telescope_zmq_source:run_id"))
+        frame->putParameter("MosaixRunID", params->GetParameterValue<std::string>("telescope_zmq_source:run_id"));
+    }
     metadata["alignmentVersion"] = assignment->snapshot->version;
     metadata["inputSequence"] = assignment->sequence;
     child.Insert(assignment.get());

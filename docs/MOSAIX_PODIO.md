@@ -272,3 +272,78 @@ v0 の 296 本と v1 の 157 本はバージョン境界と EOS で incomplete �
 各完全バッチで Pede が status 1 の `Ended with warnings (bad measurements)` を返した。
 既存のシミュレーション用ポリシーが許容する警告で、独立サンプル評価と更新後確認を
 経て converged に到達した。実測での品質保証や警告原因の特定は行っていない。
+
+## Step 1 — Alignment進捗の統合
+
+上記の versioned 実行で Run ごとに一意な `telescope_zmq_source:run_id` を指定する。
+固定環境の PODIO 1.7 では同一ファイルの複数カテゴリを読み書きできる。
+標準 podio プラグインが `reconstructed.root` を閉じ、EOS とすべての完全
+Batch の Worker 終了を確認してから、固定環境の /work で次を実行する。
+
+```bash
+python3 -B -m calibration.alignment.mosaix_progress "$o"
+```
+
+入力は同一実行の `reconstructed.root`、`mille/`（journal、stats、surfaces、
+receipt とバイナリ）、`mailbox/`（active、各版の状態、jobs の result）。
+Tracking Audit は不要。旧形式の出力には選択前の index がないため再実行が必要。
+元ファイルを保持し、一時ファイルに書いた全 entry を読み戻し、照合後に
+`aligned.root` として公開する。既存の出力は上書きしない。
+実行中の ROOT への追記や別 Writer からの同時アクセスは行わない。
+標準出力の入力カテゴリは events のみを想定する。全 Track の対応表が
+メモリに収まる規模で用いる。
+
+| カテゴリ | Frame parameter | 内容 |
+|---|---|---|
+| events | MosaixRunID | ソースの Run ID 文字列。元 ROOT にも保存 |
+| events | MosaixPhysicsEvent | 既存 JSON の run、tfID、eventID、alignmentVersion、inputSequence |
+| events | MosaixAlignmentTracks | MosaixTracks と同じ順・同じ長さの JSON 配列。各要素は track_index、accepted、batch_id、record |
+| alignmentBatches | MosaixAlignmentBatch | 完全・未完了とも 1 Batch に 1 Frame。JSON 形式の結果と適用履歴 |
+
+Track のキーは Run ID、run、tfID、eventID、track_index。ROOT entry 順と
+physicsEventNumber には依存しない。選択前の resolved 順に並ぶ判定から
+採用された index を取り出し、選択済み Track の順に使う。Mille receipt の
+既存の track_index は選択後の番号で、podio_track_index が ROOT 内の番号。
+journal の batch_record と receipt の record は同じバイナリ内の 0 始まりの
+番号。journal の record は版内通番なので区別する。不採用なら batch_id と
+record は null。採用されていても未完了 Batch では Fit に使われない。
+
+batch_id には既存の fit_id を使う。Run ID、run、入力 snapshot の SHA-256、
+版内の batch_sequence から生成される。各 Track の実際の所属はレコード確定時
+に記録されるため、同一イベントが複数 Batch にまたがる場合も照合できる。
+並列度によって境界付近のメンバーが変わり得る。
+
+- input_version、snapshot_sha256 は再構成時の版と snapshot。binary_sha256
+  はその Batch 単独の Mille バイナリを識別する。
+- record_count は保存本数。fit_tracks は完全 Batch の入力本数で、
+  incomplete では 0。fit_status は incomplete、failed、fitted、
+  fitted_with_warnings のいずれか。pede_status と message も保存する。
+- applied は実際の Geometry 発行履歴で判定する。適用時の output_version
+  は発行版、未適用なら入力版。後続 Batch の更新を遡って含めない。
+  rollback はこの出力版が戻された場合の親版、復元元、再発行版、時刻とシーケンス。
+- layers は L0〜L5 の順。translation_mm、translation_error_mm、
+  rotation_rad、rotation_error_rad はグローバル XYZ の配列。
+  L1〜L4 の Y/Z 並進だけを評価し、未評価の値と誤差は null。
+  cumulative_mm は初期 Geometry から出力版までに実際に適用した並進で、
+  移動していない軸の値は 0。独立 Fit の入力に過去のレコードを加えない。
+  mailbox を持たず jobs/ のみを使う単独 Fit には `--fit-only` を指定し、
+  この場合は累積値が不明のため null とする。
+
+### 再現試験
+
+上記の自動実行で作った、まだ統合していない各ディレクトリに対して実行する。
+検証コマンドが統合も行う。Rollback は [Lifecycle](MOSAIX_LIFECYCLE.md)
+の monitor 有効の専用試験出力を指定する。
+
+```bash
+for w in 1 4
+do
+  python3 -B -m validation.check_mosaix_progress "$r/w$w" || exit 1
+done
+python3 -B -m validation.check_mosaix_progress "$r/multi" --multi
+python3 -B -m validation.check_mosaix_progress "$r/rollback"
+python3 -B -m unittest validation.test_mosaix_progress
+```
+
+multi は試験用に 3 本で封印し、同じ子の 2 Tracks が境界をまたぐ場合と
+少数入力による Fit 失敗を検証する。通常の収束試験は 1,000 本で実施する。

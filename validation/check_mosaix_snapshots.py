@@ -168,7 +168,11 @@ def main():
     result, final = check(out, "mxtf", True)
     final.Close()
     require(result == expected and "snapshot failed" in (out / "eicrecon.log").read_text()
-            and list(directory.iterdir()) == [directory / "latest.json"], "Publication failure handling")
+            and set(directory.iterdir()) == {directory / "latest.json", *directory.glob("statistics-*.jsonl")},
+            "Publication failure handling")
+    history, = directory.glob("statistics-*.jsonl")
+    final_sample = json.loads(history.read_text().splitlines()[-1])
+    require(final_sample["final"] and final_sample["processed"] == 5, "Independent statistics flush")
     print("Publication error logged, clean directory and unchanged reconstruction through EOS")
 
     path = prepare("etfb")
