@@ -1,4 +1,5 @@
 #pragma once
+#include "MosaixParameters.h"
 
 #include "AlignedDD4hepDetectorElement.h"
 #include "RunAlignmentIdentity.h"
@@ -20,17 +21,16 @@ inline std::string mosaixDigest(const nlohmann::json& value) {
 
 inline nlohmann::json mosaixIdentity(JApplication& app, bool requireConfig) {
   const auto config = app.GetJParameterManager()->GetParameterValue<std::string>("MosaixSplitting:alignmentConfig");
-  const nlohmann::json expected = {{"schema","mosaix-layer-yz-v1"}, {"unit","mm"},
-      {"fixed_layers",{0,5}}, {"labels",{{800102,800103},{800202,800203},{800302,800303},{800402,800403}}}};
   if (config.empty() && !requireConfig) {
     const auto xml = app.GetJParameterManager()->GetParameterValue<std::vector<std::string>>("dd4hep:xml_files");
     if (xml.size() != 1) throw std::runtime_error("Expected one MOSAIX compact");
     return {{"base_geometry_sha256",alignmentFileDigest(xml.front())},
-            {"alignment_config_sha256",mosaixDigest(expected)}};
+            {"alignment_config_sha256",mosaixDigest(mosaixLegacy())}};
   }
-  if (config.empty() || nlohmann::json::parse(std::ifstream(config)) != expected)
-    throw std::runtime_error("Expected MOSAIX layer Y/Z configuration");
-  return runAlignmentIdentity(app, "MosaixSplitting:alignmentConfig");
+  if (config.empty()) throw std::runtime_error("Missing MOSAIX configuration");
+  auto identity = runAlignmentIdentity(app, "MosaixSplitting:alignmentConfig");
+  identity.update(mosaixSettings(config));
+  return identity;
 }
 
 // Bind the base compact and ordered absolute ACTS transforms, including inherited shifts.

@@ -78,10 +78,22 @@ def exercise(args):
     inputs = args.root/'inputs'
     fault = args.mode == 'rollback'
     stream = inputs/('probes.jsonl' if fault else 'training.jsonl')
-    shutil.copyfile(inputs/'startup.xml', root/'reconstruction.xml')
+    base = inputs/'base.json'
+    mode = 'yz'
+    if args.rx_mrad:
+        from calibration.alignment.mosaix import geometry
+        from validation.check_mosaix_rotations import startup
+        mode = 'yzrx'
+        base = root/'base.json'
+        publish(base, startup(mode, args.rx_mrad/1000))
+        geometry(read(base)).write_xml(root/'reconstruction.xml', acts_metadata=True)
+    else:
+        shutil.copyfile(inputs/'startup.xml', root/'reconstruction.xml')
+    if getattr(args, 'reference_control', False):
+        mode = 'inner'
     config = Path('calibration/alignment/config').resolve()
     rules = read(config/'mosaix_quality.json')
-    rules.update(allowed_warning=WARNING, lifecycle=read(config/'mosaix_lifecycle.json'),
+    rules.update(allowed_warning=None if mode == "inner" else WARNING, lifecycle=read(config/'mosaix_lifecycle.json'),
                  samples=read(inputs/'samples.json'))
     if args.short_post:
         # Reserve a disjoint 700-primary subset in place of the last full sample.
@@ -91,14 +103,14 @@ def exercise(args):
         rules['samples'].insert(0, dict(sample, path=str(short), sha256=digest(short), stop=sample['first']+700))
     publish(root/'policy.json', rules)
     params = ['-PMosaixMille:versioned=1', '-PMosaixMille:acceptedTracksPerBatch=1000',
-              f'-PMosaixSplitting:alignmentConfig={config}/mosaix_yz.json',
+              f'-PMosaixSplitting:alignmentConfig={config}/mosaix_{mode}.json',
               f'-Ptelescope_zmq_source:alignment_mailbox={box}',
               f'-Ptelescope_zmq_source:run_id=simulation-{root.name}',
               f'-Ptelescope_zmq_source:progress_file={root}/progress.json',
               '-Ptelescope_zmq_source:progress_interval_events=50',
               f'-Ptelescope_zmq_source:mosaix_quality_policy={root}/policy.json',
               '-Ptelescope_zmq_source:mosaix_simulation=1',
-              '-Ptelescope_zmq_source:allow_simulation_warning=1']
+              f'-Ptelescope_zmq_source:allow_simulation_warning={int(mode != "inner")}']
 
     if args.stream_podio:
         params += ['-PMosaixSplitting:MosaixHitReconstruction:enableClustering=1',
@@ -111,7 +123,7 @@ def exercise(args):
         cmd[cmd.index('--jobs')+1] = str(box/'jobs')
         gate = [sys.executable, '-B', '-m', 'calibration.alignment.mosaix_lifecycle',
                 '--mailbox', str(box), '--batches', str(root/'mille'), '--policy', str(root/'policy.json'),
-                '--training', str(stream), '--base-config', str(inputs/'base.json')]
+                '--training', str(stream), '--base-config', str(base)]
         with subprocess.Popen(cmd) as fit, subprocess.Popen(gate) as quality, \
                 transport(args, sender) as command, subprocess.Popen(command, stdin=subprocess.PIPE) as tx:
             publish(root/'workers.json', dict(pede=cmd, quality=gate, eicrecon_pid=proc.pid,
@@ -224,6 +236,13 @@ def verify(root, fault):
     keys, _ = check_files(root)
     versions = [read(box/f'v{i}.json') for i in range(active['version']+1)]
     assert all(v['pid'] == active['pid'] for v in versions)
+    if (root/'base.json').exists():
+        from calibration.alignment.mosaix_holdout import restore
+        from validation.check_mosaix_rotations import check_surfaces
+        for snapshot in versions:
+            config = read(root/'base.json')
+            restore(config, snapshot)
+            check_surfaces(root/'mille', snapshot['version'], config)
     assert versions[1]['automatic_approval'] and not versions[1]['manual_approval']
     assert read(box/'post-v1.json')['confirmed']
     for event in map(json.loads, (root/'mille/events.jsonl').read_text().splitlines()):
@@ -266,6 +285,7 @@ def verify(root, fault):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--root', type=Path, default=Path('result/step5c2'))
+    parser.add_argument('--rx-mrad', type=float, default=0.)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--mode', choices=['prepare','convergence','rollback'], required=True)
     parser.add_argument('--workers', type=int, choices=(1,4), default=4)

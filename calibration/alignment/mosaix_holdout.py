@@ -2,10 +2,11 @@
 from collections import Counter, defaultdict
 import copy
 import json
+from pathlib import Path
 
 import numpy as np
 
-from calibration.alignment.mosaix import geometry
+from calibration.alignment.mosaix import geometry, layer_moves, settings, model
 from calibration.alignment.mosaix_approval import read
 from calibration.reconstruction.mosaix import audit, reconstruct
 from research_common import digest
@@ -68,18 +69,28 @@ def disjoint(training, holdout):
                        training_sha256=digest(training), holdout_sha256=digest(holdout), shared_tracks=0)
 
 
-def append_move(config, moves):
+def restore(config, snapshot):
+    for rotations in snapshot.get('rotation_history_rad', []):
+        config['updates'].append({key: dict(translation_mm=[0.]*3, rotation_vector_rad=r)
+                                  for key, r in rotations.items()})
+    # Translations of the pivot are global, independent of the ordered rotations.
+    moves = snapshot['cumulative_mm']
     config['updates'].append({str(layer): dict(translation_mm=moves[str(layer)],
                                               rotation_vector_rad=[0., 0., 0.])
-                              for layer in range(1, 5)})
+                              for layer in moves})
 
 
-def replay(folder, config, stream, n, args):
+def replay(folder, config, stream, n, args, extra=()):
     folder.mkdir()
     model = geometry(config)
     model.write_xml(folder/'reconstruction.xml', acts_metadata=True)
-    reconstruct(args.build, args.provider, folder, stream, n, 15)
+    reconstruct(args.build, args.provider, folder, stream, n, 15, extra=extra)
     _, stats = audit(folder, n)
+    return read_tracks(folder, model, n, stats)
+
+
+def read_tracks(folder, model, n, stats):
+    """Project recorded residuals into global Y/Z for a static snapshot."""
     basis = {}
     for s in read(folder/'mille/surfaces.json'):
         rot = model.tile_pose(s['layer'], s['tile']).rotation
@@ -164,18 +175,31 @@ def evaluate(folder, args, active, candidate, stream, clean, n, *, target=None):
         raise ValueError('Wrong reconstruction compact')
     base = copy.deepcopy(config)
     if active['version']:
-        append_move(config, active['cumulative_mm'])
+        restore(config, active)
     fingerprint = digest(stream)
-    before = replay(folder/'before', config, stream, n, args)
+    identity = active['identity']
+    extra = []
+    if target is not None and target['identity'] != identity:
+        raise ValueError('Holdout cannot cross alignment configurations')
+    if candidate is not None and (candidate['identity'] != identity or
+            [e['label'] for e in candidate['estimates']] != list(model(identity))):
+        raise ValueError('Holdout proposal does not match the parent')
+    if 'fixed_layers' in identity or 'mode' in identity:
+        prefix = '-PMosaixSplitting:alignmentConfig='
+        command = read(args.batches.parent/'replay.json')['receiver']
+        path, = [Path(v[len(prefix):]) for v in command if v.startswith(prefix)]
+        if digest(path) != identity['alignment_config_sha256'] or any(
+                settings(path).get(k) != identity.get(k) for k in ('mode','fixed_layers','target_layers')):
+            raise ValueError('Changed Holdout alignment configuration')
+        extra = [prefix+str(path.resolve())]
+    before = replay(folder/'before', config, stream, n, args, extra)
     if target is not None:
         # Reconstruct each absolute version from the same immutable startup compact.
-        config, moves = base, target['cumulative_mm']
+        config = base
+        restore(config, target)
     else:
-        moves = {str(i): [0., 0., 0.] for i in range(1, 5)}
-        for e in candidate['estimates']:
-            moves[str(e['layer'])]['XYZ'.index(e['axis'])] = e['value']
-    append_move(config, moves)
-    after = replay(folder/'after', config, stream, n, args)
+        config['updates'].append(layer_moves(candidate['estimates']))
+    after = replay(folder/'after', config, stream, n, args, extra)
     for name in ('before', 'after'):
         if read(folder/name/'replay.json')['sha256'] != fingerprint or digest(stream) != fingerprint:
             raise ValueError('Holdout input changed')

@@ -2,6 +2,7 @@
 // Six-plane MOSAIX alignment, one official double precision record per selected track.
 #include "AlignmentContextFactory.h"
 #include "VersionedMille.h"
+#include "MosaixParameters.h"
 #ifdef TELESCOPE_MILLE_ZMQ
 #include "MosaixIdentity.h"
 #endif
@@ -46,14 +47,6 @@ Json matrix(const Eigen::MatrixBase<Derived>& m) {
   return result;
 }
 
-// NativeEquation columns: global X,Y,Z (mm), then rotations X,Y,Z (rad).
-struct Parameter {
-  int column;
-  const char* name;
-  int label(int layer) const { return 800000 + 100 * layer + column + 1; }
-};
-constexpr std::array parameters{Parameter{1, "global_y"}, Parameter{2, "global_z"}};
-
 struct Sensor {
   int layer, tile;
   const Acts::Surface* surface;
@@ -86,7 +79,7 @@ struct Row {
 
 class MosaixMilleProcessor final : public JEventProcessor {
   std::filesystem::path directory;
-  bool diagnostics;
+  bool diagnostics, auditFailures;
   size_t batchSize;
   std::optional<uint64_t> run;
 #ifdef TELESCOPE_MILLE_ZMQ
@@ -121,12 +114,23 @@ class MosaixMilleProcessor final : public JEventProcessor {
   }
 #endif
   std::mutex mutex;
+  std::vector<::telescope::MosaixParameter> parameters;
   std::map<uint64_t, Sensor> sensors;
   std::map<Alignment::Version, Batch> batches;
   std::ofstream journal;
 
   void initializeSensors(const ActsGeometryProvider& geometry) {
     requireDeterministicGeometry(geometry);
+    auto manager = GetApplication()->GetJParameterManager();
+    if (batchSize) {
+      identity = ::telescope::mosaixIdentity(*GetApplication(), false);
+      runId = manager->GetParameterValue<std::string>("telescope_zmq_source:run_id");
+    } else {
+      identity = ::telescope::mosaixSettings(manager->GetParameterValue<std::string>("MosaixSplitting:alignmentConfig"));
+    }
+    if (auditFailures) identity["derivative_failure_audit"] = true;
+    parameters = ::telescope::mosaixModel(identity.value("mode","yz"));
+    const auto targets = ::telescope::mosaixTargets(identity);
     const auto& geo = algorithms::GeoSvc::instance();
     const auto* decoder = geo.detector()->readout("MosaixHits").idSpec().decoder();
     const auto converter = geo.cellIDPositionConverter();
@@ -144,7 +148,7 @@ class MosaixMilleProcessor final : public JEventProcessor {
           throw std::runtime_error("Missing or duplicate MOSAIX ACTS surface");
         Sensor sensor{layer, tile, surface, {}};
         Json labels = Json::object();
-        if (layer != 0 && layer != 5) {
+        if (std::binary_search(targets.begin(),targets.end(),layer)) {
           for (const auto& p : parameters) {
             sensor.labels.push_back(p.label(layer));
             labels[p.name] = p.label(layer);
@@ -211,7 +215,18 @@ class MosaixMilleProcessor final : public JEventProcessor {
       Eigen::LLT<Acts::SquareMatrix2> factor(covariance);
       if (factor.info() != Eigen::Success) throw std::runtime_error("Invalid MOSAIX covariance");
       const Acts::SquareMatrix2 w = factor.matrixL().solve(Acts::SquareMatrix2::Identity());
-      const auto eq = nativeEquation(geometry, reference, surface, gctx);
+      auto eq = nativeEquation(geometry, reference, surface, gctx);
+      // The symmetric 6x2 layout has its layer origin at the current tile centroid.
+      // A global left rotation also translates each tile by axis x lever.
+      Acts::Vector3 pivot = Acts::Vector3::Zero();
+      for (int tile=0; tile<12; ++tile) {
+        auto id = eic::telescope::streaming::mosaixCellID(layer,tile,0,0);
+        pivot += sensors.at(id).surface->localToGlobalTransform(gctx).translation();
+      }
+      pivot /= 12.;
+      const Acts::Vector3 lever = surface.localToGlobalTransform(gctx).translation() - pivot;
+      for (int axis=0; axis<3; ++axis)
+        eq.global.col(3+axis) += eq.global.leftCols<3>() * Acts::Vector3::Unit(axis).cross(lever);
       const Acts::Vector2 residual = w * (measured - eq.prediction);
       const Acts::Matrix<2,4> local = w * eq.local;
       const Acts::Matrix<2,6> global = w * eq.global;
@@ -259,8 +274,8 @@ class MosaixMilleProcessor final : public JEventProcessor {
   }
 
 public:
-  MosaixMilleProcessor(std::string path, bool audit, size_t size)
-      : directory(std::filesystem::absolute(path)), diagnostics(audit), batchSize(size) {
+  MosaixMilleProcessor(std::string path, bool audit, size_t size, bool failures)
+      : directory(std::filesystem::absolute(path)), diagnostics(audit), auditFailures(failures), batchSize(size) {
 #ifndef TELESCOPE_MILLE_ZMQ
     if (batchSize) throw std::runtime_error("Batch mode requires TELESCOPE_BUILD_ZMQ_TRANSPORT");
 #endif
@@ -318,10 +333,6 @@ public:
     if (sensors.empty()) initializeSensors(*geometry);
 #ifdef TELESCOPE_MILLE_ZMQ
     if (batchSize && state.snapshotHash.empty()) {
-      if (identity.is_null()) {
-        identity = ::telescope::mosaixIdentity(*GetApplication(), false);
-        runId = GetApplication()->GetJParameterManager()->GetParameterValue<std::string>("telescope_zmq_source:run_id");
-      }
       state.snapshotHash = ::telescope::mosaixSnapshot(identity, context->version, (*snapshot)->correction);
       Json positions = Json::array();
       for (const auto& [volume, sensor] : sensors) {
@@ -340,7 +351,20 @@ public:
         throw std::runtime_error("MOSAIX surface does not apply the assigned correction");
     for (const auto track : container) {
       Json report = {{"track", track.index()}};
-      writeTrack(track, *measurements, *geometry, *context, metadata, report);
+      try {
+        writeTrack(track, *measurements, *geometry, *context, metadata, report);
+      } catch (const NonFiniteDerivative&) {
+        // All equations are evaluated before opening a record. No partial write.
+#ifdef TELESCOPE_MILLE_ZMQ
+        if (auditFailures && batchSize && accepted) {
+          ++state.rejected["nonFiniteDerivative"];
+          --accepted;
+          entry["nonFiniteDerivative"].push_back(track.index());
+          continue;
+        }
+#endif
+        throw;
+      }
 #ifdef TELESCOPE_MILLE_ZMQ
       if (batchSize) {
         auto& current = state.current;
@@ -395,10 +419,13 @@ extern "C" void InitPlugin(JApplication* app) {
   bool diagnostics = false;
   app->SetDefaultParameter("MosaixMille:output", path, "New directory for versioned MOSAIX Mille files");
   app->SetDefaultParameter("MosaixMille:diagnostics", diagnostics, "Include native equations in events.jsonl");
+  bool auditFailures = false;
+  app->SetDefaultParameter("MosaixMille:auditDerivativeFailures", auditFailures,
+                           "Diagnostic batches only: count and exclude non-finite derivative tracks");
   bool versioned = false;
   int size = 1000;
   app->SetDefaultParameter("MosaixMille:versioned", versioned, "Seal batches while streaming");
   app->SetDefaultParameter("MosaixMille:acceptedTracksPerBatch", size, "Selected tracks per sealed file");
   if (size <= 0) throw std::runtime_error("Expected a positive MOSAIX batch size");
-  app->Add(new eicrecon::telescope::MosaixMilleProcessor(path, diagnostics, versioned ? size : 0));
+  app->Add(new eicrecon::telescope::MosaixMilleProcessor(path, diagnostics, versioned ? size : 0, auditFailures));
 }

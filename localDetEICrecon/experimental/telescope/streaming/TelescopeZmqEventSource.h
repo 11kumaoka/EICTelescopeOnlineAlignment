@@ -83,7 +83,7 @@ private:
   bool m_managed = false;
   struct SavedGeometry {
     telescope::SensorTransforms transforms;
-    nlohmann::json cumulative;
+    nlohmann::json cumulative, rotations;
     std::string hash;
   };
   std::vector<SavedGeometry> m_history;

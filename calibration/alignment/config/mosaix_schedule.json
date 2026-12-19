@@ -1,0 +1,8 @@
+{
+  "schema": "mosaix-offline-stages-v1",
+  "stages": [
+    {"alignment": "mosaix_yzrx.json", "holdout": 43, "training": 44},
+    {"alignment": "mosaix_inner.json", "holdout": 50, "training": 51},
+    {"alignment": "mosaix_yzrx.json", "holdout": 52, "training": 53}
+  ]
+}

@@ -3,6 +3,7 @@
   "allowed_warning": null,
   "min_tracks": 1000,
   "max_increment_mm": 0.01,
+  "max_increment_rad": 0.006,
   "min_common": 800,
   "min_bias_gain_um": 0.15,
   "min_significance": 3.0,

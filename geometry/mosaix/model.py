@@ -147,7 +147,27 @@ def ensure_tile_contained(tile, half_size, half_module):
         raise ValueError(f"{tile.child} exceeds Air module containment")
 
 
-def ensure_envelopes_contained(root, config, layer_count):
+def module_placement(radius, layer, frame, tiles):
+    """Factor tiny component rotations through the Air module, preserving global poses."""
+    nominal = layer_frame(radius, layer)
+    poses = [frame @ tile for tile in tiles]
+
+    def small(local):
+        # DD4hep Volume::placeVolume can drop rotations close to identity.
+        distance = max(abs(v - (i == j)) for i, row in enumerate(local.rotation)
+                       for j, v in enumerate(row))
+        return 0 < distance <= 2e-6
+
+    for tilt in (0., 1e-4, -1e-4):
+        module = nominal if not tilt else nominal.updated(axis_rotation("z", tilt), pivot=nominal.translation)
+        inverse = module.inverse()
+        components = [inverse @ pose for pose in poses]
+        if not any(map(small, components)):
+            return tilt, components
+    raise ValueError("Cannot represent all tile rotations in a common Air module")
+
+
+def ensure_envelopes_contained(root, config, layer_count, tilts=None):
     constants = {node.get("name"): node.get("value") for node in root.findall("./define/constant")}
     world = root.find("./world/shape")
     world_half = [xml_number(world.get(f"d{axis}"), constants) for axis in "xyz"]
@@ -155,13 +175,16 @@ def ensure_envelopes_contained(root, config, layer_count):
     inner_margin, outer_margin = config["tube_radial_margins_mm"]
     tube_half = config["tube_length_mm"] / 2
     last_outer = 0
-    for x in config["layer_x_mm"][:layer_count]:
+    for layer, x in enumerate(config["layer_x_mm"][:layer_count]):
         inner, outer = x - inner_margin, x + outer_margin
         if inner < last_outer + TOLERANCE:
             raise ValueError("Invalid Tube radius or overlapping neighbouring Layer envelopes")
         if outer > min(world_half[:2]) - TOLERANCE or tube_half > world_half[2] - TOLERANCE:
             raise ValueError("Layer envelope exceeds World bounds")
-        if (x - half_z < inner + TOLERANCE or math.hypot(x + half_z, half_x) > outer - TOLERANCE
+        tilt = abs(tilts[layer]) if tilts else 0.
+        radial = half_z * math.cos(tilt) + half_x * math.sin(tilt)
+        transverse = half_x * math.cos(tilt) + half_z * math.sin(tilt)
+        if (x - radial < inner + TOLERANCE or math.hypot(x + radial, transverse) > outer - TOLERANCE
                 or half_y > tube_half - TOLERANCE):
             raise ValueError("Air module exceeds Tube containment")
         last_outer = outer
@@ -175,7 +198,10 @@ def render_compact(config, frames, *, name, detector_name, readout, acts_metadat
     root = ET.parse(REPO / "geometry/nominal/seven_layer_telescope.xml").getroot()
     root.find("info").set("name", detector_name)
     root.find("info").set("title", f"Synthetic MOSAIX geometry ({name})")
-    ensure_envelopes_contained(root, config, len(frames))
+    tiles_by_layer = [nominal_tiles(i, config) for i in range(len(frames))]
+    placements = [module_placement(config["layer_x_mm"][i], i, frame, tiles_by_layer[i])
+                  for i, frame in enumerate(frames)]
+    ensure_envelopes_contained(root, config, len(frames), [tilt for tilt, _ in placements])
     # DDSim uses these existing general quantities for MC-particle bookkeeping.
     define = root.find("define")
     outer = config["layer_x_mm"][len(frames) - 1] + config["tube_radial_margins_mm"][1]
@@ -202,12 +228,12 @@ def render_compact(config, frames, *, name, detector_name, readout, acts_metadat
             key: format_mm(value)
             for key, value in zip(("width", "length", "thickness"), config["module_size_mm"])
         })
-        fixed_module = layer_frame(radius, layer).inverse()
-        tiles = nominal_tiles(layer, config)
+        tilt, components = placements[layer]
+        tiles = tiles_by_layer[layer]
         ensure_nonoverlap(tiles, half_size)
         for tile, local in enumerate(tiles):
             global_pose = frame @ local
-            placed = fixed_module @ global_pose
+            placed = components[tile]
             ensure_tile_contained(placed, half_size, half_module)
             component = ET.SubElement(module, "module_component", width=format_mm(width),
                                       length=format_mm(length), thickness=format_mm(thickness),
@@ -225,7 +251,7 @@ def render_compact(config, frames, *, name, detector_name, readout, acts_metadat
         ET.SubElement(layout, "barrel_envelope", inner_r=format_mm(radius - inner_margin),
                       outer_r=format_mm(radius + outer_margin),
                       z_length=format_mm(config["tube_length_mm"]))
-        ET.SubElement(layout, "rphi_layout", phi0="0", phi_tilt="0", nphi="1",
+        ET.SubElement(layout, "rphi_layout", phi0="0", phi_tilt=f"{tilt:.17g}", nphi="1",
                       rc=format_mm(radius), dr="0")
         ET.SubElement(layout, "z_layout", dr="0", z0="0", nz="1")
     readouts = root.find("readouts")

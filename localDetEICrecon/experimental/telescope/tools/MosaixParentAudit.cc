@@ -19,10 +19,10 @@
 namespace {
 class MosaixParentAudit final : public JEventProcessor {
   std::ofstream output, timing;
-  const bool checkRecHits;
+  const bool checkRecHits, exportWindows;
 public:
-  MosaixParentAudit(const std::string& path, const std::string& timingPath, bool check)
-      : checkRecHits(check) {
+  MosaixParentAudit(const std::string& path, const std::string& timingPath, bool check, bool windows)
+      : checkRecHits(check || windows), exportWindows(windows) {
     SetLevel(JEventLevel::Timeslice);
     output.exceptions(std::ios::failbit | std::ios::badbit);
     output.open(path, std::ios::out | std::ios::app);
@@ -88,6 +88,7 @@ public:
       const auto tables = event->Get<MosaixClusterLinks>(clusterTag, false);
       const auto* links = tables.empty() ? nullptr : tables.front();
       std::vector<bool> seen(hits->size());
+      auto samples = nlohmann::json::array();
       auto clusters = nlohmann::json::array();
       if (tables.size() > 1 || rec->size() != (links ? links->members.size() : hits->size()))
         throw std::runtime_error("MOSAIX RecHit count mismatch");
@@ -110,8 +111,27 @@ public:
             hit.getCellID() != raw.getCellID() || !std::isfinite(pos.x) ||
             !std::isfinite(pos.y) || !std::isfinite(pos.z))
           throw std::runtime_error("Invalid MOSAIX RecHit position or RawHit relation");
+        if (exportWindows) {
+          // Offline diagnostic for unclustered, synchronized nominal integration windows.
+          const auto& w = parent->hits.at(first);
+          if (links || !w.nominal)
+            throw std::runtime_error("Expected unclustered nominal-window RecHits");
+          if (w.late) continue;
+          const auto& start = w.nominal->startSeconds;
+          const auto& width = w.nominal->durationSeconds;
+          samples.push_back({{"layer",w.layer},{"cell",hit.getCellID()},{"xyz",{pos.x,pos.y,pos.z}},
+                             {"start",{start.numerator,start.denominator}},
+                             {"duration",{width.numerator,width.denominator}}});
+        }
       }
       record.push_back({{"rec_hits", rec->size()}});
+      if (exportWindows) {
+        if (!event->Get<telescope::GeometryAlignmentService::Assignment>(
+                telescope::kMosaixAlignmentAssignment, false).empty())
+          throw std::runtime_error("Window export requires a static offline geometry");
+        record = {{"tf",parent->index},{"run",event->GetRunNumber()},{"version",0},
+                  {"hits",std::move(samples)}};
+      }
       if (links) {
         for (bool found : seen)
           if (!found) throw std::runtime_error("Missing MOSAIX cluster member");
@@ -137,5 +157,8 @@ extern "C" void InitPlugin(JApplication* app) {
   bool checkRecHits = false;
   app->SetDefaultParameter("mosaix_audit:check_rec_hits", checkRecHits,
                            "Verify parent MosaixRecHits and their RawHit relations");
-  app->Add(new MosaixParentAudit(path, timing, checkRecHits));
+  bool windows = false;
+  app->SetDefaultParameter("mosaix_audit:export_windows", windows,
+                           "Export static RecHits and nominal integration windows for offline alignment");
+  app->Add(new MosaixParentAudit(path, timing, checkRecHits, windows));
 }

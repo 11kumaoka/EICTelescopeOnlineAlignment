@@ -23,7 +23,7 @@ def podio_options(directory):
 
 
 def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=(), live=None,
-                source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False, mxtf=False, stage_timer=False):
+                source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False, mxtf=False, stage_timer=False, child_audit=False):
     ready = directory/'ready.json'
     env = environment(build)
     env['LD_PRELOAD'] = str(provider)
@@ -49,6 +49,10 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
         command[-1:-1] = podio_options(directory)
         if stage_timer:
             command[3] += ',MosaixStageTimer'
+        if child_audit and not monitor:
+            command[3] += ',MosaixChildAudit'
+            command[-1:-1] = [f'-Pmosaix_child_audit:output={directory}/children.jsonl',
+                              '-Pmosaix_child_audit:check_seeds=1']
         if monitor:
             command[3] += ',MosaixChildAudit,MosaixMonitoring'
             command[-1:-1] = [f'-Pmosaix_child_audit:output={directory}/children.jsonl',

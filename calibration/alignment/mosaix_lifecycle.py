@@ -21,6 +21,11 @@ def validate_policy(rules):
     for key in ('consecutive', 'min_pairs'):
         if type(limits[key]) is not int or limits[key] < 2:
             raise ValueError(key)
+    for key in ('max_error_rad', 'max_correction_bound_rad'):
+        if key not in limits and not rules.get('max_increment_rad'):
+            continue
+        if type(limits[key]) not in (float, int) or not math.isfinite(limits[key]) or limits[key] <= 0:
+            raise ValueError(key)
     for key in ('max_error_mm', 'max_correction_bound_mm', 'max_bias_um', 'max_chi2_ndf',
                 'max_bias_se_um', 'max_chi_se', 'max_post_chi_se', 'max_remaining_bias_gain_um',
                 'max_remaining_chi_gain', 'degradation_z', 'min_bias_loss_um', 'min_chi_loss'):
@@ -42,7 +47,8 @@ def within_target(metrics, limits):
 
 def convergence(metrics, estimates, rules):
     limits, z = rules['lifecycle'], rules['noninferiority_z']
-    if not sufficient(metrics, rules) or max(e['error'] for e in estimates) > limits['max_error_mm']:
+    if not sufficient(metrics, rules) or any(
+            e['error'] > limits['max_error_'+e.get('unit', 'mm')] for e in estimates):
         return 'insufficient_statistics'
     p = metrics['paired']
     checks = physics_checks(metrics, rules)
@@ -50,7 +56,8 @@ def convergence(metrics, estimates, rules):
     # improvement on independent pairs even if a null test fails to reject.
     if (not checks['bias_gain'] and not checks['chi2_gain']
             and within_target(metrics['before'], limits)
-            and max(abs(e['value'])+z*e['error'] for e in estimates) <= limits['max_correction_bound_mm']
+            and all(abs(e['value'])+z*e['error'] <= limits['max_correction_bound_'+e.get('unit', 'mm')]
+                    for e in estimates)
             and p['bias_gain_um']+z*p['bias_se_um'] <= limits['max_remaining_bias_gain_um']
             and p['chi_gain']+z*p['chi_se'] <= limits['max_remaining_chi_gain']):
         return 'precise_plateau'
@@ -259,7 +266,8 @@ class Worker:
                 evidence = self.box/f"post-v{active['parent_version']}.json"
                 if (digest(evidence) != active['post_sha256'] or
                         original['snapshot_sha256'] != active['restore_snapshot_sha256'] or
-                        original['cumulative_mm'] != active['cumulative_mm']):
+                        original['cumulative_mm'] != active['cumulative_mm'] or
+                        original.get('rotation_history_rad', []) != active.get('rotation_history_rad', [])):
                     raise ValueError('Invalid restored snapshot evidence')
                 publish(self.box/f'post-v{v}.json', dict(version=v, confirmed=True, state='rolled_back',
                         snapshot_sha256=active['snapshot_sha256'], restore_version=active['restore_version'],

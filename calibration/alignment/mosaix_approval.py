@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from calibration.alignment.mosaix import LABELS, parse_result
+from calibration.alignment.mosaix import model, estimates, layer_moves, parse_result
 from geometry.mosaix import encode
 from research_common import digest
 
@@ -55,7 +55,8 @@ def build_candidate(mailbox, batches, parent, batch):
             'binary_sha256', 'snapshot_sha256', 'fit_id')
     if any(m[key] != fit[key] for key in keys):
         raise ValueError('Pede lineage mismatch')
-    if (fit['status'] not in ('fitted', 'fitted_with_warnings') or fit['rank'] != 8
+    mapping = model(active['identity'])
+    if (fit['status'] not in ('fitted', 'fitted_with_warnings') or fit['rank'] != len(mapping)
             or fit['exit_code'] != 0 or fit['applied'] is not False
             or fit['holdout_validated'] is not False):
         raise ValueError('Ineligible fit')
@@ -65,10 +66,10 @@ def build_candidate(mailbox, batches, parent, batch):
     if (digest(receipt) != fit['receipt_sha256'] or digest(binary) != fit['binary_sha256']
             or digest(job/'mille.dat') != fit['binary_sha256'] or digest(job/'millepede.res') != fit['res_sha256']):
         raise ValueError('Changed Pede artifact')
-    values, errors = parse_result(job/'millepede.res')
-    estimates = [dict(label=k, layer=l, axis=a, unit='mm', value=values[k], error=errors[k])
-                 for k, (l, a) in LABELS.items()]
-    if estimates != fit['estimates'] or {str(k): v for k, v in values.items()} != fit['parameters']:
+    values, errors = parse_result(job/'millepede.res', mapping)
+    params = estimates(mapping, values, errors)
+    moves = layer_moves(params)
+    if params != fit['estimates'] or {str(k): v for k, v in values.items()} != fit['parameters']:
         raise ValueError('Inconsistent Pede values or errors')
     sensors = read(batches/'surfaces.json')
     if len(sensors) != 72 or len({s['surface'] for s in sensors}) != 72:
@@ -76,15 +77,14 @@ def build_candidate(mailbox, batches, parent, batch):
     corrections = []
     for i, sensor in enumerate(sensors):
         layer, tile = divmod(i, 12)
-        labels = {'global_'+a.lower(): k for k, (l, a) in LABELS.items() if l == layer}
+        labels = {'global_'+a.lower(): k for k, (l, a) in mapping.items() if l == layer}
         if ((sensor['layer'], sensor['tile'], sensor['volume']) != (layer, tile, encode(layer, tile, 0, 0))
                 or sensor['labels'] != labels):
             raise ValueError('Invalid DD4hep mapping')
         if labels:
-            corrections.append(dict(volume_id=sensor['volume'], rotation_vector_rad=[0., 0., 0.],
-                                    translation_mm=[0., values[labels['global_y']], values[labels['global_z']]]))
+            corrections.append(dict(volume_id=sensor['volume'], **moves[str(layer)]))
     return dict(schema='mosaix-simulation-approval-v1', status='awaiting_approval',
-                **{key: fit[key] for key in keys}, estimates=estimates, corrections=corrections,
+                **{key: fit[key] for key in keys}, estimates=params, corrections=corrections,
                 receipt_sha256=digest(receipt), result_sha256=digest(job/'result.json'),
                 res_sha256=fit['res_sha256'], pede_status=status, holdout_validated=False,
                 applied=False, manual_approval=False, allow_simulation_warning=False)

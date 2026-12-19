@@ -70,7 +70,7 @@ NativeEquation nativeEquation(const ActsGeometryProvider& geometry,
   // Physical Global left increments map through R^T at this linearization point.
   equation.global.rightCols<3>()=alignment.block<2,3>(0,3)*surface.localToGlobalTransform(gctx).linear().transpose();
   if(!equation.local.allFinite() || !equation.global.allFinite())
-    throw std::runtime_error("Non-finite native measurement derivatives");
+    throw NonFiniteDerivative();
   if(jacobian.block<2,2>(0,4).norm()>1e-10)
     throw std::runtime_error("q/p or time affects measured coordinates: four-local-parameter prototype invalid");
   return equation;

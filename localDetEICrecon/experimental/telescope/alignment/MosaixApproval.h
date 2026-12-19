@@ -48,8 +48,12 @@ inline nlohmann::json verifyMosaixApproval(const nlohmann::json& candidate,
             "MOSAIX lineage mismatch");
   for (auto key : {"res_sha256","receipt_sha256","pede_status","estimates"})
     require(candidate.at(key) == result.at(key), "Changed Pede result");
+  const auto mode = active.at("identity").value("mode","yz");
+  const auto model = mosaixModel(mode);
+  const auto targets = mosaixTargets(active.at("identity"));
+  require(!automatic || mode == "yz" || mode == "yzrx", "Diagnostic rotation mode");
   const auto status = result.at("pede_status");
-  require(result.at("applied") == false && result.at("rank") == 8 && result.at("exit_code") == 0 &&
+  require(result.at("applied") == false && result.at("rank") == targets.size()*model.size() && result.at("exit_code") == 0 &&
           ((status == "0" && result.at("status") == "fitted") ||
            (status == "1" && result.at("status") == "fitted_with_warnings" &&
             allowWarnings && candidate.at("allow_simulation_warning") == true)),
@@ -59,26 +63,34 @@ inline nlohmann::json verifyMosaixApproval(const nlohmann::json& candidate,
   Json increments = Json::object();
   Json cumulative = active.at("cumulative_mm");
   const auto& estimates = result.at("estimates");
-  require(estimates.is_array() && estimates.size() == 8, "Expected eight parameters");
+  require(estimates.is_array() && estimates.size() == targets.size()*model.size(), "Wrong parameter count");
+  Json rotations = Json::object();
+  size_t index = 0;
   Json corrections = Json::array();
-  for (int layer = 1; layer <= 4; ++layer) {
+  for (int layer : targets) {
     auto key = std::to_string(layer);
     std::array<double,3> delta{};
-    for (int axis = 1; axis <= 2; ++axis) {
-      const auto& e = estimates.at(2*(layer-1)+axis-1);
-      int label = 800001+100*layer+axis;
+    std::array<double,3> rotation{};
+    for (const auto& p : model) {
+      const auto& e = estimates.at(index++);
+      int label = p.label(layer);
       double value = e.at("value"), error = e.at("error");
-      require(e.at("label") == label && e.at("layer") == layer && e.at("unit") == "mm" &&
-              e.at("axis") == (axis == 1 ? "Y" : "Z") && std::isfinite(value) &&
+      require(e.at("label") == label && e.at("layer") == layer &&
+              e.at("unit") == (p.column < 3 ? "mm" : "rad") &&
+              e.at("axis") == p.axis && std::isfinite(value) &&
               std::isfinite(error) && error > 0 && result.at("parameters").at(std::to_string(label)) == value,
               "Invalid MOSAIX label or value");
-      delta[axis] = value;
-      cumulative.at(key).at(axis) = cumulative.at(key).at(axis).get<double>() + value;
+      if (p.column >= 3) rotation[p.column-3] = value;
+      else {
+        delta[p.column] = value;
+        cumulative.at(key).at(p.column) = cumulative.at(key).at(p.column).get<double>() + value;
+      }
     }
+    rotations[key] = rotation;
     increments[key] = delta;
     for (int tile=0; tile<12; ++tile)
       corrections.push_back({{"volume_id",eic::telescope::streaming::mosaixCellID(layer,tile,0,0)},
-                             {"translation_mm",delta},{"rotation_vector_rad",{0.,0.,0.}}});
+                             {"translation_mm",delta},{"rotation_vector_rad",rotation}});
   }
   require(candidate.at("corrections") == corrections, "Invalid MOSAIX tile mapping or displacement");
   require(candidate.at("approved_unix_ns").is_number_unsigned() &&
@@ -103,7 +115,7 @@ inline nlohmann::json verifyMosaixApproval(const nlohmann::json& candidate,
             evidence.at("holdout").at("before").at("common").at("n") >= policy.at("min_common").get<unsigned>(),
             "Insufficient statistics");
     for (const auto& estimate : estimates)
-      require(std::abs(estimate.at("value").get<double>()) <= policy.at("max_increment_mm").get<double>(),
+      require(std::abs(estimate.at("value").get<double>()) <= policy.at(estimate.at("unit") == "rad" ? "max_increment_rad" : "max_increment_mm").get<double>(),
               "Excessive automatic increment");
     if (status == "1")
       require(result.at("warning") == "Ended with warnings (bad measurements)" &&
@@ -117,6 +129,8 @@ inline nlohmann::json verifyMosaixApproval(const nlohmann::json& candidate,
                      {"allow_simulation_warning",false}});
     require(original == Json::parse(std::ifstream(reviewed)), "Approval differs from reviewed candidate");
   }
+  next["rotation_history_rad"] = active.value("rotation_history_rad", Json::array());
+  next["rotation_history_rad"].push_back(rotations);
   next["increment_mm"] = increments;
   next["cumulative_mm"] = cumulative;
   next["parent_snapshot_sha256"] = active.at("snapshot_sha256");
