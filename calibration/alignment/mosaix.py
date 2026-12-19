@@ -23,10 +23,12 @@ def layer_sets(identity):
             raise ValueError('Invalid MOSAIX layer list')
         return tuple(sorted(items))
 
+    active = checked(identity.get('active_layers', list(range(6))))
     fixed = checked(identity.get('fixed_layers', [0, 5]))
-    targets = checked(identity.get('target_layers', [i for i in range(6) if i not in fixed]))
-    if len(fixed) != 2 or set(fixed).intersection(targets):
-        raise ValueError('Need two reference layers disjoint from targets')
+    targets = checked(identity.get('target_layers', [i for i in active if i not in fixed]))
+    if (len(active) < 4 or len(fixed) != 2 or set(fixed).intersection(targets)
+            or not set(fixed + targets).issubset(active)):
+        raise ValueError('Need two active reference layers disjoint from active targets')
     return fixed, targets
 
 
@@ -36,11 +38,13 @@ def settings(path):
                       labels=[[800002+100*i,800003+100*i] for i in range(1,5)]):
         return {}
     if (config.get('schema') != 'mosaix-layer-rigid-v1' or 'fixed_layers' not in config
-            or config.get('mode') not in MODES or set(config)-{'schema','mode','fixed_layers','target_layers'}):
+            or config.get('mode') not in MODES or set(config)-{'schema','mode','fixed_layers','target_layers','active_layers'}):
         raise ValueError('Invalid MOSAIX configuration')
     fixed, targets = layer_sets(config)
     fields = {} if config['mode'] == 'yz' else dict(mode=config['mode'])
-    if fixed != (0,5) or 'target_layers' in config:
+    if 'active_layers' in config:
+        fields['active_layers'] = sorted(config['active_layers'])
+    if fixed != (0,5) or 'target_layers' in config or 'active_layers' in config:
         fields.update(fixed_layers=list(fixed), target_layers=list(targets))
     return fields
 

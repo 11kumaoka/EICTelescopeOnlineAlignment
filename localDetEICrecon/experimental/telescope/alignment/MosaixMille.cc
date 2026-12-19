@@ -7,6 +7,7 @@
 #include "MosaixIdentity.h"
 #endif
 #include "../splitting/MosaixAlignmentSelection.h"
+#include "../splitting/MosaixCandidatePaths.h"
 #include <chrono>
 #include <optional>
 #include "NativeMilleModel.h"
@@ -115,6 +116,7 @@ class MosaixMilleProcessor final : public JEventProcessor {
 #endif
   std::mutex mutex;
   std::vector<::telescope::MosaixParameter> parameters;
+  std::vector<int> activeLayers;
   std::map<uint64_t, Sensor> sensors;
   std::map<Alignment::Version, Batch> batches;
   std::ofstream journal;
@@ -131,6 +133,7 @@ class MosaixMilleProcessor final : public JEventProcessor {
     if (auditFailures) identity["derivative_failure_audit"] = true;
     parameters = ::telescope::mosaixModel(identity.value("mode","yz"));
     const auto targets = ::telescope::mosaixTargets(identity);
+    activeLayers = ::telescope::mosaixActiveLayers(identity);
     const auto& geo = algorithms::GeoSvc::instance();
     const auto* decoder = geo.detector()->readout("MosaixHits").idSpec().decoder();
     const auto converter = geo.cellIDPositionConverter();
@@ -172,7 +175,7 @@ class MosaixMilleProcessor final : public JEventProcessor {
                   const MilleRecordMetadata& metadata, Json& report) {
     const auto& gctx = context.geometry;
     const auto converter = algorithms::GeoSvc::instance().cellIDPositionConverter();
-    // Use L0 as the common local reference, independent of trajectory storage order.
+    // Use the first active layer as the common local reference, independent of trajectory storage order.
     std::map<int, ActsExamples::ConstTrackStateProxy> states;
     for (const auto state : track.trackStatesReversed()) {
       if (!state.typeFlags().isMeasurement()) continue;
@@ -188,9 +191,10 @@ class MosaixMilleProcessor final : public JEventProcessor {
           !states.emplace(sensor.layer, state).second)
         throw std::runtime_error("Inconsistent MOSAIX track, measurement or surface");
     }
-    if (states.size() != 6 || track.nOutliers() != 0)
-      throw std::runtime_error("Invalid MOSAIX alignment selection");
-    const auto& first = states.at(0);
+    if (states.size() != activeLayers.size() || track.nOutliers() != 0 ||
+        !std::all_of(activeLayers.begin(), activeLayers.end(), [&](int layer) { return states.count(layer); }))
+      throw std::runtime_error("Invalid MOSAIX alignment selection / active_layers configuration");
+    const auto& first = states.at(activeLayers.front());
     Acts::BoundTrackParameters reference(first.referenceSurface().getSharedPtr(), first.smoothed(),
                                          first.smoothedCovariance(), track.particleHypothesis());
     if (diagnostics) report["reference"] = matrix(reference.parameters().head<4>());
@@ -331,6 +335,13 @@ public:
     }
 #endif
     if (sensors.empty()) initializeSensors(*geometry);
+    if (activeLayers.size() != 6) {
+      unsigned expectedMask = 0;
+      for (int layer : activeLayers) expectedMask |= 1u << layer;
+      const auto* paths = event->GetSingle<splitting::MosaixCandidatePaths>("MosaixCandidatePaths");
+      if (paths->activeLayerMask != expectedMask)
+        throw std::runtime_error("MOSAIX Mille active_layers differs from MXTF mask");
+    }
 #ifdef TELESCOPE_MILLE_ZMQ
     if (batchSize && state.snapshotHash.empty()) {
       state.snapshotHash = ::telescope::mosaixSnapshot(identity, context->version, (*snapshot)->correction);

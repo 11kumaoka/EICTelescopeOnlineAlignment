@@ -51,6 +51,23 @@ class PipelineTests(unittest.TestCase):
                                 for _, wire in self.sent for layer, tile, x, y, w in wire['hits']),
                          [(i, t, 11, t % 150, 1) for i in self.layers for t in times])
 
+    def test_five_planes_need_no_sixth_stream(self):
+        self.layers = tuple(range(5))
+        self.setUp()
+        pipeline = self.make()
+        rng = random.Random(812)
+        times = sorted(t for a, b in pipeline.cfg.intervals(0) for t in rng.sample(range(a, b), 90))
+        for i in self.layers:
+            raw = self.prefix(i) + b''.join(packet(t, ((t % 150, 1),)) for t in times) + heartbeat(1500)
+            pipeline.feed(time.monotonic_ns(), i, raw, self.publish)
+            pipeline.feed(time.monotonic_ns(), i, b'', self.publish)
+        pipeline.finish(time.monotonic_ns(), self.publish)
+        self.assertTrue(self.sent)
+        self.assertTrue(all(wire['active_layer_mask'] == 31 for _, wire in self.sent))
+        self.assertEqual(sorted((layer, wire['timeframe_id']*12+w)
+                                for _, wire in self.sent for layer, _, _, _, w in wire['hits']),
+                         [(i, t) for i in self.layers for t in times])
+
     def test_reversed_socket_arrival_preserves_wire_and_audit_indices(self):
         pipeline = self.make()
         rng = random.Random(812)

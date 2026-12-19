@@ -78,6 +78,9 @@ def replay(args, name, workers, enabled, frames, dynamic=False, measured=False):
               '-PMosaixSplitting:eventAlignment=1', f'-Ptelescope_zmq_source:alignment_volume={encode(4,0,0,0)}',
               f'-Ptelescope_zmq_source:alignment_first_sequence={2 if dynamic else len(frames)}',
               '-Ptelescope_zmq_source:alignment_global_y_mm=0.005']
+    if name == "five-plane":
+        params += ["-PMosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask=31",
+                   f"-PMosaixSplitting:alignmentConfig={Path('calibration/alignment/config/mosaix_five_yz.json').resolve()}"]
     if measured:
         params += ['-PMosaixMille:versioned=1', '-PMosaixMille:acceptedTracksPerBatch=1']
     params += podio_options(root)
@@ -87,6 +90,14 @@ def replay(args, name, workers, enabled, frames, dynamic=False, measured=False):
     children, tracks = [records(root, n) for n in ('children', 'tracks')]
     journal = sorted(map(json.loads, (root/'mille/events.jsonl').read_text().splitlines()),
                      key=lambda e: (e['tf'], e['event']))
+    if name == 'five-plane':
+        assert len(tracks) == len(journal) == len(frames)
+        assert all(t['alignmentDecisions'] == ['accepted'] and len(t['alignmentTracks']) == 1
+                   and t['alignmentTracks'][0]['measurements'] == 5 for t in tracks)
+        assert all(len(e['tracks']) == 1 for e in journal)
+        assert read(root/'mille/v0.stats.json')['accepted_tracks'] == len(frames)
+        assert len(list((root/'mille').glob('*.complete.json'))) == len(frames)
+        return
     if measured:
         assert tracks and len(journal) == len(tracks)
         if name == 'four-plane':
@@ -166,6 +177,9 @@ def main():
     four = [dict(timeframe_id=i, active_layer_mask=23, hits=[[l,0,120,30,1] for l in (0,1,2,4)])
             for i in range(4)]
     replay(args, 'four-plane', 1, 1, four, measured=True)
+    five = [dict(timeframe_id=i, active_layer_mask=31, hits=[[l,0,120,30,1] for l in range(5)])
+            for i in range(4)]
+    replay(args, 'five-plane', 1, 1, five, measured=True)
     if args.measured:
         frames, _ = inspect(args.measured.read_bytes())
         for enabled in (0,1):

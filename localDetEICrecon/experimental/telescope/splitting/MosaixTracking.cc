@@ -151,7 +151,7 @@ extern "C" void InitPlugin(JApplication* app) {
       }, app));
   app->Add(new JOmniFactoryGeneratorT<eicrecon::telescope::MosaixAlignmentTrackSelection_factory>(
       "MosaixAlignmentTrackSelection",
-      {"MosaixResolvedActsTracks", "MosaixResolvedActsStates", "MosaixMeasurements"},
+      {"MosaixResolvedActsTracks", "MosaixResolvedActsStates", "MosaixMeasurements", "MosaixCandidatePaths"},
       {"MosaixAlignmentActsTracks", "MosaixAlignmentActsStates", "MosaixAlignmentDecisions"}, app));
   std::string auditPath;
   app->SetDefaultParameter("mosaix_tracking_audit:output", auditPath, "Optional ACTS tracking audit JSONL");
