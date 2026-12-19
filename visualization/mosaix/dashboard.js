@@ -226,6 +226,11 @@ async function load(retry = true) {
             card.append(element('div', 'Log Z  ·  Peak bin ' + format(peak), 'scale'));
           }
         }
+        if (spec.name.startsWith('delta_time_')) {
+          const total = meta.entries[spec.name.replace('delta_time_', 'delta_window_')];
+          if (hist.fEntries < total)
+            card.append(element('div', 'Acquisition time missing for ' + format(total - hist.fEntries) + ' pairs', 'scale'));
+        }
         if (spec.name === 'layer_quality' && mask !== 63)
           head.append(element('span', 'Inactive: ' + layers.filter(i => !(mask & (1 << i)))
             .map(i => 'L' + i).join(', '), 'disabled-layers'));

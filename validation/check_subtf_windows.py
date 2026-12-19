@@ -11,8 +11,9 @@ from validation import check_direct_mxtf as direct, check_hit_mxtf as hit
 def check(directory):
     root = directory / 'builder'
     total = empty = zero = 0
-    with (root/'parents.jsonl').open() as parents, (root/'subtf-windows.jsonl').open() as windows:
-        for index, (raw, line) in enumerate(zip_longest(parents, windows)):
+    with (root/'parents.jsonl').open() as parents, (root/'subtf-windows.jsonl').open() as windows, \
+            (root/'acquisition.jsonl').open() as origins:
+        for index, (raw, line, origin) in enumerate(zip_longest(parents, windows, origins)):
             frame = json.loads(raw)['frame']
             row = json.loads(line)
             assert row['timeframe_id'] == frame['index'] == index
@@ -24,6 +25,15 @@ def check(directory):
                 bounds = {int(k[5:]): (c['window_begin'], c['window_end']) for k, c in frame['layers'].items()}
                 empty += not any(w['hits'] or w['late_hits'] for c in frame['layers'].values() for w in c['windows'])
                 assert row['sync']['trigger_ids'] == frame['trigger_ids']
+            timing = json.loads(origin)
+            if 'coverage' in frame:
+                if index == 0:
+                    first = frame['begin']
+                offset = frame['begin'] - first
+            else:
+                offset = min(v['window_begin'] - v['first_trigger_window'] for v in frame['layers'].values())
+            assert timing == dict(timeframe_id=index, run_id=row['run_id'], run_number=row['run_number'],
+                                  offset=offset)
             assert [v['layer_id'] for v in row['layers']] == sorted(bounds)
             for layer in row['layers']:
                 a, b = bounds[layer['layer_id']]
@@ -46,6 +56,7 @@ def main():
     for name in ('periodic', 'hit5', 'hit6'):
         out = root/name
         params = [f'-Pdd4hep:xml_files={root}/geometry.xml', '-PMosaixSplitting:reconstructOnly=1',
+                  f'-PMosaixMonitoring:acquisitionLog={out}/builder/acquisition.jsonl',
                   '-PMosaixMonitoring:snapshotEnabled=1', f'-PMosaixMonitoring:snapshotDirectory={out}/snapshots',
                   f'-PMosaixMonitoring:output={out}/monitoring.root']
         if name == 'periodic':
@@ -64,6 +75,10 @@ def main():
                 f'-Ptelescope_zmq_source:eos_file={out}/eos.json', 'mosaix-mxtf-ack:tcp://127.0.0.1:*'])
         check(out)
         meta = json.loads((out/'snapshots/latest.json').read_text())
+        entries = meta['entries']
+        for key in entries:
+            if key.startswith('delta_time_'):
+                assert entries[key] == entries[key.replace('delta_time_', 'delta_window_')]
         assert meta.get('active_layer_mask', 63) == (31 if name == 'hit5' else 63)
         assert meta['timeframes'] == json.loads((out/'builder/summary.json').read_text())['frames']
 

@@ -25,6 +25,7 @@
 #include <boost/multiprecision/cpp_int.hpp>
 #include <cmath>
 #include <fstream>
+#include <iostream>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -41,7 +42,8 @@ constexpr unsigned layers = 6;
 
 struct Configuration {
   std::string output = "monitoring.root";
-  std::string auditPath;
+  std::string auditPath, acquisitionLog;
+  unsigned windowsPerTF = 0;
   mosaix::monitoring::SnapshotConfig snapshots;
   unsigned reference = 0;
   int xBins = 240, yBins = 240;
@@ -75,6 +77,7 @@ struct Hit {
   double x, y;
   std::optional<Interval> time;
   std::optional<std::uint64_t> relative;
+  double windowSeconds;
 };
 
 template <class Hist, class... Args>
@@ -96,6 +99,8 @@ public:
         !std::isfinite(cfg.xMin) || !std::isfinite(cfg.xMax) || cfg.xMin >= cfg.xMax ||
         !std::isfinite(cfg.yMin) || !std::isfinite(cfg.yMax) || cfg.yMin >= cfg.yMax)
       throw std::invalid_argument("Invalid MosaixMonitoring axis, output or reference layer");
+    if (cfg.windowsPerTF && !cfg.acquisitionLog.empty())
+      throw std::invalid_argument("Choose acquisitionLog or windowsPerTF");
     ROOT::EnableThreadSafety();
     quality = histogram<TH1D>("timeframes", "Parent Timeslices", 4, 0., 4.);
     const char* labels[] = {"total", "empty", "incomplete", "completeness_unknown"};
@@ -197,14 +202,14 @@ public:
         throw std::runtime_error("MOSAIX RecHit has a non-finite transverse position");
       const auto& meta = tf->hits[id.index];
       hits[meta.layer].push_back({point.y, point.z, windows[id.index],
-          meta.nominal ? std::optional{meta.nominal->relativeWindow} : std::nullopt});
+          meta.nominal ? std::optional{meta.nominal->relativeWindow} : std::nullopt,
+          meta.nominal && meta.nominal->durationSeconds.denominator ?
+              double(meta.nominal->durationSeconds.numerator) / meta.nominal->durationSeconds.denominator : 0.});
     }
 
     std::lock_guard lock(data->mutex);
     data->checkMask(mask);
-    const auto now = std::chrono::steady_clock::now();
-    if (!origin) origin = now;
-    const double elapsed = std::chrono::duration<double>(now - *origin).count();
+    const auto offset = acquisitionOffset(*tf, header.getRunNumber());
     auto& totals = data->totals;
     if (!cfg.auditPath.empty()) {
       std::ofstream audit;
@@ -235,7 +240,7 @@ public:
       if (layer == cfg.reference) continue;
       correlate(layer, hits[cfg.reference], hits[layer]);
       if (tf->timeBasis != Info::TimeBasis::BoardTicks)
-        correlateWindows(layer, hits[cfg.reference], hits[layer], elapsed);
+        correlateWindows(layer, hits[cfg.reference], hits[layer], offset);
     }
     if (statistics) statistics->change(header.getRunNumber(), [&](auto& run) {
       ++run.processed;
@@ -323,17 +328,54 @@ private:
     std::unique_ptr<TH2D> trend;
   };
   std::array<WindowPlots, layers> windowsByLayer;
-  std::optional<std::chrono::steady_clock::time_point> origin;
+  // MXTF carries only TF-local IDs. Read a monotonic log once, retaining only
+  // entries for earlier parents still in flight on other JANA workers.
+  std::ifstream acquisition;
+  std::map<std::uint64_t, std::uint64_t> pending;
+  std::uint64_t nextIndex = 0;
+  bool invalidLog = false;
+
+  std::optional<std::uint64_t> acquisitionOffset(const Info& tf, int run) {
+    if (tf.timeBasis == Info::TimeBasis::DirectNominalWindow) return 0;
+    if (tf.timeBasis != Info::TimeBasis::TfRelativeWindow) return {};
+    if (cfg.windowsPerTF) {
+      if (tf.index > UINT64_MAX / cfg.windowsPerTF ||
+          std::ranges::any_of(tf.hits, [&](const auto& hit) {
+            return hit.nominal && hit.nominal->relativeWindow >= cfg.windowsPerTF;
+          })) return {};
+      return tf.index * cfg.windowsPerTF;
+    }
+    if (cfg.acquisitionLog.empty() || invalidLog) return {};
+    try {
+      if (!acquisition.is_open()) acquisition.open(cfg.acquisitionLog);
+      while (nextIndex <= tf.index) {
+        std::string line;
+        if (!std::getline(acquisition, line)) throw std::runtime_error("Missing TF origin");
+        const auto row = nlohmann::json::parse(line);
+        const auto& origin = row.at("offset");
+        if (row.at("run_id") != cfg.snapshots.runId || row.at("run_number") != run ||
+            row.at("timeframe_id") != nextIndex || !origin.is_number_unsigned())
+          throw std::runtime_error("Inconsistent TF origin");
+        pending.emplace(nextIndex++, origin.get<std::uint64_t>());
+      }
+      auto entry = pending.extract(tf.index);
+      if (!entry.empty()) return entry.mapped();
+    } catch (const std::exception& error) {
+      invalidLog = true;
+      std::cerr << "MosaixMonitoring: acquisition time unavailable: " << error.what() << '\n';
+    }
+    return {};
+  }
 
   void correlateWindows(unsigned layer, const std::vector<Hit>& reference,
-                        const std::vector<Hit>& other, double elapsed) {
+                        const std::vector<Hit>& other, std::optional<std::uint64_t> offset) {
     auto& plots = windowsByLayer[layer];
     if (!plots.delta) {
       const auto suffix = "_ref" + std::to_string(cfg.reference) + "_l" + std::to_string(layer);
       plots.delta = histogram<TH1D>(("delta_window" + suffix).c_str(),
           "All TF pairs;Target - reference [windows];Hit pairs", 65, -32.5, 32.5);
       plots.trend = histogram<TH2D>(("delta_time" + suffix).c_str(),
-          "All TF pairs;Monitor elapsed [s];Target - reference [windows]", 120, 0., 60., 65, -32.5, 32.5);
+          "All TF pairs;Acquisition elapsed [s];Target - reference [windows]", 256, 0., 0.0128, 65, -32.5, 32.5);
       plots.trend->SetCanExtend(TH1::kXaxis);
       for (unsigned radius = 0; radius <= 2; ++radius) {
         const auto tag = "_w" + std::to_string(radius) + suffix;
@@ -349,13 +391,15 @@ private:
     // Subtract before conversion to preserve small differences above 2^53.
     for (const auto& ref : reference) {
       if (!ref.relative) continue;
+      const bool timed = offset && ref.windowSeconds > 0 && *ref.relative <= UINT64_MAX - *offset;
+      const double elapsed = timed ? (*offset + *ref.relative) * ref.windowSeconds : 0.;
       for (const auto& target : other) {
         if (!target.relative) continue;
         const auto a = *ref.relative, b = *target.relative;
         const auto distance = b >= a ? b - a : a - b;
         const double delta = (b >= a ? 1. : -1.) * distance;
         plots.delta->Fill(delta);
-        plots.trend->Fill(elapsed, delta);
+        if (timed) plots.trend->Fill(elapsed, delta);
         for (auto radius = distance; radius <= 2; ++radius) {
           plots.x[radius]->Fill(ref.x, target.x);
           plots.y[radius]->Fill(ref.y, target.y);
@@ -432,6 +476,10 @@ extern "C" void InitPlugin(JApplication* app) {
   Configuration cfg;
   app->SetDefaultParameter("MosaixMonitoring:audit", cfg.auditPath, "Optional run, TF ID and alignment log");
   app->SetDefaultParameter("MosaixMonitoring:output", cfg.output, "New ROOT output file");
+  app->SetDefaultParameter("MosaixMonitoring:windowsPerTF", cfg.windowsPerTF,
+                           "Known fixed MXTF stride in windows (zero disables)");
+  app->SetDefaultParameter("MosaixMonitoring:acquisitionLog", cfg.acquisitionLog,
+                           "MXTF acquisition window offsets from the matching sender");
   app->SetDefaultParameter("MosaixMonitoring:referenceLayer", cfg.reference, "Correlation reference layer (0–5)");
   app->SetDefaultParameter("MosaixMonitoring:xBins", cfg.xBins, "Number of transverse X bins");
   app->SetDefaultParameter("MosaixMonitoring:xMin", cfg.xMin, "Lower transverse X bound in mm");
