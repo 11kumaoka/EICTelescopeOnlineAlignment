@@ -1,5 +1,7 @@
 # MOSAIX Hit, Track and Alignment Monitoring
 
+Data quality の [Sub-Timeframe Window 数の表示手順](MOSAIX_SUBTF_WINDOWS.md)
+
 ## Beamtest quick start
 
 `feature/mosaix-beamtest` のルートから実行する。以下の例はホストで

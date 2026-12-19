@@ -1,0 +1,14 @@
+#subtf {display:none}
+#plots[data-view=quality] + #subtf {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin:24px 0}
+#subtf .subtf-head,#subtf .subtf-legend {display:flex;align-items:center;gap:12px;flex-wrap:wrap;grid-column:1/-1}
+#subtf h2,#subtf h3 {margin:0;font-size:17px}
+#subtf .subtf-head span,#subtf p {font-size:13px;color:var(--muted)}
+#subtf .subtf-legend button {border:1px solid var(--border);border-left:6px solid var(--layer);border-radius:5px;background:white;padding:7px 11px;font-variant-numeric:tabular-nums}
+#subtf .subtf-legend button[aria-pressed=false] {opacity:.6}
+#subtf .subtf-legend button:disabled {cursor:default}
+#subtf h3 {font-size:15px;padding:14px 18px;border-bottom:1px solid var(--border)}
+#subtf svg {width:100%;height:auto;display:block;cursor:crosshair;text-anchor:middle;overflow:visible}
+#subtf text {font:13px system-ui;fill:#526477}
+#subtf text.caption {font-weight:600;fill:#243b54}
+#subtf p {margin:12px 18px;font-variant-numeric:tabular-nums;white-space:pre-wrap}
+@media(max-width:1020px){#plots[data-view=quality] + #subtf {grid-template-columns:1fr}}
