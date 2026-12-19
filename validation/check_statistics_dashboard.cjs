@@ -12,6 +12,12 @@ fs.mkdirSync(output);
 const source = path.join(run,'snapshots');
 const name = fs.readdirSync(source).find(n=>n.startsWith('statistics-'));
 const lines = fs.readFileSync(path.join(source,name),'utf8').trim().split('\n');
+const initial = JSON.parse(lines[0]);
+// Consecutive samples may have the same count while workers are busy.
+const next = lines.findIndex(line => JSON.parse(line).processed > initial.processed);
+assert(next > 0, 'Expected a later sample with more processed timeframes');
+const count = n => n.toLocaleString('en-US');
+console.log('Initial processed TF', initial.processed);
 const active = path.join(output,name);
 const meta = JSON.parse(fs.readFileSync(path.join(source,'latest.json')));
 for (const file of [meta.file,'latest.json'])
@@ -37,14 +43,15 @@ fs.writeFileSync(active,lines[0]+'\n'+lines[1].slice(0,10));
     const fields = panel.locator('dd');
     await selector.waitFor();
     assert.equal(await selector.locator('option').count(),2);
-    assert.equal(await fields.first().textContent(),String(JSON.parse(lines[0]).received));
+    assert.equal(await fields.first().textContent(),count(initial.received));
+    assert.equal(await fields.nth(1).textContent(),count(initial.processed));
     await page.click('#toggle');
-    fs.appendFileSync(active,lines[1].slice(10)+'\n');
+    fs.appendFileSync(active,lines.slice(1,next+1).join('\n').slice(10)+'\n');
     await page.waitForTimeout(1300);
-    assert.equal(await fields.nth(1).textContent(),'0');
+    assert.equal(await fields.nth(1).textContent(),count(initial.processed));
     await page.click('#toggle');
-    await panel.locator('dd').nth(1).getByText(String(JSON.parse(lines[1]).processed),{exact:true}).waitFor();
-    fs.appendFileSync(active,lines.slice(2).join('\n')+'\n');
+    await panel.locator('dd').nth(1).getByText(count(JSON.parse(lines[next]).processed),{exact:true}).waitFor();
+    fs.appendFileSync(active,lines.slice(next+1).join('\n')+'\n');
     await panel.getByText('v1',{exact:true}).waitFor();
     assert.deepEqual(await fields.allTextContents(),['7,200','7,200','5,820','5,672',
       (445300/5304).toFixed(2)+'%','843','v1']);
