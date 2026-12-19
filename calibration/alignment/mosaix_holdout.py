@@ -5,7 +5,7 @@ import json
 
 import numpy as np
 
-from calibration.alignment.mosaix import geometry
+from calibration.alignment.mosaix import geometry, layer_moves
 from calibration.alignment.mosaix_approval import read
 from calibration.reconstruction.mosaix import audit, reconstruct
 from research_common import digest
@@ -68,7 +68,12 @@ def disjoint(training, holdout):
                        training_sha256=digest(training), holdout_sha256=digest(holdout), shared_tracks=0)
 
 
-def append_move(config, moves):
+def restore(config, snapshot):
+    for rotations in snapshot.get('rotation_history_rad', []):
+        config['updates'].append({key: dict(translation_mm=[0.]*3, rotation_vector_rad=r)
+                                  for key, r in rotations.items()})
+    # Translations of the pivot are global, independent of the ordered rotations.
+    moves = snapshot['cumulative_mm']
     config['updates'].append({str(layer): dict(translation_mm=moves[str(layer)],
                                               rotation_vector_rad=[0., 0., 0.])
                               for layer in range(1, 5)})
@@ -164,17 +169,15 @@ def evaluate(folder, args, active, candidate, stream, clean, n, *, target=None):
         raise ValueError('Wrong reconstruction compact')
     base = copy.deepcopy(config)
     if active['version']:
-        append_move(config, active['cumulative_mm'])
+        restore(config, active)
     fingerprint = digest(stream)
     before = replay(folder/'before', config, stream, n, args)
     if target is not None:
         # Reconstruct each absolute version from the same immutable startup compact.
-        config, moves = base, target['cumulative_mm']
+        config = base
+        restore(config, target)
     else:
-        moves = {str(i): [0., 0., 0.] for i in range(1, 5)}
-        for e in candidate['estimates']:
-            moves[str(e['layer'])]['XYZ'.index(e['axis'])] = e['value']
-    append_move(config, moves)
+        config['updates'].append(layer_moves(candidate['estimates']))
     after = replay(folder/'after', config, stream, n, args)
     for name in ('before', 'after'):
         if read(folder/name/'replay.json')['sha256'] != fingerprint or digest(stream) != fingerprint:

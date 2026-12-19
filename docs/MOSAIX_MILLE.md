@@ -1,5 +1,8 @@
 # MOSAIX six-plane Mille output
 
+For configurable layer rotations, see [MOSAIX rotation configuration and validation](MOSAIX_ROTATIONS.md).
+The Y/Z labels described below are the default.
+
 Build the [splitting and streaming targets](MOSAIX_TIMEFRAME_SPLITTING.md)
 with `-DTELESCOPE_BUILD_MILLE_PROBE=ON` and a Mille installation selected by
 `research_common.prefix()`. The pinned image needs a ROOT 6.38 build of Mille. Build target `MosaixMille` in the same directory.

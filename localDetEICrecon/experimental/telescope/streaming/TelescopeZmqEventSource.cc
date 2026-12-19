@@ -519,6 +519,7 @@ void TelescopeZmqEventSource::publishMosaixState(uint64_t sequence) {
   if (m_managed) {
     // Complete absolute overrides plus the immutable base compact define the whole geometry.
     m_history.push_back({m_liveTransforms, m_active.at("cumulative_mm"),
+                         m_active.value("rotation_history_rad", nlohmann::json::array()),
                          m_active.at("snapshot_sha256").get<std::string>()});
     if (m_active.contains("restore_version")) {
       m_active["rollback_unix_ns"] = m_active.at("applied_unix_ns");
@@ -563,6 +564,7 @@ void TelescopeZmqEventSource::restoreMosaix(const nlohmann::json& request,
   m_approved = request;
   m_approved["parent_snapshot_sha256"] = request.at("snapshot_sha256");
   m_approved["cumulative_mm"] = saved.cumulative;
+  m_approved["rotation_history_rad"] = saved.rotations;
 }
 
 void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
@@ -576,7 +578,7 @@ void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
     if (!m_alignment->schedule(1, 2, sequence, displaced)) throw JException("Fault fixture failed");
     m_approved = {{"schema","isolated-test-displacement"},{"parent_version",1},
                   {"parent_snapshot_sha256",m_active.at("snapshot_sha256")}};
-    for (auto key : {"identity","run_id","run_number","cumulative_mm"}) m_approved[key] = m_active.at(key);
+    for (auto key : {"identity","run_id","run_number","cumulative_mm","rotation_history_rad"}) m_approved[key] = m_active.at(key);
     auto& y = m_approved["cumulative_mm"]["2"][1];
     y = y.get<double>() + .006;
     m_liveTransforms = std::move(displaced);
@@ -613,6 +615,24 @@ void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
         throw std::invalid_argument("Missing sensor corrections");
       const auto geometry = algorithms::ActsSvc::instance().acts_geometry_provider();
       std::set<std::uint64_t> seen;
+      // Freeze all pivots before changing any tile. Approval verified layer-major order.
+      std::array<Acts::Vector3,4> pivots;
+      const bool mosaix = GetLevel() == JEventLevel::Timeslice;
+      if (mosaix) {
+        for (int layer=1; layer<=4; ++layer) {
+          auto& pivot = pivots[layer-1];
+          pivot.setZero();
+          for (int tile=0; tile<12; ++tile) {
+            auto id = eic::telescope::streaming::mosaixCellID(layer,tile,0,0);
+            auto* element = dynamic_cast<const telescope::AlignedDD4hepDetectorElement*>(
+                geometry->surfaceMap().at(id)->surfacePlacement());
+            if (!element) throw std::invalid_argument("Missing MOSAIX detector element");
+            pivot += transforms.try_emplace(id, element->nominalTransform()).first->second.translation();
+          }
+          pivot /= 12.;
+        }
+      }
+      size_t index = 0;
       for (const auto& correction : corrections) {
         const auto volume = correction.at("volume_id").get<std::uint64_t>();
         if (GetLevel() == JEventLevel::Timeslice && (volume & 255U) != kMosaixSystem)
@@ -626,10 +646,16 @@ void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
             !r.allFinite() || !std::isfinite(r.norm()))
           throw std::invalid_argument("Invalid candidate sensor correction");
         auto& transform = transforms.try_emplace(volume, element->nominalTransform()).first->second;
-        transform.translation() += t;
         if (r.norm() != 0.) {
-          transform.linear() = (Eigen::AngleAxisd(r.norm(), r.normalized()) * transform.linear()).eval();
+          const Eigen::AngleAxisd turn(r.norm(), r.normalized());
+          if (mosaix) {
+            const auto& pivot = pivots.at(index/12);
+            transform.translation() = (pivot + turn * (transform.translation()-pivot)).eval();
+          }
+          transform.linear() = (turn * transform.linear()).eval();
         }
+        transform.translation() += t;
+        ++index;
         if (!transform.matrix().allFinite())
           throw std::invalid_argument("Non-finite candidate transform");
       }

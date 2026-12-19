@@ -13,7 +13,7 @@ import numpy as np
 
 from calibration.alignment.mille import profile, records
 from calibration.alignment.pede import read_pede
-from calibration.alignment.mosaix import LABELS, parse_result
+from calibration.alignment.mosaix import LABELS as LABELS, parse_result, model, estimates
 from calibration.reconstruction.operations import environment
 from research_common import digest, prefix, write_json
 
@@ -48,6 +48,15 @@ def independent_solution(binary, labels, count, mosaix):
     return expected, normal
 
 
+def pede_errors(normal, identity):
+    # Keep the original translation-only cross-check and its fixture contract.
+    if identity.get("mode", "yz") == "yz":
+        return np.sqrt(np.linalg.inv(normal).diagonal())
+    # run_pede gives every free parameter a unit pre-sigma. Pede reports
+    # errors from the stabilized inversion, even without regularization.
+    return np.sqrt(np.linalg.inv(normal + np.eye(len(normal))).diagonal())
+
+
 def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
     started_ns = time.time_ns()
     metadata = json.loads(receipt.read_text())
@@ -57,9 +66,10 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
     binary = receipt.with_name(stem + ".mille.dat")
     events = metadata["events"]
     if mosaix:
+        mapping = model(metadata.get("identity", {}))
         schema = "mosaix-versioned-mille-batch-v1"
         identities = [(e["run_number"], e["tf_id"], e["event_number"], e["track_index"]) for e in events]
-        if (metadata["batch_size"] != count or set(labels) != set(LABELS)
+        if (metadata["batch_size"] != count or labels != list(mapping)
                 or metadata["status"] != "pending" or metadata["applied"] is not False
                 or any(e["version"] != version or e["run_number"] != metadata["run_number"]
                        or e["record"] != i for i, e in enumerate(events))
@@ -98,18 +108,23 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
     extra = {}
     state = "fitted"
     if mosaix:
-        _, errors = parse_result(job / "millepede.res")
+        _, errors = parse_result(job / "millepede.res", mapping)
         if "No rank defect of the symmetric matrix" not in (job / "millepede.log").read_text():
             raise ValueError("Pede rank check failed")
-        if not np.allclose([errors[k] for k in labels], np.sqrt(np.linalg.inv(normal).diagonal()),
+        if not np.allclose([errors[k] for k in labels], pede_errors(normal, metadata.get("identity", {})),
                            rtol=1e-4, atol=0):
             raise ValueError("Unexpected MOSAIX parameter errors")
         if status[0] == "1":
             state = "fitted_with_warnings"
-        extra = dict(rank=len(labels), binary_sha256=before,
+        covariance = np.linalg.inv(normal)
+        sigma = np.sqrt(covariance.diagonal())
+        eigenvalues = np.linalg.eigvalsh(normal)
+        extra = dict(rank=int(np.linalg.matrix_rank(normal)), binary_sha256=before,
+                     normal_eigenvalues=eigenvalues.tolist(), data_only_errors=sigma.tolist(),
+                     condition_number=float(np.linalg.cond(normal)),
+                     correlation=(covariance/np.outer(sigma, sigma)).tolist(),
                      warning=" ".join(status[1:]) if status[0] == "1" else None,
-                     estimates=[dict(label=k, layer=l, axis=a, unit="mm", value=fitted[k], error=errors[k])
-                                for k, (l, a) in LABELS.items()])
+                     estimates=estimates(mapping, fitted, errors))
     return {**extra, "status": state, "parent_version": version, "batch_sequence": ordinal,
             "parameters": fitted, "pede_status": status[0],
             "holdout_validated": False, "applied": False,
@@ -229,7 +244,7 @@ def fit_mosaix(args, receipt, job):
             result.update({k: m[k] for k in ("identity", "run_id", "snapshot_sha256", "fit_id", "binary_sha256")})
             result["receipt_sha256"] = digest(receipt)
         publish_json(job / "result.json", result)
-        result.update(solve_batch(receipt, job, list(LABELS), args.tracks, args.build.resolve(),
+        result.update(solve_batch(receipt, job, list(model(m.get("identity", {}))), args.tracks, args.build.resolve(),
                                   args.timeout, mosaix=True))
         result["res_sha256"] = digest(job/"millepede.res")
     except Exception as error:
@@ -276,18 +291,16 @@ def main():
         args.holdout = args.holdout.resolve()
         args.geometry = args.geometry.resolve()
         identities = holdout_identities(args.holdout)
-    if args.mosaix:
-        labels = list(LABELS)
-    else:
+    if not args.mosaix:
         config_bytes = args.config.read_bytes()
         import hashlib
         config_sha = hashlib.sha256(config_bytes).hexdigest()
         config = json.loads(config_bytes)
         labels = [item["label"] for item in config["parameters"]]
-    if (not labels or any(type(label) is not int or label <= 0 for label in labels)
-            or len(labels) != len(set(labels)) or not math.isfinite(args.timeout)
-            or min(args.tracks, args.timeout) <= 0):
-        parser.error("Unique positive labels, batch size and timeout are required")
+        if not labels or any(type(k) is not int or k <= 0 for k in labels) or len(labels) != len(set(labels)):
+            parser.error("Unique positive labels are required")
+    if not math.isfinite(args.timeout) or min(args.tracks, args.timeout) <= 0:
+        parser.error("Positive batch size and timeout are required")
     jobs = args.jobs.resolve()
     jobs.mkdir(parents=True, exist_ok=True)
     claimed = set()

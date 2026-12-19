@@ -2,6 +2,8 @@
   "consecutive": 2,
   "min_pairs": 1000,
   "max_error_mm": 0.0004,
+  "max_error_rad": 0.0001,
+  "max_correction_bound_rad": 0.0005,
   "max_correction_bound_mm": 0.0025,
   "max_bias_um": 0.65,
   "max_chi2_ndf": 1.25,

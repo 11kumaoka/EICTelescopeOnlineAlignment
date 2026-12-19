@@ -1,6 +1,7 @@
 // Six-plane MOSAIX alignment, one official double precision record per selected track.
 #include "AlignmentContextFactory.h"
 #include "VersionedMille.h"
+#include "MosaixParameters.h"
 #ifdef TELESCOPE_MILLE_ZMQ
 #include "MosaixIdentity.h"
 #endif
@@ -44,14 +45,6 @@ Json matrix(const Eigen::MatrixBase<Derived>& m) {
   }
   return result;
 }
-
-// NativeEquation columns: global X,Y,Z (mm), then rotations X,Y,Z (rad).
-struct Parameter {
-  int column;
-  const char* name;
-  int label(int layer) const { return 800000 + 100 * layer + column + 1; }
-};
-constexpr std::array parameters{Parameter{1, "global_y"}, Parameter{2, "global_z"}};
 
 struct Sensor {
   int layer, tile;
@@ -120,12 +113,16 @@ class MosaixMilleProcessor final : public JEventProcessor {
   }
 #endif
   std::mutex mutex;
+  std::vector<::telescope::MosaixParameter> parameters;
   std::map<uint64_t, Sensor> sensors;
   std::map<Alignment::Version, Batch> batches;
   std::ofstream journal;
 
   void initializeSensors(const ActsGeometryProvider& geometry) {
     requireDeterministicGeometry(geometry);
+    const auto config = GetApplication()->GetJParameterManager()->GetParameterValue<std::string>(
+        "MosaixSplitting:alignmentConfig");
+    parameters = ::telescope::mosaixModel(::telescope::mosaixMode(config));
     const auto& geo = algorithms::GeoSvc::instance();
     const auto* decoder = geo.detector()->readout("MosaixHits").idSpec().decoder();
     const auto converter = geo.cellIDPositionConverter();
@@ -210,7 +207,18 @@ class MosaixMilleProcessor final : public JEventProcessor {
       Eigen::LLT<Acts::SquareMatrix2> factor(covariance);
       if (factor.info() != Eigen::Success) throw std::runtime_error("Invalid MOSAIX covariance");
       const Acts::SquareMatrix2 w = factor.matrixL().solve(Acts::SquareMatrix2::Identity());
-      const auto eq = nativeEquation(geometry, reference, surface, gctx);
+      auto eq = nativeEquation(geometry, reference, surface, gctx);
+      // The symmetric 6x2 layout has its layer origin at the current tile centroid.
+      // A global left rotation also translates each tile by axis x lever.
+      Acts::Vector3 pivot = Acts::Vector3::Zero();
+      for (int tile=0; tile<12; ++tile) {
+        auto id = eic::telescope::streaming::mosaixCellID(layer,tile,0,0);
+        pivot += sensors.at(id).surface->localToGlobalTransform(gctx).translation();
+      }
+      pivot /= 12.;
+      const Acts::Vector3 lever = surface.localToGlobalTransform(gctx).translation() - pivot;
+      for (int axis=0; axis<3; ++axis)
+        eq.global.col(3+axis) += eq.global.leftCols<3>() * Acts::Vector3::Unit(axis).cross(lever);
       const Acts::Vector2 residual = w * (measured - eq.prediction);
       const Acts::Matrix<2,4> local = w * eq.local;
       const Acts::Matrix<2,6> global = w * eq.global;

@@ -6,10 +6,10 @@ import time
 
 import numpy as np
 
-from calibration.alignment.mosaix import LABELS
+from calibration.alignment.mosaix import model, unit
 from calibration.alignment.mosaix_approval import build_candidate, publish, read, Stale
 from calibration.alignment.mosaix_holdout import disjoint, evaluate
-from calibration.alignment.versioned_pede import independent_solution
+from calibration.alignment.versioned_pede import independent_solution, pede_errors
 from research_common import digest
 
 WARNING = 'Ended with warnings (bad measurements)'
@@ -17,12 +17,14 @@ WARNING = 'Ended with warnings (bad measurements)'
 
 def policy(path):
     rules = read(path)
+    # Legacy translation-only policies give no permission for angular steps.
+    rules.setdefault('max_increment_rad', 0.)
     if rules['schema'] != 'mosaix-quality-v1' or rules['allowed_warning'] not in (None, WARNING):
         raise ValueError('Unsupported policy or warning')
     for key in ('min_tracks', 'min_common'):
         if type(rules[key]) is not int or rules[key] < 2:
             raise ValueError(key)
-    for key in ('max_increment_mm', 'min_bias_gain_um', 'min_significance', 'noninferiority_z',
+    for key in ('max_increment_mm', 'max_increment_rad', 'min_bias_gain_um', 'min_significance', 'noninferiority_z',
                 'max_acceptance_loss', 'max_outlier_rate_increase', 'max_residual_rms_increase_um',
                 'max_reversal_fraction'):
         if type(rules[key]) not in (float, int) or not math.isfinite(rules[key]) or rules[key] < 0:
@@ -48,18 +50,23 @@ def physics_checks(metrics, rules):
 
 def fit_checks(fit, rules):
     estimates = fit.get('estimates', [])
+    identity = fit.get('identity', {})
+    mapping = model(identity)
     code = fit.get('pede_status')
     return dict(
         pede_exit=fit.get('exit_code') == 0 and code in ('0', '1') and
                   fit.get('status') == ('fitted' if code == '0' else 'fitted_with_warnings'),
         warning=(code == '0' or (code == '1' and rules['allowed_warning'] == WARNING
                                   and fit.get('warning') == WARNING)),
-        labels=[e['label'] for e in estimates] == list(LABELS),
-        rank=fit.get('rank') == 8,
+        labels=[e['label'] for e in estimates] == list(mapping),
+        rank=fit.get('rank') == len(mapping),
+        automatic_mode=identity.get('mode', 'yz') in ('yz', 'yzrx'),
         finite=bool(estimates) and all(math.isfinite(e['value']) and math.isfinite(e['error'])
                                        and e['error'] > 0 for e in estimates),
         track_count=fit.get('accepted_tracks', 0) >= rules['min_tracks'],
-        increment_limit=bool(estimates) and all(abs(e['value']) <= rules['max_increment_mm'] for e in estimates))
+        increment_limit=bool(estimates) and all(
+            abs(e['value']) <= rules['max_increment_'+unit(axis)]
+            for e, (_, axis) in zip(estimates, mapping.values())))
 
 
 def require(checks):
@@ -113,12 +120,13 @@ def assess(args, job):
         if job.name != f'v{parent}-batch-{batch}' or candidate['result_sha256'] != digest(job/'result.json'):
             raise ValueError('Job identity mismatch')
         checks['independent_solution'] = False
-        values, normal = independent_solution(job/'mille.dat', list(LABELS), fit['accepted_tracks'], True)
-        errors = np.sqrt(np.linalg.inv(normal).diagonal())
+        values, normal = independent_solution(job/'mille.dat', list(model(fit['identity'])), fit['accepted_tracks'], True)
+        errors = pede_errors(normal, fit['identity'])
         if not np.isfinite(values).all() or not np.isfinite(errors).all():
             raise ValueError('Non-finite independent solution')
-        record['independent_mm'] = values.tolist()
-        record['independent_errors_mm'] = errors.tolist()
+        legacy = 'mode' not in fit['identity']
+        record['independent_mm' if legacy else 'independent_values'] = values.tolist()
+        record['independent_errors_mm' if legacy else 'independent_errors'] = errors.tolist()
         checks['independent_solution'] = bool(
             np.allclose(values, [e['value'] for e in candidate['estimates']], rtol=1e-4, atol=2e-8)
             and np.allclose(errors, [e['error'] for e in candidate['estimates']], rtol=1e-4, atol=0)

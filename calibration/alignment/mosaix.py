@@ -9,11 +9,39 @@ from calibration.alignment.pede import read_pede
 from geometry.mosaix import Geometry
 from research_common import digest
 
-LABELS = {800000 + 100*layer + i: (layer, axis)
-          for layer in range(1, 5) for i, axis in enumerate('YZ', 2)}
+AXES = ('Y', 'Z', 'Rx', 'Ry', 'Rz')
+MODES = {'yz': AXES[:2], 'yzrx': AXES[:3], 'full': AXES,
+         **{axis: (axis,) for axis in AXES[2:]}}
 
 
-def parse_result(path):
+def model(identity):
+    axes = MODES[identity.get('mode', 'yz')]
+    return {800002 + 100*layer + AXES.index(axis): (layer, axis)
+            for layer in range(1, 5) for axis in axes}
+
+
+LABELS = model({})
+
+
+def unit(axis):
+    return 'rad' if axis.startswith('R') else 'mm'
+
+
+def estimates(labels, values, errors):
+    return [dict(label=k, layer=l, axis=a, unit=unit(a), value=values[k], error=errors[k])
+            for k, (l, a) in labels.items()]
+
+
+def layer_moves(parameters):
+    moves = {str(i): dict(translation_mm=[0.]*3, rotation_vector_rad=[0.]*3) for i in range(1, 5)}
+    for e in parameters:
+        axis = e['axis']
+        key = 'rotation_vector_rad' if unit(axis) == 'rad' else 'translation_mm'
+        moves[str(e['layer'])][key]['XYZ'.index(axis[-1].upper())] = e['value']
+    return moves
+
+
+def parse_result(path, labels=LABELS):
     """Reject duplicate or invalid rows before the shared reader collapses labels."""
     errors = {}
     for line in path.read_text().splitlines():
@@ -23,13 +51,13 @@ def parse_result(path):
         if len(fields) < 5 or not fields[0].isdigit():
             raise ValueError('Malformed MOSAIX Pede result')
         label = int(fields[0])
-        if label in errors or label not in LABELS:
+        if label in errors or label not in labels:
             raise ValueError('Duplicate or unknown alignment label')
         if not all(math.isfinite(float(value)) for value in fields[1:]) or float(fields[4]) <= 0:
             raise ValueError('Non-finite result or invalid Pede error')
         errors[label] = float(fields[4])
     values = read_pede(path)
-    if values.keys() != LABELS.keys():
+    if values.keys() != labels.keys():
         raise ValueError('Missing MOSAIX alignment label')
     return values, errors
 
