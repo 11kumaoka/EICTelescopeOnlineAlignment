@@ -120,6 +120,10 @@ public:
 
     std::lock_guard lock(data->mutex);
     data->checkMask(mask);
+    auto& pending = data->pending[{parent.GetRunNumber(), parent.GetEventNumber()}];
+    if (!pending.children.insert(event->GetEventNumber()).second)
+      throw std::runtime_error("Duplicate MOSAIX child in track monitoring");
+    pending.tracks += fits.size();
     auto& stats = (*data->totals.tracks)[std::to_string(event->GetRunNumber())][version];
     ++stats.events;
     data->multiplicity->Fill(fits.size());
@@ -145,6 +149,10 @@ void configureTracks(JApplication* app, const std::shared_ptr<MonitoringState>& 
   bool enabled = false;
   app->SetDefaultParameter("MosaixMonitoring:trackEnabled", enabled, "Monitor resolved MOSAIX ACTS tracks");
   if (!enabled) return;
+  auto& window = data->totals.timeframeTracks.window;
+  app->SetDefaultParameter("MosaixMonitoring:meanTracksWindow", window,
+                           "Trailing number of parent timeframes per run");
+  if (window < 1) throw std::runtime_error("MosaixMonitoring:meanTracksWindow must be positive");
   Axis residualX{400, -100, 100}, residualY{400, -100, 100};
   Axis chi2{200, 0, 100}, ratio{200, 0, 10}, ndf{31, -0.5, 30.5};
   Axis measurements{11, -0.5, 10.5}, multiplicity{21, -0.5, 20.5};

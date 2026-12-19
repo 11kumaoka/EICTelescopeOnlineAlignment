@@ -1,6 +1,7 @@
 #include "SnapshotWriter.h"
 
 #include <TFile.h>
+#include <TGraph.h>
 #include <TObjString.h>
 #include <TUUID.h>
 #include <nlohmann/json.hpp>
@@ -21,6 +22,43 @@
 #include <stdexcept>
 
 namespace mosaix::monitoring {
+
+// Build ROOT objects outside the event lock. Sparse IDs are graph coordinates,
+// never empty bins. Reset the rolling sum at every run boundary.
+void TimeframeTracks::write() const {
+  std::uint64_t peak = 0;
+  for (const auto& [run, counts] : runs)
+    for (const auto& [id, n] : counts) peak = std::max(peak, n);
+  if (peak >= std::numeric_limits<int>::max() - 2)
+    throw std::overflow_error("Too many tracks per MOSAIX timeframe");
+  TH1D multiplicity("track_multiplicity", "Track Multiplicity;Tracks per parent timeframe;Timeframes",
+                    static_cast<int>(peak + 1), -0.5, peak + 0.5);
+  multiplicity.SetDirectory(nullptr);
+  for (const auto& [run, counts] : runs) {
+    const auto suffix = runs.size() == 1 ? std::string{} : "_run" + std::to_string(run);
+    TGraph tracks, mean;
+    tracks.SetName(("tracks_per_timeframe" + suffix).c_str());
+    mean.SetName(("mean_tracks_per_timeframe" + suffix).c_str());
+    auto first = counts.begin();
+    std::uint64_t sum = 0;
+    for (const auto& [id, n] : counts) {
+      multiplicity.Fill(n);
+      sum += n;
+      if (tracks.GetN() >= window) sum -= (first++)->second;
+      tracks.AddPoint(id, n);
+      mean.AddPoint(id, static_cast<double>(sum) / std::min(window, tracks.GetN()));
+    }
+    // ROOT creates the axis histogram when parsing titles with semicolons.
+    tracks.SetTitle("Tracks per Timeframe;Parent Timeframe ID;Tracks");
+    mean.SetTitle(("Mean Tracks per Timeframe;Parent Timeframe ID;Mean tracks (" +
+                   std::to_string(window) + " TF)").c_str());
+    if (tracks.Write() <= 0 || mean.Write() <= 0)
+      throw std::runtime_error("Cannot write MOSAIX timeframe graphs");
+  }
+  if (multiplicity.Write() <= 0)
+    throw std::runtime_error("Cannot write MOSAIX track multiplicity");
+}
+
 namespace {
 namespace fs = std::filesystem;
 using Clock = std::chrono::steady_clock;
@@ -43,6 +81,7 @@ void writeRoot(const fs::path& path, const Snapshot& data, const std::string& me
   for (const auto& h : data.histograms) {
     if (h->Write() <= 0) throw std::runtime_error("cannot write " + std::string(h->GetName()));
   }
+  if (data.tracks) data.timeframeTracks.write();
   if (TObjString(metadata.c_str()).Write("snapshot_metadata") <= 0)
     throw std::runtime_error("cannot write snapshot metadata");
   file.Close();
@@ -58,7 +97,11 @@ void publish(const fs::path& directory, const fs::path& target, const Snapshot& 
                 {"captured_unix_ms", millis}, {"run_id", cfg.runId},
                 {"timeframes", data.timeframes}, {"reference_layer", reference},
                 {"active_layer_mask", data.activeLayerMask}, {"alignment_versions", data.versions}};
-  if (data.tracks) metadata["track_summary"] = *data.tracks;
+  if (data.tracks) {
+    metadata["track_summary"] = *data.tracks;
+    metadata["mean_tracks_window"] = data.timeframeTracks.window;
+    metadata["entries"]["track_multiplicity"] = data.timeframes;
+  }
   metadata["run_numbers"] = Json::object();
   for (const auto& [run, count] : data.runs)
     metadata["run_numbers"][std::to_string(run)] = count;

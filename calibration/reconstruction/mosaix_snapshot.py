@@ -3,9 +3,23 @@ import json
 
 
 def compare_snapshot(final, snap, meta):
+    expected = 75 if any(k.startswith("delta_window_") for k in meta["entries"]) else 35
+    if "mean_tracks_window" in meta:
+        expected += 1
+        if meta["entries"].get("track_multiplicity") != meta["timeframes"]:
+            raise ValueError("Invalid parent track multiplicity")
+        for run, count in meta["run_numbers"].items():
+            suffix = f"_run{run}" if len(meta["run_numbers"]) > 1 else ""
+            for key in ("tracks_per_timeframe", "mean_tracks_per_timeframe"):
+                a, b = final.Get(key + suffix), snap.Get(key + suffix)
+                if not a or not b or a.GetN() != count or b.GetN() != count:
+                    raise ValueError(f"Invalid timeframe graph {key}{suffix}")
+                if any(a.GetPointX(i) != b.GetPointX(i) or a.GetPointY(i) != b.GetPointY(i)
+                       for i in range(count)):
+                    raise ValueError(f"Snapshot graph mismatch {key}{suffix}")
     if (json.loads(str(final.Get("track_summary").GetString())) != meta["track_summary"]
             or json.loads(str(snap.Get("snapshot_metadata").GetString())) != meta
-            or len(meta["entries"]) != (75 if any(k.startswith("delta_window_") for k in meta["entries"]) else 35)):
+            or len(meta["entries"]) != expected):
         raise ValueError("Snapshot metadata or histogram inventory")
     for name, entries in meta["entries"].items():
         a, b = final.Get(name), snap.Get(name)

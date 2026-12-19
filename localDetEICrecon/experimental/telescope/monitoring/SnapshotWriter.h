@@ -22,7 +22,15 @@ struct SnapshotConfig {
   std::string runId;
 };
 
+// Completed parents only. Ordered by source ID, independent of worker completion.
+struct TimeframeTracks {
+  int window = 100;
+  std::map<int, std::map<std::uint64_t, std::uint64_t>> runs;
+  void write() const;
+};
+
 struct Snapshot {
+  TimeframeTracks timeframeTracks;
   std::uint64_t revision = 0;
   std::optional<TrackSummary> tracks;
   std::uint64_t timeframes = 0;

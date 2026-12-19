@@ -637,8 +637,39 @@ GetMean、GetStdDev と異なる場合がある。表示は小数 4 桁。
 - Hit のみの 18 または 58 Histogram では Track monitoring disabled と表示する。
 - Track 有効時は 0 Track の PhysicsEvent も数える。未使用層は Inactive、
   使用層で測定点がない場合は No residuals、計算できない平均・標準偏差は N/A。
-- 35 または 75 個の名前と Entries、ROOT 内のメタデータと latest.json、Track 集計件数を
+- Histogram の名前と Entries、時系列の点数、ROOT 内のメタデータと latest.json、Track 集計件数を
   確認後に全タブを切り替える。失敗時は最後の成功画面を保持する。
+
+### Parent Timeframe ごとの Track 数
+
+`-PMosaixMonitoring:trackEnabled=1` で、既存の Child 単位の
+`tracks_per_event` に加え、最終 ROOT と各 Snapshot に以下を保存する。
+Tracking タブは従来の 35 Histogram の Snapshot も表示できる。
+
+| Tracking タブ | ROOT 名 | 内容 |
+|---|---|---|
+| Tracks per Timeframe | `tracks_per_timeframe` | Parent TF ID と全 Child の resolved Track 合計（TGraph） |
+| Track Multiplicity | `track_multiplicity` | Track 数ごとの TF 数、全 Run 累積（TH1D） |
+| Mean Tracks per Timeframe | `mean_tracks_per_timeframe` | Parent TF ID と当該 TF までの移動平均（TGraph） |
+
+JANA Fold 後に Run 番号と Parent TF ID ごとに一度だけ確定する。
+Child が生成されなかった TF と全 Child の Track 数が 0 の TF はいずれも 0 本。
+処理中の Parent は確定までこの 3 図に含めない。TF ID の欠番は補完しない。
+複数 Run では TGraph 名に `_run<番号>` を付け、Run ごとに ID 昇順で計算する。
+過去の ID が後から確定すると次の Snapshot で平均も再計算する。
+
+`-PMosaixMonitoring:meanTracksWindow=100` で幅を指定する（正の整数、既定 100 TF）。
+Run 冒頭は利用できる TF 数で割る。幅は `latest.json` の `mean_tracks_window`、
+各時系列の点数は `run_numbers` で確認できる。全履歴を保持するため、
+メモリと Snapshot 作成コストは確定 TF 数に応じて増える。
+
+#### 今後の改善課題（長時間運転）
+
+5 層・6 層の連続運転で、確定 TF 数に対するプロセスの常駐メモリ、
+Snapshot 取得時のロック保持時間、ROOT 書き出し時間、ファイルサイズを測定する。
+更新間隔を超える場合は、確定済み履歴の分割保存と Web 表示範囲の制限を検討する。
+その際も全期間の Multiplicity、0 本の TF、遅れて確定する TF と Run 境界での
+移動平均の正しさを回帰試験で確認する。
 
 ### Chrome での再検証
 

@@ -2,6 +2,8 @@
 #include "../monitoring/SnapshotWriter.h"
 
 #include <TROOT.h>
+#include <TFile.h>
+#include <TGraph.h>
 #include <TUUID.h>
 #include <TH1D.h>
 #include <filesystem>
@@ -21,10 +23,14 @@ int main() {
       Snapshot copy;
       if (previous >= 2) return copy;
       copy.revision = previous + 1;
-      copy.timeframes = 1;
+      copy.timeframes = 4;
       copy.activeLayerMask = 63;
       copy.captured = std::chrono::system_clock::now();
-      copy.runs[42] = 1;
+      copy.runs[42] = 3;
+      copy.runs[43] = 1;
+      copy.timeframeTracks.window = 2;
+      copy.timeframeTracks.runs[42] = {{900000, 0}, {12, 1}, {10, 2}};
+      copy.timeframeTracks.runs[43] = {{10, 0}};
       auto& runs = copy.tracks.emplace();
       auto& stats = runs["42"]["0"];
       ++stats.events;
@@ -51,11 +57,20 @@ int main() {
     writer.join();
     const auto meta = nlohmann::json::parse(std::ifstream(index));
     const auto& stats = meta.at("track_summary").at("42").at("0");
-    if (meta.at("snapshot_id") != 2 || meta.at("timeframes") != 1 ||
+    if (meta.at("snapshot_id") != 2 || meta.at("timeframes") != 4 ||
         meta.at("entries").at("tracks_per_event") != 2 || stats.at("invalid_ndf") != 2 ||
         stats.at("tracks") != 3 || stats.at("chi2_ndf").at("count") != 1 ||
         stats.at("chi2_ndf").at("sum") != 2 || stats.at("chi2_ndf").at("sum_squares") != 4)
       throw std::runtime_error("Unexpected track-only update or NDF handling");
+    TFile file((path / meta.at("file").get<std::string>()).c_str());
+    auto* mean = file.Get<TGraph>("mean_tracks_per_timeframe_run42");
+    auto* next = file.Get<TGraph>("mean_tracks_per_timeframe_run43");
+    auto* hist = file.Get<TH1D>("track_multiplicity");
+    if (!mean || !next || !hist || mean->GetN() != 3 || mean->GetPointX(2) != 900000 ||
+        mean->GetPointY(0) != 2 || mean->GetPointY(1) != 1.5 || mean->GetPointY(2) != .5 ||
+        next->GetN() != 1 || next->GetPointY(0) != 0 || hist->GetBinContent(1) != 2)
+      throw std::runtime_error("Incorrect sparse timeframe or run boundary");
+    file.Close();
     fs::remove_all(path);
   } catch (const std::exception& e) {
     std::cerr << path << ": " << e.what() << '\n';

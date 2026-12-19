@@ -27,12 +27,21 @@ async function main() {
     const click = name => page.click('[data-tab="'+name+'"]');
     const shot = name => page.screenshot({path:path.join(output,name+'.png'),fullPage:true});
     const expected = ['00','01','02','06','03','04'];
+    const meta = JSON.parse(fs.readFileSync(path.join(run,'snapshots/latest.json'),'utf8'));
+    assert.equal(meta.entries.track_multiplicity,meta.timeframes);
     for (const [view,hist] of [['correlations','corr_x_w2_ref0_l3'],['windows','delta_window_ref0_l3'],
                                ['hits','hit_xy_l3'],['tracks','residual_x_l3']]) {
       await click(view);
       const title = page.locator('#active [data-hist="'+hist+'"] strong').first();
       await title.waitFor();
       assert.match(await title.textContent(),/P(?:lane )?06.*L3/);
+      if (view==='tracks') {
+        for (const key of ['tracks_per_timeframe','mean_tracks_per_timeframe']) {
+          const card = page.locator('#active [data-hist="'+key+'"]');
+          assert.equal(await card.locator('.count').textContent(),meta.timeframes.toLocaleString('en-US')+' entries');
+          assert.match(await card.locator('svg.root_canvas').textContent(),/Parent Timeframe ID/);
+        }
+      }
       if (view==='hits')
         assert.deepEqual(await page.locator('#active .hits .card-head strong').allTextContents(),
                          expected.map((p,i)=>'Plane '+p+' (L'+i+')'));

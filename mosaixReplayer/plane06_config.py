@@ -1,0 +1,78 @@
+"""Prepare a Plane 06 file replay from an explicit, operator-verified wiring table."""
+import argparse
+import json
+from pathlib import Path
+
+from geometry.mosaix.planes import PLANE06
+from geometry.mosaix import load_config
+from .mxcr import read_header
+from .mxtf import check_width
+
+
+def prepare(directory, number, reference):
+    if type(number) is not int or not 1 <= number < 2**31:
+        raise ValueError('Invalid Run Number')
+    for name in ('planes.json', 'run.json'):
+        if (directory / name).exists():
+            raise FileExistsError(directory / name)
+    geometry = directory / 'geometry.json'
+    if load_config(geometry).get('daq_planes') != list(PLANE06):
+        raise ValueError('Expected Plane 06 geometry')
+    rows = json.loads((directory / 'wiring.json').read_text())
+    if not isinstance(rows, list) or any(not isinstance(row, dict) or
+                                         type(row.get('plane')) is not int for row in rows):
+        raise ValueError('Expected one row per DAQ plane')
+    if sorted(row['plane'] for row in rows) != sorted(PLANE06):
+        raise ValueError('Expected exactly planes 00, 01, 02, 06, 03, 04')
+    plan = dict(daq_planes=list(PLANE06), active_layers=list(range(6)), sources=[], layers=[])
+    paths = set()
+    for row in rows:
+        plane = row['plane']
+        path = (directory / row['file']).resolve(strict=True)
+        if not path.is_file() or path in paths:
+            raise ValueError(f'Plane {plane}: missing or repeated input file')
+        paths.add(path)
+        tiles = row['gta_to_logical_tile']
+        if (not isinstance(tiles, list) or any(type(i) is not int for i in tiles)
+                or sorted(tiles) != list(range(12))):
+            raise ValueError(f'Plane {plane}: supply 12 tile IDs in GTA order')
+        with path.open('rb') as stream:
+            header = read_header(stream)
+        chip = row['chip']
+        if not isinstance(chip, str) or not chip or chip != header.metadata.get('source', {}).get('chip_name'):
+            raise ValueError(f'Plane {plane}: verify chip name against MXCR header')
+        check_width(plane, header.clock_hz, header.sync_interval_cycles, 50_000_000)
+        endpoint = f'tcp://127.0.0.1:{5600 + plane}'
+        plan['sources'].append(dict(plane=plane, file=str(path), chip=chip,
+                                    endpoint=endpoint, method='connect'))
+        layer = dict(plane=plane, endpoint=endpoint, gta_to_logical_tile=tiles)
+        if 'active_gta' in row or 'zero_suppression' in row:
+            active = row.get('active_gta')
+            if (not isinstance(active, list) or not active or
+                    any(type(i) is not int or not 0 <= i < 12 for i in active)
+                    or len(set(active)) != len(active) or type(row.get('zero_suppression')) is not bool):
+                raise ValueError(f'Plane {plane}: verify active GTA and zero suppression')
+            layer.update(active_gta=active, zero_suppression=row['zero_suppression'])
+        plan['layers'].append(layer)
+    if sum('active_gta' in layer for layer in plan['layers']) not in (0, 6):
+        raise ValueError('Provide hit-correlation settings on all planes or none')
+    repo = Path(__file__).resolve().parents[1]
+    config = json.loads((repo / 'calibration/config/mosaix_run_example.json').read_text())
+    config['run_number'] = number
+    config['geometry']['config'] = str(geometry)
+    config['monitoring'].update(reference_layer=PLANE06.index(reference), builder_acquisition=True)
+    for name, value in [('planes', plan), ('run', config)]:
+        with (directory / (name + '.json')).open('x') as stream:
+            print(json.dumps(value, indent=2), file=stream)
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('directory', type=Path)
+    parser.add_argument('--run-number', type=int, required=True)
+    parser.add_argument('--reference-plane', type=int, choices=PLANE06, default=0)
+    args = parser.parse_args()
+    try:
+        prepare(args.directory.resolve(), args.run_number, args.reference_plane)
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        parser.error(str(error))

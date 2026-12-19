@@ -101,7 +101,13 @@ def _validate(c):
         raise ValueError("Expected positive finite CKF cut")
     _fields(c["alignment"], "accepted_tracks_per_batch diagnostics")
     _integer(c["alignment"]["accepted_tracks_per_batch"])
-    _fields(c["monitoring"], "reference_layer snapshots")
+    monitoring = c["monitoring"]
+    if isinstance(monitoring, dict) and "builder_acquisition" in monitoring:
+        _fields(monitoring, "reference_layer snapshots builder_acquisition")
+        if type(monitoring["builder_acquisition"]) is not bool:
+            raise ValueError("Expected boolean builder_acquisition")
+    else:
+        _fields(monitoring, "reference_layer snapshots")
     ref = c["monitoring"]["reference_layer"]
     _integer(ref, 0, 5)
     if ref not in layers:
@@ -127,6 +133,10 @@ def _parameters(c, run):
     if _five_planes(c):
         selection = {"MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask": 31,
                      "MosaixSplitting:alignmentConfig": str(run / "alignment.json")}
+    # MXTF carries relative windows. Only opt in when the same run's Builder
+    # publishes the discarded acquisition origins before sending each TF.
+    if c["monitoring"].get("builder_acquisition"):
+        selection["MosaixMonitoring:acquisitionLog"] = str(run / "builder/acquisition.jsonl")
     return {
         **selection,
         "plugins_to_ignore": "default",

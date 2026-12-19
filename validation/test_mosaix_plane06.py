@@ -12,6 +12,32 @@ from visualization.mosaix.server import run_planes
 
 
 class Plane06(unittest.TestCase):
+    def test_replay_wiring(self):
+        from mosaixReplayer.mxcr_export import header
+        from mosaixReplayer.plane06_config import prepare
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root/'geometry.json').write_text(json.dumps(inserted(375)))
+            rows = []
+            for p in sorted(PLANE06):
+                chip = f'fixture-{p}'
+                path = root/f'{p}.mxcr'
+                path.write_bytes(header(dict(source=dict(chip_name=chip),
+                                             acquisition=dict(clock_hz=40000000, sync_interval_cycles=2000))))
+                rows.append(dict(plane=p, file=path.name, chip=chip, gta_to_logical_tile=list(range(11,-1,-1))))
+            for override in [dict(chip='wrong'), dict(gta_to_logical_tile=[]), dict(plane=5),
+                             dict(active_gta=[0]), dict(file=rows[0]['file'])]:
+                (root/'wiring.json').write_text(json.dumps(rows[:-1]+[dict(rows[-1], **override)]))
+                with self.assertRaises(ValueError):
+                    prepare(root, 42, 6)
+                self.assertFalse((root/'planes.json').exists())
+            (root/'wiring.json').write_text(json.dumps(rows))
+            prepare(root, 42, 6)
+            self.assertEqual(load_sources(root/'planes.json')[3]['chip'], 'fixture-6')
+            self.assertEqual(json.loads((root/'run.json').read_text())['monitoring']['reference_layer'], 3)
+            with self.assertRaises(FileExistsError):
+                prepare(root, 42, 0)
+
     def test_layout(self):
         for x in (370., 375., 380.):
             geo = Geometry(inserted(x))

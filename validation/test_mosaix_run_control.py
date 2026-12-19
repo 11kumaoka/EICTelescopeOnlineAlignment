@@ -56,6 +56,17 @@ class ConfigureTests(unittest.TestCase):
     def test_switch(self):
         self.invalid("clustering", ["false", 1, None])
 
+    def test_builder_acquisition(self):
+        monitoring = self.c["monitoring"]
+        key = "MosaixMonitoring:acquisitionLog"
+        self.assertNotIn(key, rc._parameters(self.c, self.root))
+        self.invalid("monitoring", [dict(monitoring, builder_acquisition=1)])
+        self.c["monitoring"] = dict(monitoring, builder_acquisition=True)
+        self.write()
+        saved = rc.configure(self.file)
+        run = self.root / saved["run_id"]
+        self.assertEqual(saved["manifest"]["parameters"][key], str(run / "builder/acquisition.jsonl"))
+
     def test_corrupt_input(self):
         for raw in ('{', '{"a":1,"a":2}', '[]', '{"a":NaN}'):
             self.file.write_text(raw)
