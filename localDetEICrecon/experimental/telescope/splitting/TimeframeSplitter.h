@@ -22,6 +22,7 @@ struct TimeframeSplitter : public JEventUnfolder {
   struct ConfigT : public TrackCandidateFinder::ConfigT {
     bool includeLateHits = false;
     bool includeIncompleteWindows = false;
+    unsigned trackingLayerMask = 0; // Zero inherits the parent's readout mask.
   };
 
   TimeframeSplitter();
@@ -30,6 +31,9 @@ struct TimeframeSplitter : public JEventUnfolder {
 
 private:
   ConfigT m_config;
+  ParameterRef<unsigned> m_trackingLayerMask{
+      this, "tracking_layer_mask", m_config.trackingLayerMask,
+      "Subset of readout layers for PhysicsEvents and alignment (0 inherits readout)"};
   std::string m_auditPath;
   ParameterRef<std::string> m_parentAudit{
       this, "parent_audit", m_auditPath, "Optional parent audit JSONL before child emission"};

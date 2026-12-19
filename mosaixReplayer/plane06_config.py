@@ -9,7 +9,7 @@ from .mxcr import read_header
 from .mxtf import check_width
 
 
-def prepare(directory, number, reference):
+def prepare(directory, number, reference, *, track_plane06=False):
     if type(number) is not int or not 1 <= number < 2**31:
         raise ValueError('Invalid Run Number')
     for name in ('planes.json', 'run.json'):
@@ -59,6 +59,9 @@ def prepare(directory, number, reference):
     repo = Path(__file__).resolve().parents[1]
     config = json.loads((repo / 'calibration/config/mosaix_run_example.json').read_text())
     config['run_number'] = number
+    # Keep Plane 06 in readout and monitoring, including as a possible reference.
+    if not track_plane06:
+        config['tracking']['layers'] = [i for i, plane in enumerate(PLANE06) if plane != 6]
     config['geometry']['config'] = str(geometry)
     config['monitoring'].update(reference_layer=PLANE06.index(reference), builder_acquisition=True)
     for name, value in [('planes', plan), ('run', config)]:
@@ -71,8 +74,11 @@ if __name__ == '__main__':
     parser.add_argument('directory', type=Path)
     parser.add_argument('--run-number', type=int, required=True)
     parser.add_argument('--reference-plane', type=int, choices=PLANE06, default=0)
+    parser.add_argument('--track-plane06', action='store_true',
+                        help='Include Plane 06 in tracking and alignment as well as monitoring')
     args = parser.parse_args()
     try:
-        prepare(args.directory.resolve(), args.run_number, args.reference_plane)
+        prepare(args.directory.resolve(), args.run_number, args.reference_plane,
+                track_plane06=args.track_plane06)
     except (ValueError, OSError, KeyError, TypeError) as error:
         parser.error(str(error))

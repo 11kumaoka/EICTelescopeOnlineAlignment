@@ -34,7 +34,10 @@ class Plane06(unittest.TestCase):
             (root/'wiring.json').write_text(json.dumps(rows))
             prepare(root, 42, 6)
             self.assertEqual(load_sources(root/'planes.json')[3]['chip'], 'fixture-6')
-            self.assertEqual(json.loads((root/'run.json').read_text())['monitoring']['reference_layer'], 3)
+            run = json.loads((root/'run.json').read_text())
+            self.assertEqual(run['monitoring']['reference_layer'], 3)
+            self.assertEqual(run['active_layers'], list(range(6)))
+            self.assertEqual(run['tracking']['layers'], [0,1,2,4,5])
             with self.assertRaises(FileExistsError):
                 prepare(root, 42, 0)
 

@@ -95,7 +95,17 @@ def _validate(c):
     _fields(c["unfolder"], "min_track_hits search_window_range")
     _integer(c["unfolder"]["min_track_hits"], 3, len(layers))
     _integer(c["unfolder"]["search_window_range"], 0)
-    _fields(c["tracking"], "chi2_cut_off")
+    tracking = c["tracking"]
+    if isinstance(tracking, dict) and "layers" in tracking:
+        _fields(tracking, "chi2_cut_off layers")
+        selected = tracking["layers"]
+        if (not isinstance(selected, list) or len(selected) < 4
+                or any(type(i) is not int or i not in layers for i in selected)
+                or len(set(selected)) != len(selected)
+                or c["unfolder"]["min_track_hits"] > len(selected)):
+            raise ValueError("Tracking requires at least four distinct readout layers and enough hits")
+    else:
+        _fields(tracking, "chi2_cut_off")
     cut = c["tracking"]["chi2_cut_off"]
     if type(cut) not in (int, float) or not 0 < cut < math.inf:
         raise ValueError("Expected positive finite CKF cut")
@@ -130,7 +140,12 @@ def _parameters(c, run):
     files = {key: str(run / name) for key, name in ARTIFACTS.items()}
     source = "telescope_zmq_source:"
     selection = {}
-    if _five_planes(c):
+    if "layers" in c["tracking"]:
+        mask = sum(1 << i for i in c["tracking"]["layers"])
+        selection = {"MosaixTimeframeSplitter:tracking_layer_mask": mask,
+                     "MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask": mask,
+                     "MosaixSplitting:alignmentConfig": str(run / "alignment.json")}
+    elif _five_planes(c):
         selection = {"MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask": 31,
                      "MosaixSplitting:alignmentConfig": str(run / "alignment.json")}
     # MXTF carries relative windows. Only opt in when the same run's Builder
@@ -328,9 +343,13 @@ def configure(config_file, *, reprocess_of=None):
                                 ("geometry.json", "geometry.xml", "environment.json")})
         if "daq_planes" in geometry:
             manifest["daq_planes"] = geometry["daq_planes"]
-        if _five_planes(c):
+        if _five_planes(c) or "layers" in c["tracking"]:
             alignment = run / "alignment.json"
-            _save(alignment, _read(REPO / "calibration/alignment/config/mosaix_five_yz.json"))
+            model = _read(REPO / "calibration/alignment/config/mosaix_five_yz.json")
+            if "layers" in c["tracking"]:
+                used = sorted(c["tracking"]["layers"])
+                model.update(active_layers=used, fixed_layers=[used[0], used[-1]], target_layers=used[1:-1])
+            _save(alignment, model)
             manifest["sha256"][alignment.name] = _digest(alignment)
         _save(run / "manifest.json", manifest)
         # Commit marker written last. A crash leaves a visible, reserved incomplete run.

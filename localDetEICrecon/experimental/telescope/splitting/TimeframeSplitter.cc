@@ -92,6 +92,8 @@ void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
   const auto* tf=parent.GetSingle<Info>();
   const auto* raws=m_rawTrackerHits_inCol();
   const auto* recs=m_trackerHits_inCol();
+  if (m_trackingLayerMask() & ~unsigned(tf->activeLayerMask))
+    throw std::runtime_error("MOSAIX tracking requested a layer outside the readout mask");
   if(tf->index!=parent.GetEventNumber() || tf->hits.size()!=raws->size())
     throw std::runtime_error("MOSAIX timeframe metadata/hit mismatch");
 
@@ -119,6 +121,8 @@ void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
       throw std::runtime_error("MOSAIX cluster representative mismatch");
     m_rawHitIndices.push_back(idx);
     const auto& window=tf->hits.at(idx);
+    // Keep the full Timeslice for monitoring and retain original RecHit indices.
+    if (m_trackingLayerMask() && !(m_trackingLayerMask() & (1u << window.layer))) continue;
     if(window.late && !m_includeLateHits()) continue;
     if(tf->timeBasis == Info::TimeBasis::BoardTicks &&
        (!window.closed || !window.end) && !m_includeIncompleteWindows())
@@ -174,7 +178,7 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
 
   Json hitMetadata=Json::array();
   auto paths = std::make_unique<MosaixCandidatePaths>();
-  paths->activeLayerMask = tf->activeLayerMask;
+  paths->activeLayerMask = m_trackingLayerMask() ? m_trackingLayerMask() : tf->activeLayerMask;
   for(const auto hitId:candidate.hitIds) {
     const auto rawId=m_rawHitIndices.at(hitId);
     const auto& window=tf->hits.at(rawId);

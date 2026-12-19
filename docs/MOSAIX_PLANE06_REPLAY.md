@@ -2,6 +2,11 @@
 
 対象は同じ Run の 50 µs/window のファイル 6 本。P05 は非読出しのまま設置する。
 P00 → P01 → P02 → P06 → P03 → P04 の順に L0〜5、mask 63。
+新規の plane06_config は P06（L3）を Hit Monitoring に残し、
+tracking.layers を [0,1,2,4,5]（mask 55）にする。Alignment は L0・L5 固定、L1・L2・L4 補正。
+全層で追跡する場合は生成時に --track-plane06 を付ける。既存 run.json は自動変更されない。
+既存設定では tracking 内に `"layers": [0,1,2,4,5]` を追加し、新規 Run を Configure する。
+Web Run Control では新配置の「P06 · L3 は Hit Monitoring のみ」を使用する。
 [統合版](MOSAIX_TESTBEAM.md)の初期インストール済み PC で、以下は同じ Bash セッションで行う。
 外部データのファイル名や配線を推定しない。実測 X は従来 Geometry と同じ原点からの mm 値。
 375 mm は試験専用。既存 Run は終了を確認してから更新する。

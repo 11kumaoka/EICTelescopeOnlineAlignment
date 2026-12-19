@@ -143,8 +143,10 @@ function select(id) {
 }
 const active = () => [...$("layers").querySelectorAll("input:checked")].map(box=>Number(box.value));
 const planeLabel = (p,i) => "P"+String(p).padStart(2,"0")+" · L"+i;
+const monitorOnly06 = () => !$("plane06-control").hidden && fields.monitorOnly06.checked;
 function detector() {
   const order = options.daq_planes?.[fields.geometry.value];
+  $("plane06-control").hidden = order?.join(",") !== "0,1,2,6,3,4";
   $("layers").querySelectorAll("input").forEach((box,i)=>{
     const label = order ? planeLabel(order[i],i) : "L"+i;
     box.parentNode.lastChild.textContent = label;
@@ -154,7 +156,7 @@ function detector() {
   });
   const layers = active();
   text("layerCount",layers.length + " / 6");
-  fields.hits.max = layers.length;
+  fields.hits.max = layers.length - Number(monitorOnly06());
   for (const opt of fields.reference.options) opt.disabled = !layers.includes(Number(opt.value));
   if (fields.reference.selectedOptions[0]?.disabled) fields.reference.value = layers[0] ?? "";
   const svg = $("planes");
@@ -171,7 +173,8 @@ function config() {
   const val = k=>fields[k].value, num = k=>Number(val(k)), flag = k=>fields[k].checked;
   return {run_number:num("run_number"),geometry:{config:val("geometry"),pose:val("pose")},
     endpoint:val("endpoint"),active_layers:active(),workers:num("workers"),clustering:flag("clustering"),
-    unfolder:{min_track_hits:num("hits"),search_window_range:num("window")},tracking:{chi2_cut_off:num("cut")},
+    unfolder:{min_track_hits:num("hits"),search_window_range:num("window")},
+    tracking:{chi2_cut_off:num("cut"),...(monitorOnly06() ? {layers:[0,1,2,4,5]} : {})},
     alignment:{accepted_tracks_per_batch:num("batch"),diagnostics:flag("diagnostics")},
     monitoring:{reference_layer:num("reference"),snapshots:flag("snapshots")},output_directory:val("output")};
 }
@@ -222,6 +225,7 @@ async function init() {
   detector();
   $("layers").onchange = detector;
   fields.geometry.onchange = detector;
+  fields.monitorOnly06.onchange = detector;
   form.onsubmit = event=>{event.preventDefault();act("configure");};
   $("filter").oninput = drawHistory;
   $("refresh").onclick = $("status").onclick = ()=>refresh(true);

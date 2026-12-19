@@ -56,6 +56,21 @@ class ConfigureTests(unittest.TestCase):
     def test_switch(self):
         self.invalid("clustering", ["false", 1, None])
 
+    def test_tracking_subset(self):
+        tracking = self.c["tracking"]
+        self.invalid("tracking", [dict(tracking, layers=x) for x in
+                                  ([0,1,2], [0,1,1,5], [0,1,4,6], [0,1,2,False])])
+        self.c["tracking"] = dict(tracking, layers=[0,1,2,4,5])
+        self.write()
+        saved = rc.configure(self.file)
+        manifest = saved["manifest"]
+        self.assertEqual(manifest["expected_active_layer_mask"], 63)
+        self.assertEqual(manifest["parameters"]["MosaixTimeframeSplitter:tracking_layer_mask"], 55)
+        self.assertEqual(manifest["parameters"]["MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask"], 55)
+        model = json.loads((self.root / saved["run_id"] / "alignment.json").read_text())
+        self.assertEqual(model["fixed_layers"], [0,5])
+        self.assertEqual(model["target_layers"], [1,2,4])
+
     def test_builder_acquisition(self):
         monitoring = self.c["monitoring"]
         key = "MosaixMonitoring:acquisitionLog"
