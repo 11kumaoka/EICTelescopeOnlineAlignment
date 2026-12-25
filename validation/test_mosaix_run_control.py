@@ -53,6 +53,18 @@ class ConfigureTests(unittest.TestCase):
     def test_workers(self):
         self.invalid("workers", [0, -1, 257, True, "4", 1.1])
 
+    def test_timeframe_selection(self):
+        key = "MosaixTimeframeSelection:max_raw_hits_per_tf"
+        self.assertEqual(rc._parameters(self.c, self.root)[key], 0)
+        self.c.pop("max_raw_hits_per_tf")
+        rc._validate(self.c)
+        self.assertNotIn(key, rc._parameters(self.c, self.root))
+        self.invalid("max_raw_hits_per_tf", [-1, 2**31, True, 1.5, "1000", None])
+        self.c["max_raw_hits_per_tf"] = 1000
+        self.write()
+        saved = rc.configure(self.file)
+        self.assertEqual(saved["manifest"]["parameters"][key], 1000)
+
     def test_switch(self):
         self.invalid("clustering", ["false", 1, None])
 

@@ -1,5 +1,6 @@
 // MOSAIX-specific plugin; separate from the existing SVT tracking plugin.
 #include "TimeframeSplitter.h"
+#include "MosaixTimeframeSelectionFactory.h"
 #include "MosaixSeed_factory.h"
 #include "../alignment/AlignmentContextFactory.h"
 #include <JANA/JApplication.h>
@@ -28,6 +29,7 @@ class MosaixHitReconstructionFactory
   // from this factory so no downstream clustering stage is needed.
   // Keep the untagged input in the middle. JANA drops trailing empty tags.
   Input<Algorithm::Info, true> m_timeframe{this};
+  Input<mosaix::MosaixTimeframeSelection> m_selection{this};
   Input<AlignmentAssignment, true> m_alignment{this};
   Output<mosaix::MosaixClusterLinks> m_links{this};
   Service<DD4hep_service> m_geoSvc{this};
@@ -57,6 +59,12 @@ public:
   }
 
   void Process(int32_t, uint64_t) {
+    if (m_selection().size() != 1) throw std::runtime_error("Expected one MOSAIX TF selection");
+    if (!m_selection().front()->accepted) {
+      // JOmniFactory publishes the empty RecHit collection for this parent.
+      if (config().enableClustering) m_links().push_back(new mosaix::MosaixClusterLinks);
+      return;
+    }
     // The pinned DD4hep converter uses the shared TGeo navigator during
     // position lookup. Concurrent Timeslices must keep that lookup intact.
     std::lock_guard lock(s_geometryMutex);
@@ -114,7 +122,7 @@ public:
     factory->SetLevel(JEventLevel::Timeslice);
     factory->config().timeResolution = 50000.f;
     factory->PreInit("MosaixHitReconstruction",
-                     {"MosaixRawHits", "", telescope::kMosaixAlignmentAssignment},
+                     {"MosaixRawHits", "", mosaix::selectionTag, telescope::kMosaixAlignmentAssignment},
                      {"MosaixRecHits", mosaix::clusterTag});
     // MOSAIX extension: the Timeslice generator must register this switch
     // before JANA checks for unused parameters. Factory Init runs later.
@@ -137,11 +145,12 @@ extern "C" void InitPlugin(JApplication* app) {
   bool reconstructOnly = false;
   app->SetDefaultParameter("MosaixSplitting:reconstructOnly", reconstructOnly,
                            "Register parent hit reconstruction without unfolding PhysicsEvents");
+  if (!reconstructOnly && !splitTimeframes) return;
+  mosaix::MosaixTimeframeSelectionFactory::install(app);
   if (reconstructOnly) {
     app->Add(new MosaixHitReconstructionGenerator(app));
     return;
   }
-  if(!splitTimeframes) return;
 
   bool eventAlignment = false;
   app->SetDefaultParameter("MosaixSplitting:eventAlignment", eventAlignment,

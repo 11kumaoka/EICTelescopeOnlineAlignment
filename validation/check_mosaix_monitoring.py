@@ -107,7 +107,7 @@ def read_root(root, reference, hit_counts, correlation_counts, *, windows=False)
              for prefix in ("delta_window", "delta_time", *(f"corr_{a}_w{r}" for a in "xy" for r in range(3)))} if windows else set()
     tags = ("", "_w0", "_w1", "_w2") if windows else ("",)
     extra.update(f"corr_{a}{tag}_adj{i}_l{i+1}" for a in "xy" for tag in tags for i in range(5))
-    if {key.GetName() for key in source.GetListOfKeys()} != expected.keys() | extra | {"timeframes", "layer_quality"}:
+    if {key.GetName() for key in source.GetListOfKeys()} != expected.keys() | extra | {"timeframes", "layer_quality", "raw_hits_per_tf"}:
         raise ValueError("Unexpected ROOT histogram inventory")
     for name, count in expected.items():
         hist = source.Get(name)
@@ -118,7 +118,7 @@ def read_root(root, reference, hit_counts, correlation_counts, *, windows=False)
 
 def verify_board(source, geometry, output):
     quality = source.Get("timeframes")
-    assert [quality.GetBinContent(i) for i in range(1, 5)] == [3, 1, 1, 0]
+    assert [quality.GetBinContent(i) for i in range(1, 7)] == [3, 1, 1, 0, 3, 0]
     layers = source.Get("layer_quality")
     assert layers.GetBinContent(3, 1) == 2  # Layer 2 has no raw hits in two TFs.
     assert layers.GetBinContent(3, 2) == 1  # Only one advertises missing coverage.

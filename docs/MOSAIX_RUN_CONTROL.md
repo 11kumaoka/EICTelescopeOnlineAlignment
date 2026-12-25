@@ -39,11 +39,28 @@ BlockingIOError、書き込み失敗は OSError として扱う。競合後は�
 | active_layers | MXTF activeLayerMask の期待値をビット和で保存。0〜5 の異なる 3〜6 層。受信側に上書き用の JANA 設定はない。受信後に Monitoring ROOT で照合 |
 | workers | nthreads。運用範囲 1〜256 |
 | clustering | MosaixSplitting:MosaixHitReconstruction:enableClustering |
+| max_raw_hits_per_tf | MosaixTimeframeSelection:max_raw_hits_per_tf。0〜2147483647 の整数。省略時と 0 は無効 |
 | unfolder | mosaix_split_timeframes=1。MosaixTimeframeSplitter:min_track_hits は 3〜有効層数、search_window_range は非負 |
 | tracking | mosaix_seed_tracks=1、MosaixTracking:MosaixCKF:Chi2CutOff に正の chi2_cut_off |
 | alignment | MosaixSplitting:eventAlignment=1、MosaixMille:versioned=1、acceptedTracksPerBatch と diagnostics。L0〜4 のみ有効なら 5 層採用、それ以外は従来の 6 層採用 |
 | monitoring | MosaixMonitoring:trackEnabled=1、referenceLayer は有効層、snapshotEnabled は snapshots |
 | output_directory | 共通の保存ルート。直下に Run ID ごとの新規ディレクトリを作成。既存 Run 内への入れ子は禁止 |
+
+### TF ごとの Raw Hit 上限
+
+Run 設定のトップレベルに `"max_raw_hits_per_tf": 1000` を指定する。Web GUI では
+Reconstruction の Max raw hits / TF、EICrecon 直接実行では
+`-PMosaixTimeframeSelection:max_raw_hits_per_tf=1000` を使う。
+Tracking 対象外の層も含む全読み出し層の合計が 1000 なら採用し、1001 以上なら除外する。
+除外 TF は Clustering の有無にかかわらず RecHit と Physics Event を生成しない。
+親 TF の ID と Raw Hit は保持し、Hit Map と Correlation には含めない。
+
+Data quality の `timeframes` で total、accepted、rejected を確認できる。
+`raw_hits_per_tf` は空 TF と除外 TF も含む全 TF の分布。選別結果は JANA 内部で共有し、
+PODIO の出力スキーマは変わらない。
+`verification.json` の `tf_audit.accepted` は受信側が受理した TF 数であり、選別で除外した TF も含む。
+空 TF など、選別を通過しても Physics Event を生成しない TF があるため、
+`zero_child_tfs` には採用 TF と除外 TF の両方が含まれ得る。
 
 既存の静的 Geometry 検証と同様に Alignment Context を初期化するため、
 telescope_zmq_source の alignment_volume に L4 の先頭センサーを指定し、

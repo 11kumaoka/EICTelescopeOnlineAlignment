@@ -1,3 +1,4 @@
+#include "MosaixTimeframeSelection.h"
 #include "../monitoring/RunStatistics.h"
 #include "TimeframeSplitter.h"
 #include "MosaixCandidatePaths.h"
@@ -96,6 +97,13 @@ void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
     throw std::runtime_error("MOSAIX tracking requested a layer outside the readout mask");
   if(tf->index!=parent.GetEventNumber() || tf->hits.size()!=raws->size())
     throw std::runtime_error("MOSAIX timeframe metadata/hit mismatch");
+
+  if (!parent.GetSingleStrict<MosaixTimeframeSelection>(selectionTag)->accepted) {
+    m_physicsEventMap.clear();
+    m_rawHitIndices.clear();
+    m_links = nullptr;
+    return;
+  }
 
   std::vector<TrackCandidateFinder::Hit> hits;
   hits.reserve(recs->size());

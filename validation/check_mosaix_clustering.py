@@ -60,13 +60,14 @@ def flood_fill(hits):
     return groups
 
 
-def check_parents(build, root, geometry, enabled, cases, name, workers, frames=None):
+def check_parents(build, root, geometry, enabled, cases, name, workers, frames=None, limit=0):
     if frames is None:
         frames = [dict(timeframe_id=i, hits=hits) for i, (hits, _) in enumerate(cases)]
     out = root / name
     plugins = ['dd4hep', 'evaluator', 'acts', 'algorithms_init', 'beam', 'MosaixSplitting', 'MosaixParentAudit']
     params = ['-PMosaixSplitting:reconstructOnly=1', f'-Pdd4hep:xml_files={root}/geometry.xml',
               '-Pacts:MaterialMap=', SWITCH + str(enabled), '-Pmosaix_audit:check_rec_hits=1',
+              f'-PMosaixTimeframeSelection:max_raw_hits_per_tf={limit}',
               f'-Pmosaix_audit:output={out}/events.jsonl']
     env = {key: f"{build}:{os.getenv(key, '')}" for key in ('LD_LIBRARY_PATH', 'JANA_PLUGIN_PATH')}
     run_mxtf(build, out, workers, plugins, params, env, send=sender(frames))
@@ -74,6 +75,9 @@ def check_parents(build, root, geometry, enabled, cases, name, workers, frames=N
     for i, ((hits, groups), row) in enumerate(zip(cases, rows, strict=True)):
         result = row[-1]
         require(row[0] == i and len(row[4]) == len(hits), row)
+        if limit and len(hits) > limit:
+            require(result['rec_hits'] == 0 and not result.get('clusters'), row)
+            continue
         if not enabled:
             require(result == {'rec_hits': len(hits)}, row)
             continue
@@ -156,6 +160,43 @@ def check_tracking(build, root, provider, workers, enabled):
     return children, tracks
 
 
+def check_selection(build, root, provider, enabled):
+    import ROOT
+    from calibration.reconstruction.mosaix_snapshot import compare_snapshot
+
+    # An extra adjacent hit on one layer would merge into the same cluster.
+    # Selection must count raw pixels before clustering, including duplicates.
+    six = [[layer, 0, 120, 30, 1] for layer in range(6)]
+    cases = [six, six + [[5, 0, 121, 30, 1]], [], [six[0]] * 1001, six]
+    frames = [dict(timeframe_id=i, hits=hits) for i, hits in enumerate(cases)]
+    folder = root / f'selection-{enabled}'
+    folder.mkdir()
+    (folder / 'geometry.xml').symlink_to(root / 'geometry.xml')
+    snapshots = folder / 'snapshots'
+    out = replay(build, provider, folder, 'mxtf', 4, True,
+                 extra=[SWITCH + str(enabled), '-PMosaixTimeframeSelection:max_raw_hits_per_tf=6',
+                        '-PMosaixMonitoring:trackEnabled=1', '-PMosaixMonitoring:snapshotEnabled=1',
+                        f'-PMosaixMonitoring:snapshotDirectory={snapshots}'], send=sender(frames))
+    parents = records(out, 'parents')
+    require([(p['tfID'], p['hits'], p['children']) for p in parents] ==
+            [(0, 6, 1), (1, 7, 0), (2, 0, 0), (3, 1001, 0), (4, 6, 1)], parents)
+    for stage in ('children', 'tracks'):
+        require([row['tfID'] for row in records(out, stage)] == [0, 4], stage)
+    meta = json.loads((snapshots / 'latest.json').read_text())
+    with ROOT.TFile.Open(str(out / 'monitoring.root')) as final, ROOT.TFile.Open(str(snapshots / meta['file'])) as snap:
+        for _ in compare_snapshot(final, snap, meta):
+            pass
+        counts = final.Get('timeframes')
+        require([counts.GetBinContent(i) for i in (1, 2, 5, 6)] == [5, 1, 3, 2], 'TF selection counts')
+        raw = final.Get('raw_hits_per_tf')
+        require(raw.GetEntries() == raw.Integral() == 5 and raw.GetBinContent(raw.FindBin(1001)) == 1,
+                'Raw hit distribution')
+        for name in meta['entries']:
+            if name.startswith(('hit_xy_', 'corr_', 'delta_window_')):
+                require(final.Get(name).GetEntries() == 2, name)
+    print(f'TF selection with clustering={enabled}: 5 parents, 3 accepted, 2 rejected, 2 tracks')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('build', 'aligned-provider', 'output'):
@@ -169,6 +210,10 @@ def main():
     build, provider = args.build.resolve(), args.aligned_provider.resolve(strict=True)
     for enabled in (0, 1):
         check_pixels(build, root, geometry, enabled)
+        pixel = [0, 0, 120, 30, 1]
+        boundary = [([pixel] * 1000, [list(range(1000))]), ([pixel] * 1001, [])]
+        check_parents(build, root, geometry, enabled, boundary, f'limit-{enabled}', 1, limit=1000)
+        check_selection(build, root, provider, enabled)
     if args.measured:
         frames, _ = inspect(args.measured.read_bytes())
         cases = [(f['hits'], flood_fill(f['hits'])) for f in frames]

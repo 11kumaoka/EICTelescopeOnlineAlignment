@@ -3,6 +3,7 @@
 #include <bit>
 #include "MosaixTimeframeInfo.h"
 #include "TrackMonitoring.h"
+#include "../splitting/MosaixTimeframeSelection.h"
 #include "../alignment/AlignmentContextFactory.h"
 
 #include <JANA/JApplication.h>
@@ -108,9 +109,12 @@ public:
     if (cfg.windowsPerTF && !cfg.acquisitionLog.empty())
       throw std::invalid_argument("Choose acquisitionLog or windowsPerTF");
     ROOT::EnableThreadSafety();
-    quality = histogram<TH1D>("timeframes", "Parent Timeslices", 4, 0., 4.);
-    const char* labels[] = {"total", "empty", "incomplete", "completeness_unknown"};
-    for (int index = 0; index < 4; ++index) quality->GetXaxis()->SetBinLabel(index + 1, labels[index]);
+    quality = histogram<TH1D>("timeframes", "Parent Timeslices", 6, 0., 6.);
+    const char* labels[] = {"total", "empty", "incomplete", "completeness_unknown", "accepted", "rejected"};
+    for (int index = 0; index < 6; ++index) quality->GetXaxis()->SetBinLabel(index + 1, labels[index]);
+    rawHitsPerTF = histogram<TH1D>("raw_hits_per_tf", "All parent Timeslices;Raw hits per TF;Timeframes",
+                                    128, -0.5, 127.5);
+    rawHitsPerTF->SetCanExtend(TH1::kXaxis);
     layerQuality = histogram<TH2D>("layer_quality", "Readout counts;Layer;Category", 6, 0., 6., 5, 0., 5.);
     const char* categories[] = {"no_raw_hits", "coverage_issue", "late_hit", "incomplete_window_hit", "unknown_time_hit"};
     for (int index = 0; index < 5; ++index)
@@ -152,7 +156,8 @@ public:
     const auto& header = event->GetCollection<edm4hep::EventHeader>("EventHeader")->at(0);
     const auto* tf = event->GetSingle<Info>();
     const auto* raw = event->GetCollection<edm4eic::RawTrackerHit>("MosaixRawHits");
-    const auto* rec = event->GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
+    namespace splitting = eicrecon::telescope::splitting;
+    const auto* selection = event->GetSingleStrict<splitting::MosaixTimeframeSelection>(splitting::selectionTag);
     const auto assignments = event->Get<telescope::GeometryAlignmentService::Assignment>(
         telescope::kMosaixAlignmentAssignment, false);
     if (assignments.size() > 1 || (!assignments.empty() && !assignments.front()->snapshot))
@@ -160,7 +165,8 @@ public:
     const std::optional<std::uint64_t> version = assignments.empty() ? std::nullopt :
         std::optional<std::uint64_t>{assignments.front()->snapshot->version};
     if (tf->index != event->GetEventNumber() || tf->index != header.getEventNumber() ||
-        event->GetRunNumber() != header.getRunNumber() || tf->hits.size() != raw->size())
+        event->GetRunNumber() != header.getRunNumber() || tf->hits.size() != raw->size() ||
+        selection->nRawHits != raw->size())
       throw std::runtime_error("MOSAIX parent identity or raw-hit metadata mismatch");
 
     std::array<std::vector<Hit>, layers> hits;
@@ -171,7 +177,7 @@ public:
     for (unsigned layer = 0; layer < layers; ++layer)
       counts[layer][0] = (mask >> layer) & 1u;
     std::vector<std::optional<Interval>> windows;
-    windows.reserve(raw->size());
+    if (selection->accepted) windows.reserve(raw->size());
     std::unordered_map<std::uint64_t, unsigned> occupied;
     bool nominal = tf->timeBasis != Info::TimeBasis::BoardTicks;
     for (const auto& meta : tf->hits) {
@@ -187,7 +193,7 @@ public:
       count[3] += incomplete;
       auto interval = window(*tf, meta);
       count[4] += !interval;
-      windows.push_back(meta.late ? std::nullopt : std::move(interval));
+      if (selection->accepted) windows.push_back(meta.late ? std::nullopt : std::move(interval));
     }
     for (unsigned layer = 0; layer < layers; ++layer) {
       if (!(mask & (1u << layer))) continue;
@@ -196,23 +202,26 @@ public:
           std::ranges::find(tf->missingWatermarks, source) != tf->missingWatermarks.end() ||
           std::ranges::find(tf->unresolvedLayers, source) != tf->unresolvedLayers.end();
     }
-    for (const auto hit : *rec) {
-      const auto linked = hit.getRawHit();
-      if (!linked.isAvailable()) throw std::runtime_error("MOSAIX RecHit has no RawHit relation");
-      const auto id = linked.getObjectID();
-      if (id.index < 0 || static_cast<std::size_t>(id.index) >= raw->size() ||
-          raw->at(id.index).getObjectID() != id || raw->at(id.index).getCellID() != hit.getCellID())
-        throw std::runtime_error("MOSAIX RecHit has an inconsistent RawHit relation in run " +
-            std::to_string(header.getRunNumber()) + " TF " + std::to_string(tf->index) +
-            " alignment " + (version ? std::to_string(*version) : "unassigned"));
-      const auto point = hit.getPosition();
-      if (!std::isfinite(point.y) || !std::isfinite(point.z))
-        throw std::runtime_error("MOSAIX RecHit has a non-finite transverse position");
-      const auto& meta = tf->hits[id.index];
-      hits[meta.layer].push_back({point.y, point.z, windows[id.index],
-          meta.nominal ? std::optional{meta.nominal->relativeWindow} : std::nullopt,
-          meta.nominal && meta.nominal->durationSeconds.denominator ?
-              double(meta.nominal->durationSeconds.numerator) / meta.nominal->durationSeconds.denominator : 0.});
+    if (selection->accepted) {
+      const auto* rec = event->GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
+      for (const auto hit : *rec) {
+        const auto linked = hit.getRawHit();
+        if (!linked.isAvailable()) throw std::runtime_error("MOSAIX RecHit has no RawHit relation");
+        const auto id = linked.getObjectID();
+        if (id.index < 0 || static_cast<std::size_t>(id.index) >= raw->size() ||
+            raw->at(id.index).getObjectID() != id || raw->at(id.index).getCellID() != hit.getCellID())
+          throw std::runtime_error("MOSAIX RecHit has an inconsistent RawHit relation in run " +
+              std::to_string(header.getRunNumber()) + " TF " + std::to_string(tf->index) +
+              " alignment " + (version ? std::to_string(*version) : "unassigned"));
+        const auto point = hit.getPosition();
+        if (!std::isfinite(point.y) || !std::isfinite(point.z))
+          throw std::runtime_error("MOSAIX RecHit has a non-finite transverse position");
+        const auto& meta = tf->hits[id.index];
+        hits[meta.layer].push_back({point.y, point.z, windows[id.index],
+            meta.nominal ? std::optional{meta.nominal->relativeWindow} : std::nullopt,
+            meta.nominal && meta.nominal->durationSeconds.denominator ?
+                double(meta.nominal->durationSeconds.numerator) / meta.nominal->durationSeconds.denominator : 0.});
+      }
     }
 
     std::lock_guard lock(data->mutex);
@@ -234,6 +243,8 @@ public:
       ++totals.runs[header.getRunNumber()];
     }
     quality->Fill(0.5);
+    quality->Fill(selection->accepted ? 4.5 : 5.5);
+    rawHitsPerTF->Fill(selection->nRawHits);
     if (raw->empty()) quality->Fill(1.5);
     const bool coverageIssue = !tf->boardIssues.empty() || std::ranges::any_of(
         counts, [](const auto& layer) { return layer[1] != 0; });
@@ -301,6 +312,7 @@ private:
   void visitHistograms(Visitor visit) const {
     data->visitTracks(visit);
     visit(*quality);
+    visit(*rawHitsPerTF);
     visit(*layerQuality);
     for (unsigned layer = 0; layer < layers; ++layer) {
       visit(*maps[layer]);
@@ -456,7 +468,7 @@ private:
 
   Configuration cfg;
   std::shared_ptr<mosaix::monitoring::MonitoringState> data;
-  std::unique_ptr<TH1D> quality;
+  std::unique_ptr<TH1D> quality, rawHitsPerTF;
   std::unique_ptr<TH2D> layerQuality;
   std::array<std::unique_ptr<TH2D>, layers> maps;
   std::array<std::unique_ptr<TH2D>, pairSlots> xx, yy;

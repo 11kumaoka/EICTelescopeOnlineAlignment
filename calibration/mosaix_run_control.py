@@ -70,7 +70,9 @@ def _path(value):
 
 def _validate(c):
     _fields(c, "run_number geometry endpoint active_layers workers clustering unfolder "
-            "tracking alignment monitoring output_directory")
+            "tracking alignment monitoring output_directory" +
+            (" max_raw_hits_per_tf" if "max_raw_hits_per_tf" in c else ""))
+    _integer(c.get("max_raw_hits_per_tf", 0), 0)
     _integer(c["run_number"])
     _integer(c["workers"], 1, 256)
     _fields(c["geometry"], "config pose")
@@ -155,6 +157,8 @@ def _parameters(c, run):
     elif _five_planes(c):
         selection = {"MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask": 31,
                      "MosaixSplitting:alignmentConfig": str(run / "alignment.json")}
+    if "max_raw_hits_per_tf" in c:
+        selection["MosaixTimeframeSelection:max_raw_hits_per_tf"] = c["max_raw_hits_per_tf"]
     # MXTF carries relative windows. Only opt in when the same run's Builder
     # publishes the discarded acquisition origins before sending each TF.
     if c["monitoring"].get("builder_acquisition"):

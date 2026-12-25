@@ -125,7 +125,12 @@ Nominal inputs add 40 plots to the original 18 (35 with tracks).
   board clock. Late hits, unresolved times and incomplete board windows are
   counted and excluded from the original overlap correlations.
 - `timeframes` counts all parents, empty parents, incomplete parents and
-  parents with unknown coverage. `layer_quality` distinguishes no raw hits
+  parents with unknown coverage. Bins 5 and 6 count accepted and rejected
+  parents. `raw_hits_per_tf` includes every parent, even empty or rejected
+  ones. Set `-PMosaixTimeframeSelection:max_raw_hits_per_tf=1000` to exclude
+  parents with more than 1000 raw hits across all readout layers from hit
+  maps and correlations before clustering. The default of 0 accepts all.
+  `layer_quality` distinguishes no raw hits
   from reported layer coverage issues, and counts late, incomplete-window
   and unknown-time hits. Categories can overlap.
 
@@ -360,7 +365,7 @@ uploads or remote resources are enabled.
   row compares Y. The horizontal axis uses the reference layer specified
   in the snapshot. The vertical axis uses each other layer in turn.
 - **Hit maps** shows the six X–Y maps. Total hits sums their entries.
-- **Data quality** shows the two quality histograms. Header timeframes
+- **Data quality** shows timeframe counts, raw hits per TF and layer quality. Header timeframes
   come from `latest.json`. The histogram entries include quality categories.
 - Use the top-right icon on a plot for a larger JSROOT view. Drag to zoom
   and use the context menu for details. The dialog holds the current
