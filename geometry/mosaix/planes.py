@@ -3,6 +3,8 @@ import argparse
 import json
 from pathlib import Path
 
+from .cellid import LAYERS
+
 PLANE06 = (0, 1, 2, 6, 3, 4)
 
 
@@ -14,13 +16,19 @@ def plane_order(values):
     return tuple(values)
 
 
-def inserted(x_mm, *, flip_plane06_x=False):
+def add_flip_argument(parser):
+    parser.add_argument('--flip-layer-x', dest='flip_layers_x', action='append',
+                        type=int, choices=range(LAYERS), metavar='LAYER',
+                        help='Flip monitoring X for a zero-based geometry layer (repeatable)')
+
+
+def inserted(x_mm, *, flip_layers_x=None):
     from .model import Geometry, load_config
     config = load_config()
     x = config['layer_x_mm']
     config.update(passive_plane05_x_mm=x[5], daq_planes=list(PLANE06), layer_x_mm=x[:3] + [x_mm] + x[3:5])
-    if flip_plane06_x:
-        config["flip_plane06_x"] = True
+    if flip_layers_x is not None:
+        config["flip_layers_x"] = flip_layers_x
     Geometry(config).compact(acts_metadata=True)
     return config
 
@@ -28,10 +36,9 @@ def inserted(x_mm, *, flip_plane06_x=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--plane06-x-mm', required=True, type=float)
-    parser.add_argument('--flip-plane06-x', action='store_true',
-                        help='Reverse transverse X of the entire Plane 06 in reconstruction')
+    add_flip_argument(parser)
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
-    config = inserted(args.plane06_x_mm, flip_plane06_x=args.flip_plane06_x)
+    config = inserted(args.plane06_x_mm, flip_layers_x=args.flip_layers_x)
     with args.output.open('x') as out:
         print(json.dumps(config, indent=2), file=out)
