@@ -14,7 +14,7 @@ from visualization.mosaix.server import run_planes
 class Plane06(unittest.TestCase):
     def test_optional_transverse_flip(self):
         base = Geometry(inserted(375))
-        flipped = Geometry(inserted(375, flip_plane06_x=True))
+        flipped = Geometry(inserted(375, flip_layers_x=[3]))
         flipped.compact(acts_metadata=True)
         for layer in range(6):
             for tile in range(12):
@@ -24,8 +24,7 @@ class Plane06(unittest.TestCase):
                     actual = flipped.pixel_global(layer, tile, col, row)
                     for a, b in zip(actual, expected):
                         self.assertAlmostEqual(a, b, places=10)
-        with self.assertRaises(ValueError):
-            Geometry(dict(Geometry().config, flip_plane06_x=True))
+        self.assertEqual(flipped.config["daq_planes"], list(PLANE06))
 
     def test_replay_wiring(self):
         from mosaixReplayer.mxcr_export import header

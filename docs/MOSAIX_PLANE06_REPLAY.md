@@ -77,10 +77,11 @@ inside06 python3 -B -m geometry.mosaix.planes --plane06-x-mm "$x" --output "$d/g
 上の Geometry 生成コマンドを次のコマンドに置き換える。出力先は新しい作業ディレクトリを使う。
 
 ~~~bash
-inside06 python3 -B -m geometry.mosaix.planes --plane06-x-mm "$x" --flip-plane06-x --output "$d/geometry.json"
+inside06 python3 -B -m geometry.mosaix.planes --plane06-x-mm "$x" --flip-layer-x 3 --output "$d/geometry.json"
 ~~~
 
-P06（L3）全体を中心の鉛直軸まわりに 180° 回転する。Monitoring X（global Y）は符号が反転し、
+引数は DAQ Plane 番号ではなく、0 始まりの Geometry Layer 番号。複数層にはオプションを繰り返す。
+この例では P06（L3）全体を中心の鉛直軸まわりに 180° 回転する。Monitoring X（global Y）は符号が反転し、
 Monitoring Y（global Z）とビーム軸上の設置位置は維持される。面法線も反転する。
 親 RecHit の再構成から有効。GTA 配線、ピクセル番号、CellID は変えない。別途左右交換を重ねない。
 通常向きに戻す場合はオプションを外して新しい Geometry と Run を生成する。

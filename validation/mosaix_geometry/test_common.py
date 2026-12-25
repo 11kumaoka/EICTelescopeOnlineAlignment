@@ -26,6 +26,36 @@ class CommonGeometryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             volume_id(cell | (1 << 31))
 
+    def test_flip_layers_before_alignment(self):
+        config = load_config()
+        base = Geometry(config)
+        empty = Geometry(dict(config, flip_layers_x=[]))
+        self.assertEqual(ET.tostring(base.compact().getroot()), ET.tostring(empty.compact().getroot()))
+        config["flip_layers_x"] = [0, 5, 0]
+        config["updates"] = [{"5": {"translation_mm": [0.1, 0.2, 0.3],
+                                    "rotation_vector_rad": [0., 0., 0.]}}]
+        flipped = Geometry(config)
+        for layer in range(6):
+            sign = -1 if layer in (0, 5) else 1
+            center = base.layer_pose(layer).translation
+            self.assertEqual(flipped.layer_pose(layer).translation, center)
+            for tile in range(12):
+                before = base.tile_pose(layer, tile)
+                after = flipped.tile_pose(layer, tile)
+                for i, factor in enumerate((sign, sign, 1)):
+                    self.assertAlmostEqual(after.translation[i] - center[i],
+                                           factor * (before.translation[i] - center[i]))
+                    for a, b in zip(after.rotation[i], before.rotation[i]):
+                        self.assertAlmostEqual(a, factor * b)
+        corrected = Geometry(config, pose="corrected")
+        for a, b in zip(corrected.pixel_global(5, 11, 155, 443), (500.1, 9.683, -0.5928)):
+            self.assertAlmostEqual(a, b)
+
+    def test_invalid_flip_layers(self):
+        for invalid in (None, 3, "3", [True], [1.0], ["2"], [-1], [0, 6]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "flip_layers_x"):
+                Geometry(dict(load_config(), flip_layers_x=invalid))
+
     def test_shared_compact_and_opt_in_metadata(self):
         geometry = Geometry()
         with TemporaryDirectory() as directory:

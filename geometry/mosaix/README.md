@@ -22,13 +22,22 @@ python3 -B -m geometry.mosaix result/mosaix/geometry.xml
 | 設定 | 意味 |
 | --- | --- |
 | `layer_x_mm` | L0–L5 の Global X。既定は 250、300、350、400、450、500 mm |
+| `flip_layers_x` | 反転する Geometry Layer 番号の配列（整数 0–5）。省略時と `[]` は反転なし |
 | `tile_spacing_mm` | 規則配置の column/row 方向の Tile 中心間隔。既定は 4.5 / 11 mm |
 | `tile_poses` | 間隔の代わりに指定できる 12 個の局所配置。論理 Tile 順に `center_mm` と `rotation_vector_rad` を指定し、各層で共有 |
 | `pixel_pitch_mm` / `sensor_thickness_mm` | 既定は 0.0228 / 0.0208 mm と 0.05 mm |
 | `module_size_mm` / `tube_radial_margins_mm` / `tube_length_mm` | Air module の 3 辺、Layer Tube の内外半径の余裕と長さ |
 | `updates` | 順序付き Layer 補正。各バッチで Layer 番号をキーに Global `translation_mm` と `rotation_vector_rad` を指定 |
 
-`--pose nominal` は補正前。バッチの累積姿勢は `corrected`、`repeated`、以降
+例えば `"daq_planes": [0, 1, 2, 6, 3, 4]` の配置で `"flip_layers_x": [3]` を指定すると、
+L3（DAQ Plane 06）の全 Tile の位置と向きが Layer 中心を通る Global Z 軸の周りに 180° 回転する。
+Monitoring X（Global Y）と面法線が反転し、Monitoring Y（Global Z）と Layer 中心は変わらない。
+CellID、Pixel ID、GTA 番号、DAQ Plane 対応は維持される。
+
+`python3 -B -m geometry.mosaix result/mosaix/flipped.xml --flip-layer-x 0 --flip-layer-x 5`
+は L0 と L5 を反転する。CLI の指定は設定ファイルの指定に追加され、同じ Layer は一度だけ回転する。
+
+`--pose nominal` は設置方向を反映した補正前の配置。バッチの累積姿勢は `corrected`、`repeated`、以降
 `update_3` のように指定する。Layer の更新時点の pivot を使い、子 Tile に同じ
 剛体変換を適用する。XML 出力時に Tile 局所の保守的な境界箱による重なりと、
 module・Tube・World の包含条件を検査する。

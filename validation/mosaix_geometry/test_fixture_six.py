@@ -16,12 +16,16 @@ class FixtureSixTest(unittest.TestCase):
         self.config = load_config(DEFAULT_CONFIG)
 
     def test_all_xml_poses_round_trip(self):
-        for name, frames in pose_frames(self.config).items():
-            tree, expected = materialize(self.config, name, frames)
+        self.check_xml_poses(self.config)
+        self.check_xml_poses(dict(self.config, flip_layers_x=[1, 3, 5]))
+
+    def check_xml_poses(self, config):
+        for name, frames in pose_frames(config).items():
+            tree, expected = materialize(config, name, frames)
             modules = tree.findall("./detectors/detector[@name='MosaixFixture']/module")
             self.assertEqual(len(modules), 6)
             for layer, module in enumerate(modules):
-                prefix = layer_frame(self.config["layer_x_mm"][layer], layer)
+                prefix = layer_frame(config["layer_x_mm"][layer], layer)
                 components = module.findall("module_component")
                 self.assertEqual(len(components), 12)
                 for tile, component in enumerate(components):
