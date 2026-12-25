@@ -1,3 +1,4 @@
+#include "splitting/MosaixTimeframeSelectionFactory.h"
 #include "splitting/TimeframeSplitter.h"
 #include "MosaixTimeframeConversion.h"
 #include "MosaixTimeframeSerialization.h"
@@ -28,12 +29,13 @@ public:
     SetCallbackStyle(CallbackStyle::ExpertMode);
   }
   Result Emit(JEvent& event) override {
-    if (count == 2) return Result::FailureFinished;
+    if (count == 3) return Result::FailureFinished;
     MosaixTimeframe input{count, {}};
-    if (count == 1) {
+    if (count >= 1) {
       for (std::uint8_t layer = 0; layer < 6; ++layer)
         input.hits.push_back({layer, 0, 0, 0, layer == 5 ? 2u : 1u});
     }
+    if (count == 2) input.hits.push_back({0, 0, 1, 0, 1u});
     ++count;
     auto converted = convertMosaixTimeframe(serializeMosaixCommonTimeframe(input), {.runNumber = 42});
     edm4eic::TrackerHitCollection recs;
@@ -96,6 +98,8 @@ int main() {
     JApplication app;
     app.SetParameterValue("jana:loglevel", "off");
     app.SetParameterValue("nthreads", 1);
+    app.SetParameterValue("MosaixTimeframeSelection:max_raw_hits_per_tf", 6);
+    eicrecon::telescope::splitting::MosaixTimeframeSelectionFactory::install(&app);
     app.Add(new FixtureSource(&app));
     auto* splitter = new eicrecon::telescope::splitting::TimeframeSplitter;
     splitter->SetPrefix("MosaixTimeframeSplitter");

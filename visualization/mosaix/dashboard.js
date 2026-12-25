@@ -23,8 +23,9 @@ const views = {
     option: kind === 'time' ? 'COLZ' : 'HIST'
   }))),
   hits: () => layers.map(i => ({name: `hit_xy_l${i}`, title: layerLabel(i, true), layer: i, option: 'COLZ'})),
-  quality: () => [
+  quality: hasSelection => [
     {name: 'timeframes', title: 'Timeframe counts', option: 'HIST TEXT0'},
+    ...(hasSelection ? [{name: 'raw_hits_per_tf', title: 'Raw hits per TF · All timeframes', option: 'HIST'}] : []),
     {name: 'layer_quality', title: 'Layer quality', option: 'COLZ TEXT'}
   ],
   tracks: () => [
@@ -229,8 +230,13 @@ async function load(action, retry = true) {
     const enabled = Object.hasOwn(meta, 'track_summary') || Object.hasOwn(meta.entries, 'track_chi2');
     const hasWindows = views.windows(meta.reference_layer).some(spec => Object.hasOwn(meta.entries, spec.name));
     const adjacent = Object.hasOwn(meta.entries, 'corr_x_adj0_l1');
+    const hasSelection = Object.hasOwn(meta.entries, 'raw_hits_per_tf');
+    if (hasSelection && meta.entries.raw_hits_per_tf !== meta.timeframes)
+      throw new Error('Incomplete raw hit distribution');
     const timeframePlots = Object.hasOwn(meta, 'mean_tracks_window');
-    if (Object.keys(meta.entries).length !== (enabled ? (timeframePlots ? 36 : 35) : 18) + (hasWindows ? 40 : 0) + (adjacent ? (hasWindows ? 40 : 10) : 0))
+    const expected = (enabled ? (timeframePlots ? 36 : 35) : 18) + Number(hasSelection)
+      + (hasWindows ? 40 : 0) + (adjacent ? (hasWindows ? 40 : 10) : 0);
+    if (Object.keys(meta.entries).length !== expected)
       throw new Error('Incomplete histogram set');
     const sheets = [];
     for (const [view, makeSpecs] of Object.entries(views)) {
@@ -243,6 +249,8 @@ async function load(action, retry = true) {
                          hasWindows ? radius : undefined, pairs]);
           }
         }
+      } else if (view === 'quality') {
+        sheets.push([view, makeSpecs(hasSelection)]);
       } else sheets.push([view, makeSpecs(meta.reference_layer)]);
     }
     for (const [view, specs, radius, pairs] of sheets) {
@@ -326,6 +334,12 @@ async function load(action, retry = true) {
           const total = meta.entries[spec.name.replace('delta_time_', 'delta_window_')];
           if (hist.fEntries < total)
             card.append(element('div', 'Acquisition time missing for ' + format(total - hist.fEntries) + ' pairs', 'scale'));
+        }
+        if (spec.name === 'timeframes' && hasSelection) {
+          const total = hist.fArray[1], accepted = hist.fArray[5], rejected = hist.fArray[6];
+          if (total !== meta.timeframes || accepted + rejected !== total)
+            throw new Error('Inconsistent timeframe selection counts');
+          spec.title = 'Total ' + format(total) + ' · Accepted ' + format(accepted) + ' · Rejected ' + format(rejected);
         }
         if (spec.name === 'layer_quality' && mask !== 63)
           head.append(element('span', 'Inactive: ' + layers.filter(i => !(mask & (1 << i)))

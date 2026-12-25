@@ -57,6 +57,7 @@
     <h2>Reconstruction</h2>
     <div class="grid">
       <label class="switch"><input name="clustering" type="checkbox">Clustering</label>
+      <label>Max raw hits / TF（0 で無効）<input name="max_raw_hits_per_tf" type="number" min="0" max="2147483647" required></label>
       <label>Unfolder · Min hits<input name="hits" type="number" min="3" max="6" required></label>
       <label>Search window<input name="window" type="number" min="0" required></label>
       <label>Tracking · χ² cut<input name="cut" type="number" min="0" step="any" required></label>

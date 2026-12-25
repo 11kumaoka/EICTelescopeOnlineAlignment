@@ -1,6 +1,7 @@
 // Optional Timeslice-only validation sink. No unfolding or hit selection.
 #include "MosaixTimeframeInfo.h"
 #include "../splitting/MosaixClusterLinks.h"
+#include "../splitting/MosaixTimeframeSelection.h"
 #include "../alignment/AlignmentContextFactory.h"
 #include <chrono>
 #include <cmath>
@@ -87,10 +88,14 @@ public:
       using namespace eicrecon::telescope::splitting;
       const auto tables = event->Get<MosaixClusterLinks>(clusterTag, false);
       const auto* links = tables.empty() ? nullptr : tables.front();
-      std::vector<bool> seen(hits->size());
+      const auto* selection = event->GetSingleStrict<MosaixTimeframeSelection>(selectionTag);
+      if (selection->nRawHits != hits->size() || (!selection->accepted && !rec->empty()))
+        throw std::runtime_error("MOSAIX selection mismatch");
+      const auto selectedHits = selection->accepted ? hits->size() : 0;
+      std::vector<bool> seen(selectedHits);
       auto samples = nlohmann::json::array();
       auto clusters = nlohmann::json::array();
-      if (tables.size() > 1 || rec->size() != (links ? links->members.size() : hits->size()))
+      if (tables.size() > 1 || rec->size() != (links ? links->members.size() : selectedHits))
         throw std::runtime_error("MOSAIX RecHit count mismatch");
       for (size_t i = 0; i < rec->size(); ++i) {
         const auto hit = rec->at(i);

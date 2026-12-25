@@ -173,6 +173,7 @@ function config() {
   const val = k=>fields[k].value, num = k=>Number(val(k)), flag = k=>fields[k].checked;
   return {run_number:num("run_number"),geometry:{config:val("geometry"),pose:val("pose")},
     endpoint:val("endpoint"),active_layers:active(),workers:num("workers"),clustering:flag("clustering"),
+    max_raw_hits_per_tf:num("max_raw_hits_per_tf"),
     unfolder:{min_track_hits:num("hits"),search_window_range:num("window")},
     tracking:{chi2_cut_off:num("cut"),...(monitorOnly06() ? {layers:[0,1,2,4,5]} : {})},
     alignment:{accepted_tracks_per_batch:num("batch"),diagnostics:flag("diagnostics"),
@@ -210,6 +211,7 @@ async function init() {
   options.outputs.forEach((root,i)=>{ $("root").add(new Option(root,i)); fields.output.add(new Option(root,root)); });
   options.geometries.forEach(g=>fields.geometry.add(new Option(g,g)));
   const defaults = {run_number:c.run_number,endpoint:c.endpoint,pose:c.geometry.pose,workers:c.workers,
+    max_raw_hits_per_tf:c.max_raw_hits_per_tf ?? 0,
     hits:c.unfolder.min_track_hits,window:c.unfolder.search_window_range,cut:c.tracking.chi2_cut_off,
     batch:c.alignment.accepted_tracks_per_batch};
   for (const [key,value] of Object.entries(defaults)) fields[key].value = value;
