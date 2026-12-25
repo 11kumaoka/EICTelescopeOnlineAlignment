@@ -3,7 +3,7 @@ import argparse
 from pathlib import Path
 
 from . import DEFAULT_CONFIG, Geometry, load_config
-from .planes import add_flip_argument
+from .planes import add_flip_arguments
 
 
 def main():
@@ -12,11 +12,13 @@ def main():
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
     parser.add_argument("--pose", default="nominal")
     parser.add_argument("--acts-metadata", action="store_true")
-    add_flip_argument(parser)
+    add_flip_arguments(parser)
     args = parser.parse_args()
     config = load_config(args.config)
     if args.flip_layers_x:
         config.setdefault("flip_layers_x", []).extend(args.flip_layers_x)
+    if args.flip_tile_row_layers:
+        config.setdefault("flip_tile_row_layers", []).extend(args.flip_tile_row_layers)
     Geometry(config, pose=args.pose).write_xml(args.output, acts_metadata=args.acts_metadata)
 
 

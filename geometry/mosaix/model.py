@@ -29,14 +29,15 @@ def finite_vector(values, count, name, *, positive=False):
 
 def validate_config(config):
     required = {"layer_x_mm", "module_size_mm", "tube_radial_margins_mm", "tube_length_mm"}
-    optional = {"daq_planes", "flip_layers_x", "passive_plane05_x_mm", "tile_spacing_mm",
-                "tile_poses", "pixel_pitch_mm", "sensor_thickness_mm", "updates"}
+    optional = {"daq_planes", "flip_layers_x", "flip_tile_row_layers", "passive_plane05_x_mm",
+                "tile_spacing_mm", "tile_poses", "pixel_pitch_mm", "sensor_thickness_mm", "updates"}
     if not isinstance(config, dict) or required - config.keys() or config.keys() - required - optional:
         raise ValueError("Unexpected MOSAIX geometry configuration fields")
     config = copy.deepcopy(config)
-    flips = config.get("flip_layers_x", [])
-    if not isinstance(flips, list) or any(type(i) is not int or not 0 <= i < LAYERS for i in flips):
-        raise ValueError(f"flip_layers_x must be an array of layer indices 0–{LAYERS - 1}")
+    for key in ("flip_layers_x", "flip_tile_row_layers"):
+        flips = config.get(key, [])
+        if not isinstance(flips, list) or any(type(i) is not int or not 0 <= i < LAYERS for i in flips):
+            raise ValueError(f"{key} must be an array of layer indices 0–{LAYERS - 1}")
     if "daq_planes" in config:
         from .planes import PLANE06, plane_order
         order = plane_order(config["daq_planes"])
@@ -118,21 +119,27 @@ def tile_size(config):
 
 def nominal_tiles(layer, config):
     if "tile_poses" in config:
-        return [
+        tiles = [
             RigidTransform(rotation_exp(pose["rotation_vector_rad"]), pose["center_mm"],
                            parent=f"layer{layer}", child=f"L{layer}T{tile}")
             for tile, pose in enumerate(config["tile_poses"])
         ]
-    column_spacing, row_spacing = config["tile_spacing_mm"]
-    width, length, _ = tile_size(config)
-    if column_spacing < width + TOLERANCE or row_spacing < length + TOLERANCE:
-        raise ValueError("Nominal tile spacing would overlap or touch")
-    return [
-        RigidTransform(axis_rotation("z", math.pi * (tile % 2)),
-                       ((tile % 6 - 2.5) * column_spacing, (tile // 6 - 0.5) * row_spacing, 0.),
-                       parent=f"layer{layer}", child=f"L{layer}T{tile}")
-        for tile in range(TILES)
-    ]
+    else:
+        column_spacing, row_spacing = config["tile_spacing_mm"]
+        width, length, _ = tile_size(config)
+        if column_spacing < width + TOLERANCE or row_spacing < length + TOLERANCE:
+            raise ValueError("Nominal tile spacing would overlap or touch")
+        tiles = [
+            RigidTransform(axis_rotation("z", math.pi * (tile % 2)),
+                           ((tile % 6 - 2.5) * column_spacing, (tile // 6 - 0.5) * row_spacing, 0.),
+                           parent=f"layer{layer}", child=f"L{layer}T{tile}")
+            for tile in range(TILES)
+        ]
+    if layer in config.get("flip_tile_row_layers", []):
+        # Rotate about each tile's own column axis, including custom tile poses.
+        turn = axis_rotation("x", math.pi)
+        tiles = [tile.updated(turn, frame="local") for tile in tiles]
+    return tiles
 
 
 def xml_angles(rotation):

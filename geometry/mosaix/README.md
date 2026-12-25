@@ -23,6 +23,7 @@ python3 -B -m geometry.mosaix result/mosaix/geometry.xml
 | --- | --- |
 | `layer_x_mm` | L0–L5 の Global X。既定は 250、300、350、400、450、500 mm |
 | `flip_layers_x` | 反転する Geometry Layer 番号の配列（整数 0–5）。省略時と `[]` は反転なし |
+| `flip_tile_row_layers` | 各 Tile 内の Row 方向を反転する Geometry Layer 番号の配列（整数 0–5）。省略時と `[]` は反転なし |
 | `tile_spacing_mm` | 規則配置の column/row 方向の Tile 中心間隔。既定は 4.5 / 11 mm |
 | `tile_poses` | 間隔の代わりに指定できる 12 個の局所配置。論理 Tile 順に `center_mm` と `rotation_vector_rad` を指定し、各層で共有 |
 | `pixel_pitch_mm` / `sensor_thickness_mm` | 既定は 0.0228 / 0.0208 mm と 0.05 mm |
@@ -36,6 +37,12 @@ CellID、Pixel ID、GTA 番号、DAQ Plane 対応は維持される。
 
 `python3 -B -m geometry.mosaix result/mosaix/flipped.xml --flip-layer-x 0 --flip-layer-x 5`
 は L0 と L5 を反転する。CLI の指定は設定ファイルの指定に追加され、同じ Layer は一度だけ回転する。
+
+`"flip_tile_row_layers": [1, 3]` は L1 と L3 の各 12 Tile を、それぞれの中心を通る
+Local Column 軸の周りに 180° 回転する。各 Tile の中心と Column 方向を保ち、Row 方向と法線が反転する。
+同じ Pixel ID の座標が反転前の `(column, 443 - row)` に対応する。規則配置と `tile_poses` の両方で
+`flip_layers_x` と併用できる。`geometry.mosaix` と `geometry.mosaix.planes` のどちらでも
+`--flip-tile-row-layer 1 --flip-tile-row-layer 3` で指定できる。
 
 `--pose nominal` は設置方向を反映した補正前の配置。バッチの累積姿勢は `corrected`、`repeated`、以降
 `update_3` のように指定する。Layer の更新時点の pivot を使い、子 Tile に同じ

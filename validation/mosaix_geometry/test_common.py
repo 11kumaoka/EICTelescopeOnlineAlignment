@@ -51,6 +51,21 @@ class CommonGeometryTests(unittest.TestCase):
         for a, b in zip(corrected.pixel_global(5, 11, 155, 443), (500.1, 9.683, -0.5928)):
             self.assertAlmostEqual(a, b)
 
+    def test_tile_row_flip(self):
+        config = dict(load_config(), flip_layers_x=[3])
+        base = Geometry(config)
+        flipped = Geometry(dict(config, flip_tile_row_layers=[1, 3]))
+        for layer in (0, 1, 3):
+            self.assertEqual(flipped.layer_pose(layer), base.layer_pose(layer))
+            for tile in range(12):
+                self.assertEqual(flipped.tile_pose(layer, tile).translation,
+                                 base.tile_pose(layer, tile).translation)
+                for row in (0, 123, 443):
+                    expected = base.pixel_global(layer, tile, 39, 443 - row if layer in (1, 3) else row)
+                    actual = flipped.pixel_global(layer, tile, 39, row)
+                    for a, b in zip(actual, expected):
+                        self.assertAlmostEqual(a, b)
+
     def test_invalid_flip_layers(self):
         for invalid in (None, 3, "3", [True], [1.0], ["2"], [-1], [0, 6]):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "flip_layers_x"):
