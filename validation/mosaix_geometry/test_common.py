@@ -17,7 +17,7 @@ class CommonGeometryTests(unittest.TestCase):
         self.assertEqual(volume_id(cell), encode(5, 11, 0, 0))
         self.assertEqual(geometry.layer_pose(5).translation, (500., 0., 0.))
         self.assertEqual(geometry.tile_pose(5, 11).translation, (500., -11.25, -5.5))
-        for actual, expected in zip(geometry.pixel_global(*address), (500., -9.483, -0.8928)):
+        for actual, expected in zip(geometry.pixel_global(*address), (500., -9.483, -10.1072)):
             self.assertAlmostEqual(actual, expected)
         with self.assertRaises(ValueError):
             geometry.pixel_local(156, 0)
@@ -25,6 +25,23 @@ class CommonGeometryTests(unittest.TestCase):
             geometry.tile_pose(6, 0)
         with self.assertRaises(ValueError):
             volume_id(cell | (1 << 31))
+
+    def test_standard_and_legacy_rows(self):
+        standard = Geometry()
+        config = standard.config
+        self.assertEqual(config.pop("tile_row_orientation"), "uniform")
+        legacy = Geometry(config)
+        explicit = Geometry(dict(config, tile_row_orientation="alternating"))
+        self.assertEqual(ET.tostring(legacy.compact().getroot()), ET.tostring(explicit.compact().getroot()))
+        for tile in range(12):
+            self.assertEqual(standard.tile_pose(0, tile).translation, legacy.tile_pose(0, tile).translation)
+            for row in (0, 443):
+                point = standard.pixel_global(0, tile, 12, row)
+                old = legacy.pixel_global(0, tile, 12, 443 - row if tile % 2 else row)
+                for actual, expected in zip(point, old):
+                    self.assertAlmostEqual(actual, expected)
+        with self.assertRaisesRegex(ValueError, "tile_row_orientation"):
+            Geometry(dict(config, tile_row_orientation="unknown"))
 
     def test_flip_layers_before_alignment(self):
         config = load_config()
@@ -48,8 +65,23 @@ class CommonGeometryTests(unittest.TestCase):
                     for a, b in zip(after.rotation[i], before.rotation[i]):
                         self.assertAlmostEqual(a, factor * b)
         corrected = Geometry(config, pose="corrected")
-        for a, b in zip(corrected.pixel_global(5, 11, 155, 443), (500.1, 9.683, -0.5928)):
+        for a, b in zip(corrected.pixel_global(5, 11, 155, 443), (500.1, 9.683, -9.8072)):
             self.assertAlmostEqual(a, b)
+
+    def test_tile_row_flip(self):
+        config = dict(load_config(), flip_layers_x=[3])
+        base = Geometry(config)
+        flipped = Geometry(dict(config, flip_tile_row_layers=[1, 3]))
+        for layer in (0, 1, 3):
+            self.assertEqual(flipped.layer_pose(layer), base.layer_pose(layer))
+            for tile in range(12):
+                self.assertEqual(flipped.tile_pose(layer, tile).translation,
+                                 base.tile_pose(layer, tile).translation)
+                for row in (0, 123, 443):
+                    expected = base.pixel_global(layer, tile, 39, 443 - row if layer in (1, 3) else row)
+                    actual = flipped.pixel_global(layer, tile, 39, row)
+                    for a, b in zip(actual, expected):
+                        self.assertAlmostEqual(a, b)
 
     def test_invalid_flip_layers(self):
         for invalid in (None, 3, "3", [True], [1.0], ["2"], [-1], [0, 6]):
@@ -87,6 +119,8 @@ class CommonGeometryTests(unittest.TestCase):
         config["updates"] = [{"3": {"translation_mm": [0.1, 0.1, 0.],
                                      "rotation_vector_rad": [0., 0., 0.]}}]
         geometry = Geometry(config, pose="corrected")
+        # Explicit poses keep the identity rotation even on an odd tile.
+        self.assertEqual(geometry.tile_pose(0, 1).rotation, geometry.layer_pose(0).rotation)
         config["layer_x_mm"][3] = 999
         self.assertEqual(geometry.layer_pose(3).translation, (400.1, 0.1, 0.))
         self.assertEqual(geometry.layer_pose(4).translation, (450., 0., 0.))

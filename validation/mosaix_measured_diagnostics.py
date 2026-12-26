@@ -45,11 +45,16 @@ def uniform(data):
         for cell,h in unique.items():
             layer,tile,_,_ = decode(cell)
             if tile%2:
-                h['xyz'] = 2*np.asarray(geo.tile_pose(layer,tile).translation)-h['xyz']
+                # Rows are already uniform. Reflect only the column component
+                # for this diagnostic of a common orientation on all tiles.
+                pose = geo.tile_pose(layer, tile)
+                column = np.asarray(pose.rotation)[:, 0]
+                displacement = np.asarray(h['xyz']) - pose.translation
+                h['xyz'] = np.asarray(h['xyz']) - 2 * (column @ displacement) * column
 
 
 def parity(root):
-    # Compare the nominal alternating orientation to one common orientation.
+    # Compare alternating column directions to one common orientation.
     # Neither convention is an assertion about measured wiring.
     data = arrays(root,'periodic',True)
     results = []

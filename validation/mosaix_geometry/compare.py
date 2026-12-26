@@ -33,7 +33,7 @@ def compare(nominal, corrected):
     for tile, (before, after) in enumerate(zip(nominal["tiles"], corrected["tiles"])):
         if before["tile"] != tile or any(before[key] != after[key] for key in ("tile", "volume_id", "cell_ids")):
             raise ValueError(f"Tile {tile} identity changed")
-        local = RigidTransform(axis_rotation("z", math.pi * (tile % 2)),
+        local = RigidTransform(axis_rotation("y", math.pi * (tile % 2)),
                                ((tile % 6 - 2.5) * 4.5, (tile // 6 - 0.5) * 11, 0),
                                parent="module", child=f"tile{tile}")
         close(frame(before), MODULE @ local)

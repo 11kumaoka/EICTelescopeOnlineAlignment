@@ -16,19 +16,24 @@ def plane_order(values):
     return tuple(values)
 
 
-def add_flip_argument(parser):
+def add_flip_arguments(parser):
     parser.add_argument('--flip-layer-x', dest='flip_layers_x', action='append',
                         type=int, choices=range(LAYERS), metavar='LAYER',
                         help='Flip monitoring X for a zero-based geometry layer (repeatable)')
+    parser.add_argument('--flip-tile-row-layer', dest='flip_tile_row_layers', action='append',
+                        type=int, choices=range(LAYERS), metavar='LAYER',
+                        help='Reverse rows within each tile of a zero-based geometry layer (repeatable)')
 
 
-def inserted(x_mm, *, flip_layers_x=None):
+def inserted(x_mm, *, flip_layers_x=None, flip_tile_row_layers=None):
     from .model import Geometry, load_config
     config = load_config()
     x = config['layer_x_mm']
     config.update(passive_plane05_x_mm=x[5], daq_planes=list(PLANE06), layer_x_mm=x[:3] + [x_mm] + x[3:5])
     if flip_layers_x is not None:
         config["flip_layers_x"] = flip_layers_x
+    if flip_tile_row_layers is not None:
+        config["flip_tile_row_layers"] = flip_tile_row_layers
     Geometry(config).compact(acts_metadata=True)
     return config
 
@@ -36,9 +41,10 @@ def inserted(x_mm, *, flip_layers_x=None):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--plane06-x-mm', required=True, type=float)
-    add_flip_argument(parser)
+    add_flip_arguments(parser)
     parser.add_argument('--output', required=True, type=Path)
     args = parser.parse_args()
-    config = inserted(args.plane06_x_mm, flip_layers_x=args.flip_layers_x)
+    config = inserted(args.plane06_x_mm, flip_layers_x=args.flip_layers_x,
+                      flip_tile_row_layers=args.flip_tile_row_layers)
     with args.output.open('x') as out:
         print(json.dumps(config, indent=2), file=out)
