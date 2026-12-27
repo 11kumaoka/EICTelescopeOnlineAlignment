@@ -39,14 +39,15 @@ def timing(root):
 
 
 def uniform(data):
+    """Historical helper name: toggle odd-tile column orientation in place."""
     geo = Geometry()
     for _,hits in data:
         unique = {h['cell']:h for h in hits}
         for cell,h in unique.items():
             layer,tile,_,_ = decode(cell)
             if tile%2:
-                # Rows are already uniform. Reflect only the column component
-                # for this diagnostic of a common orientation on all tiles.
+                # The default geometry has common columns. Toggle only the
+                # odd-tile column component for the historical parity contrast.
                 pose = geo.tile_pose(layer, tile)
                 column = np.asarray(pose.rotation)[:, 0]
                 displacement = np.asarray(h['xyz']) - pose.translation
@@ -56,10 +57,10 @@ def uniform(data):
 def parity(root):
     # Compare alternating column directions to one common orientation.
     # Neither convention is an assertion about measured wiring.
-    data = arrays(root,'periodic',True)
     results = []
     for alternate in (True,False):
-        if not alternate:
+        data = arrays(root,'periodic',True)
+        if alternate:
             uniform(data)
         for a,b in [(3,5),(0,2),(0,5),(1,4)]:
             for lo,hi in ((26000,39000),(39010,52000),(52010,52922)):

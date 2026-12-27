@@ -17,7 +17,7 @@ class CommonGeometryTests(unittest.TestCase):
         self.assertEqual(volume_id(cell), encode(5, 11, 0, 0))
         self.assertEqual(geometry.layer_pose(5).translation, (500., 0., 0.))
         self.assertEqual(geometry.tile_pose(5, 11).translation, (500., -11.25, -5.5))
-        for actual, expected in zip(geometry.pixel_global(*address), (500., -9.483, -10.1072)):
+        for actual, expected in zip(geometry.pixel_global(*address), (500., -13.017, -10.1072)):
             self.assertAlmostEqual(actual, expected)
         with self.assertRaises(ValueError):
             geometry.pixel_local(156, 0)
@@ -29,17 +29,35 @@ class CommonGeometryTests(unittest.TestCase):
     def test_standard_and_legacy_rows(self):
         standard = Geometry()
         config = standard.config
-        self.assertEqual(config.pop("tile_row_orientation"), "uniform")
+        self.assertIn("tile_poses", config)
+        self.assertNotIn("tile_row_orientation", config)
+        config.pop("tile_poses")
+        config["tile_spacing_mm"] = [4.5, 11.0]
         legacy = Geometry(config)
         explicit = Geometry(dict(config, tile_row_orientation="alternating"))
+        uniform = Geometry(dict(config, tile_row_orientation="uniform"))
         self.assertEqual(ET.tostring(legacy.compact().getroot()), ET.tostring(explicit.compact().getroot()))
-        for tile in range(12):
-            self.assertEqual(standard.tile_pose(0, tile).translation, legacy.tile_pose(0, tile).translation)
-            for row in (0, 443):
-                point = standard.pixel_global(0, tile, 12, row)
-                old = legacy.pixel_global(0, tile, 12, 443 - row if tile % 2 else row)
-                for actual, expected in zip(point, old):
-                    self.assertAlmostEqual(actual, expected)
+        for layer in range(6):
+            for tile in range(12):
+                self.assertEqual(standard.tile_pose(layer, tile).translation,
+                                 legacy.tile_pose(layer, tile).translation)
+                for col, row in ((0, 0), (155, 443), (39, 237)):
+                    # Preserve both historical configurations. The standard now
+                    # unifies columns and reverses rows only for the first bank.
+                    old_uniform = uniform.pixel_global(layer, tile, col, row)
+                    old_legacy = legacy.pixel_global(layer, tile, col, 443-row if tile % 2 else row)
+                    for actual, expected in zip(old_uniform, old_legacy):
+                        self.assertAlmostEqual(actual, expected)
+                    point = standard.pixel_global(layer, tile, col, row)
+                    old = uniform.pixel_global(layer, tile, 155-col if tile % 2 else col,
+                                               443-row if tile < 6 else row)
+                    for actual, expected in zip(point, old):
+                        self.assertAlmostEqual(actual, expected)
+                self.assertAlmostEqual(standard.pixel_global(layer, tile, 0, 0)[2],
+                                       0.8928 if tile < 6 else -0.8928)
+                self.assertAlmostEqual(standard.pixel_global(layer, tile, 1, 0)[1] -
+                                       standard.pixel_global(layer, tile, 0, 0)[1], -0.0228)
+        standard.compact(acts_metadata=True)
         with self.assertRaisesRegex(ValueError, "tile_row_orientation"):
             Geometry(dict(config, tile_row_orientation="unknown"))
 
@@ -65,7 +83,7 @@ class CommonGeometryTests(unittest.TestCase):
                     for a, b in zip(after.rotation[i], before.rotation[i]):
                         self.assertAlmostEqual(a, factor * b)
         corrected = Geometry(config, pose="corrected")
-        for a, b in zip(corrected.pixel_global(5, 11, 155, 443), (500.1, 9.683, -9.8072)):
+        for a, b in zip(corrected.pixel_global(5, 11, 155, 443), (500.1, 13.217, -9.8072)):
             self.assertAlmostEqual(a, b)
 
     def test_tile_row_flip(self):
@@ -108,12 +126,8 @@ class CommonGeometryTests(unittest.TestCase):
 
     def test_configurable_tile_layout_dimensions_and_updates(self):
         config = load_config()
-        spacing = config.pop("tile_spacing_mm")
-        config["tile_poses"] = [
-            {"center_mm": [(tile % 6 - 2.5) * spacing[0], (tile // 6 - 0.5) * spacing[1], 0.],
-             "rotation_vector_rad": [0., 0., 0.]}
-            for tile in range(12)
-        ]
+        for tile in config["tile_poses"]:
+            tile["rotation_vector_rad"] = [0., 0., 0.]
         config["pixel_pitch_mm"] = [0.02, 0.02]
         config["sensor_thickness_mm"] = 0.06
         config["updates"] = [{"3": {"translation_mm": [0.1, 0.1, 0.],
