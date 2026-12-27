@@ -22,11 +22,10 @@ python3 visualization/mosaix/server.py --snapshots "$run/snapshots" \
 [Data quality](http://127.0.0.1:8080/) タブの既存プロットの下に表示される。
 
 * **Window Count Distribution** は全記録を対象に、層別に Window 数ごとの TF 件数を表示する。
-* **Window Count History** は直近 512 件の TF ID と各層の Window 数を表示する。
   カーソルを合わせて数値を読み、層ごとのボタンで表示を切り替える。
   同じ値が重なる場合も座標をずらさない。凡例の数値は最新 TF の値。
 * **Inactive** は入力マスクで除外した層。**0** は有効な層で境界が同じ場合。
-  **Unknown** は層の境界が未取得・不正な場合。分布に含めず、時系列に空きを残す。
+  **Unknown** は層の境界が未取得・不正な場合。分布には含めない。
   例えばゼロ抑制で DATA がなくても境界が 12 Window 離れていれば 12 と数える。
 
 ## 区間と品質
@@ -73,6 +72,4 @@ bash environment/run.sh python3 -B -m validation.check_subtf_windows \
 node validation/check_subtf_dashboard.cjs result/subtf/snap result/subtf/browser
 ```
 
-## 今後の改善項目
-
-Window Count History の表示期間拡張は今後の改善項目とする。
+画面には分布のみを表示する。TF ごとの履歴は `subtf-windows.jsonl` で確認できる。

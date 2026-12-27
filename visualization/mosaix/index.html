@@ -36,13 +36,20 @@
     </label>
     <button id="toggle"><svg><use href="#pause"/></svg><span>Pause</span></button>
     <button id="refresh"><svg viewBox="0 0 24 24"><path d="M21 4v6h-6M3 20v-6h6M20 9A8.5 8.5 0 0 0 4 8m0 7a8.5 8.5 0 0 0 16 1"/></svg>Refresh</button>
+    <label>Map range
+      <select id="map-fit">
+        <option value="data">Fit data</option>
+        <option value="sensor">Full sensor</option>
+      </select>
+    </label>
     <button id="reset-maps" disabled title="Start Hit maps and Correlations at zero from the latest published snapshot in this tab">Reset maps</button>
   </div>
 </header>
 <main>
   <div id="summary"></div>
   <nav aria-label="Histogram views">
-    <button data-tab="correlations" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M7 16h.5M11 13h.5M14 8h.5M18 6h.5M17 11h.5M10 17h.5"/></svg>Correlations</button>
+    <button data-tab="hits" aria-pressed="true"><svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Hit maps</button>
+    <button data-tab="correlations" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M7 16h.5M11 13h.5M14 8h.5M18 6h.5M17 11h.5M10 17h.5"/></svg>Correlations</button>
     <label id="pair-control" hidden>Pairs
       <select id="pairs"><option value="adjacent" selected>Adjacent</option><option value="reference">Reference</option></select>
     </label>
@@ -50,7 +57,6 @@
       <select id="radius"><option value="overlap">Overlap</option><option value="0">±0</option><option value="1">±1</option><option value="2" selected>±2</option></select>
     </label>
     <button data-tab="windows" aria-pressed="false" hidden>ΔWindow</button>
-    <button data-tab="hits" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z"/></svg>Hit maps</button>
     <button data-tab="quality" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M8 16V9m5 7V4m5 12v-5"/></svg>Data quality</button>
     <button data-tab="tracks" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 19L21 5M5 13v8m7-13v8m7-13v8"/></svg>Tracks</button>
     <button data-tab="alignment" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M6 7l5 6 4-3 6 6M6 4v6m9-3v6m6 0v6"/></svg>Alignment</button>
@@ -62,7 +68,36 @@
     <span role="status"></span>
     <button id="cumulative">Show cumulative</button>
   </div>
-  <div id="plots" data-view="correlations">
+  <div id="plots" data-view="hits">
+    <section id="hot-channels" hidden aria-label="Hot channel candidates">
+      <div class="hot-head">
+        <strong>Hot channel candidates</strong><span id="hot-count"></span>
+        <label>Layer<select id="hot-layer"><option value="">All layers</option></select></label>
+        <label>Min. occupancy<select id="hot-min">
+          <option value="0">Any</option><option value="0.1">0.1%</option>
+          <option value="1" selected>1%</option><option value="5">5%</option><option value="10">10%</option>
+        </select></label>
+        <label><input type="checkbox" id="hot-hide">Hide masked</label>
+      </div>
+      <p id="hot-rule"></p>
+      <div id="mask-tools">
+        <div class="mask-actions">
+          <strong>Monitoring mask</strong>
+          <button id="mask-select">Select shown</button>
+          <button id="mask-undo">Undo edits</button>
+          <button id="mask-export">Export JSON</button>
+          <button id="mask-clear">Clear mask</button>
+          <button id="mask-apply">Apply mask</button>
+        </div>
+        <p id="mask-state" role="status"></p>
+        <details><summary id="mask-summary"></summary><div id="mask-list"></div></details>
+      </div>
+      <div class="hot-scroll">
+        <table><thead><tr><th>Layer</th><th>Tile</th><th>Column</th><th>Row</th>
+          <th>Raw hits</th><th>TFs with hits</th><th>TF occupancy</th><th>Run mask</th><th>Monitoring mask</th>
+        </tr></thead><tbody></tbody></table>
+      </div>
+    </section>
     <section id="statistics"></section>
     <section id="fits" hidden></section>
     <section id="geometry" hidden></section>

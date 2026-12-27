@@ -4,6 +4,7 @@ import argparse
 from functools import partial
 import hashlib
 import json
+from itertools import product
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -11,10 +12,13 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
+import threading
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from geometry.mosaix import Geometry, LAYERS, TILES, load_config
 from geometry.mosaix.planes import plane_order
 from visualization.mosaix.subtf_monitor import WindowMonitor
 from visualization.mosaix.fit_monitor import monitor
@@ -38,6 +42,26 @@ ASSETS = {
 }
 
 
+def sensor_bounds(root):
+    """Project the active tile corners onto Monitoring X and Y in mm."""
+    path = root / "geometry.json"
+    try:
+        geometry = Geometry(load_config(path)) if path.is_file() and not path.is_symlink() else Geometry()
+    except ValueError as error:
+        # Archived runs may only have a mapping or use an older geometry schema.
+        print(f"Using development sensor bounds for {path}: {error}", file=sys.stderr)
+        geometry = Geometry()
+    width, height, _ = geometry.tile_size_mm
+    bounds = []
+    for layer in range(LAYERS):
+        tiles = [geometry.tile_pose(layer, i) for i in range(TILES)]
+        corners = [tile.apply((sx * width / 2, sy * height / 2, 0))
+                   for tile in tiles for sx, sy in product((-1, 1), repeat=2)]
+        _, x, y = zip(*corners)
+        bounds.append([[min(x), max(x)], [min(y), max(y)]])
+    return bounds
+
+
 def run_planes(root):
     """Read only the mapping, never expose a run configuration over HTTP."""
     orders = set()
@@ -51,8 +75,58 @@ def run_planes(root):
     return next(iter(orders), None)
 
 
+MASK_LOCK = threading.Lock()
+
+
+def validate_mask(command):
+    if not isinstance(command, dict) or set(command) != {"session", "revision", "pixels"}:
+        raise ValueError
+    if type(command["revision"]) is not int or not isinstance(command["session"], str):
+        raise ValueError
+    pixels = command["pixels"]
+    if not isinstance(pixels, list) or len(pixels) > 2048:
+        raise ValueError
+    limits = dict(layer=6, tile=12, column=156, row=444)
+    seen = set()
+    for pixel in pixels:
+        if not isinstance(pixel, dict) or pixel.keys() != limits.keys():
+            raise ValueError
+        if any(type(pixel[k]) is not int or not 0 <= pixel[k] < n for k, n in limits.items()):
+            raise ValueError
+        seen.add(tuple(pixel[k] for k in limits))
+    if len(seen) != len(pixels):
+        raise ValueError
+
+
+def queue_mask(directory, command):
+    # Use a fixed filename. Never follow a file supplied by the browser.
+    with MASK_LOCK:
+        index = directory / "latest.json"
+        target = directory / "monitoring_pixel_mask.json"
+        if index.is_symlink() or target.is_symlink() or directory.is_symlink():
+            return 403
+        current = json.loads(index.read_bytes()).get("monitoring_mask")
+        if not current or not current["live"] or command["session"] != current["session"] or (
+                command["revision"] != current["revision"] + 1):
+            return 409
+        if target.exists():
+            pending = json.loads(target.read_bytes())
+            if pending.get("session") == current["session"] and pending["revision"] > current["revision"]:
+                return 409
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+            name = Path(tmp.name)
+            try:
+                tmp.write(json.dumps(command).encode())
+                tmp.close()
+                os.replace(name, target)
+            finally:
+                name.unlink(missing_ok=True)
+        return 202
+
+
 class Handler(BaseHTTPRequestHandler):
-    def __init__(self, *args, directory, runs=(), windows=None, planes=None, **kwargs):
+    def __init__(self, *args, directory, runs=(), windows=None, planes=None, bounds=None, **kwargs):
+        self.bounds = bounds
         self.planes = planes
         self.windows = windows
         self.runs = runs
@@ -67,6 +141,31 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
 
+    def do_POST(self):
+        if self.path != "/monitoring-mask":
+            return self.send_error(404)
+        port = self.server.server_port
+        suffix = "" if port == 80 else f":{port}"
+        host = self.headers.get("Host")
+        if host not in ("localhost" + suffix, "127.0.0.1" + suffix) or (
+                self.headers.get("Origin") != "http://" + host):
+            return self.send_error(403)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get_content_type() != "application/json" or not 0 < size <= 262144:
+                return self.send_error(400)
+            command = json.loads(self.rfile.read(size))
+            validate_mask(command)
+        except (ValueError, RecursionError):
+            return self.send_error(400)
+        try:
+            status = queue_mask(self.directory, command)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return self.send_error(503)
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
     def do_GET(self):
         self.serve(True)
 
@@ -80,7 +179,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         route = self.path.partition("?")[0]
         if route == "/planes.js":
-            payload = ("const daqPlanes = " + json.dumps(self.planes) + ";").encode()
+            payload = (f"const daqPlanes = {json.dumps(self.planes)};\n"
+                       f"const sensorBounds = {json.dumps(self.bounds)};").encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/javascript")
             self.send_header("Content-Length", str(len(payload)))
@@ -165,7 +265,8 @@ def main():
         mapping = args.window_log.parent / 'daq_planes.json'
         if mapping.exists() and plane_order(json.loads(mapping.read_text())['daq_planes']) != planes:
             parser.error("Window log and snapshots have different DAQ mappings")
-    handler = partial(Handler, planes=planes, windows=WindowMonitor(args.window_log), directory=args.snapshots.resolve(),
+    handler = partial(Handler, planes=planes, bounds=sensor_bounds(args.snapshots.resolve().parent),
+                      windows=WindowMonitor(args.window_log), directory=args.snapshots.resolve(),
                       runs=[p.resolve() for p in args.alignment_run])
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as http:
         print(f"http://127.0.0.1:{http.server_port}/", flush=True)

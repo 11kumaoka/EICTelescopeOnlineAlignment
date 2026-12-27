@@ -278,9 +278,9 @@ Use a directory on a filesystem supporting hard links and atomic rename.
 The writer clones the detached histograms and copies counters under the
 fill mutex at a TF boundary. Serialization, close, publication and cleanup
 run outside that mutex. There is no request queue. A slow write delays the
-next capture. Unchanged counts skip publication. At EOS the processor wakes
-the writer, flushes any remaining changes and joins it before writing the
-usual histogram-only `monitoring.root` at `MosaixMonitoring:output`.
+next capture. Unchanged counts skip publication unless the monitoring mask
+changes or the writer publishes its final offline status. At EOS the processor
+joins the writer before writing `monitoring.root` at `MosaixMonitoring:output`.
 A run with no processed TFs writes only the final histogram file.
 
 ### Reading a snapshot
@@ -369,19 +369,39 @@ For example, `/work/result/run42/monitoring` inside the container maps to
 directory exists or after EICrecon exits. Stop it with Ctrl+C.
 
 Serving needs only Python 3 on Linux or macOS and the prepared bundle.
-The server binds to IPv4 loopback and accepts just the dashboard assets,
-`latest.json` and numbered ROOT snapshots. Use a dedicated directory.
+The server binds to IPv4 loopback. Use a dedicated snapshot directory.
+The dashboard and monitoring data are served locally. The only write
+endpoint accepts same-origin monitoring mask commands.
 No directory listing, repository browsing, symlinked snapshot files,
 uploads or remote resources are enabled.
 
 ### Using the dashboard
 
-- **Correlations** opens first. The top row compares X and the bottom
+- **Hit maps** opens first and shows the six X–Y maps. Total hits sums their entries.
+  **Map range → Fit data** frames each hit map and correlation using the outer
+  edges of its occupied bins. **Full sensor** also includes the active tile
+  envelope from the run geometry (development geometry for missing or unsupported configurations). Empty plots
+  use the sensor envelope. Each axis has 2% padding at both ends within the
+  stored histogram range. Expanded views use the same zoom. ROOT binning and
+  counts are unchanged.
+- **Correlations** compares layer pairs. The top row compares X and the bottom
   row compares Y. The horizontal axis uses the reference layer specified
   in the snapshot. The vertical axis uses each other layer in turn.
-- **Hit maps** shows the six X–Y maps. Total hits sums their entries.
-- **Data quality** shows timeframe counts, raw hits per TF and layer quality. Header timeframes
-  come from `latest.json`. The histogram entries include quality categories.
+- **Data quality** shows timeframe counts and per-layer raw hits per TF.
+  Each active layer includes empty and rejected TFs in its distribution.
+  Zero-hit counts appear separately from the logarithmic plots.
+  The **Hot channel candidates** table ranks logical pixels by the fraction of
+  accepted TFs containing the pixel, then by raw hits. Repeated hits within
+  one TF count once toward occupancy. The denominator includes empty accepted
+  TFs. Rejected bursts are excluded. Counts accumulate before pixel masking
+  and clustering, so masked channels remain visible.
+  Each layer contributes up to 50 pixels observed in at least three TFs.
+  The initial occupancy filter is 1%. Select Any to see all retained rows,
+  choose a layer or hide masked pixels. Filters apply after ranking.
+  Candidates are diagnostic only. A concentrated beam can also produce high
+  occupancy. No mask is applied automatically. The ranking is stored under
+  `hot_channels` in snapshot metadata and as a JSON TObjString in the final
+  monitoring ROOT file. Older snapshots omit the table.
 - Use the top-right icon on a plot for a larger JSROOT view. Drag to zoom
   and use the context menu for details. The dialog holds the current
   snapshot until closed. Pause polling to inspect plots across tabs.
@@ -390,6 +410,38 @@ uploads or remote resources are enabled.
   browser's last successful snapshot acquisition time. **Captured** is
   the writer timestamp. Both use local time. An unchanged snapshot gives
   no indication of DAQ health.
+
+### Monitoring mask during a run
+
+1. Open **Data quality** and filter candidates by layer and minimum occupancy.
+   Check individual pixels or use **Select shown** to add every visible row.
+   **Run mask** indicates the reconstruction mask. **Monitoring mask** is
+   independent. The expandable list retains selected pixels even when they
+   fall out of the ranking. Click a listed pixel to toggle it.
+2. **Apply mask** submits the selection (up to 2048 pixels). **Undo edits**
+   restores the current applied selection. **Clear mask** requests an empty
+   mask immediately. Check the active count after the next snapshot, using
+   **Refresh** if paused. Offline snapshots support selection and export.
+3. **Export JSON** saves the selection, including pending edits, as
+   `pixel_mask.json`. This array of zero-based layer, tile, column and row
+   coordinates can be used with `pixel_mask_file` in a future run. Merge
+   existing run masks separately if needed.
+
+Applying or clearing resets all hit maps and spatial correlations for **all
+viewers**, including adjacent layers and all window radii. A cluster is
+excluded when any member matches. The updated maps also appear in subsequent
+ROOT snapshots and the final `monitoring.root`. **Show cumulative** only
+goes back to the latest mask change. Timing differences, data quality,
+candidate counts, reconstruction, tracking and alignment remain unchanged.
+
+The server needs write access to the snapshot directory. It atomically
+replaces `monitoring_pixel_mask.json` on POST to `/monitoring-mask`.
+The writer applies a matching session and next revision at the capture
+boundary. The `monitoring_mask` snapshot field records the active pixels,
+session, revision, live status and TF count at the reset (`since_tf`).
+After a mask change the final ROOT file stores this information in the
+`hot_channels` JSON object. Restarting the writer starts with an empty
+monitoring mask.
 
 ### Reset maps during a run
 

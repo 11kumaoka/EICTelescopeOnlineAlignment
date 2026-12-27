@@ -3,6 +3,9 @@
 #include <bit>
 #include "MosaixTimeframeInfo.h"
 #include "TrackMonitoring.h"
+#include "HotChannels.h"
+#include "MonitoringMask.h"
+#include "../splitting/MosaixClusterLinks.h"
 #include "../splitting/MosaixTimeframeSelection.h"
 #include "../splitting/MosaixPixelMask.h"
 #include "../alignment/AlignmentContextFactory.h"
@@ -89,6 +92,8 @@ struct Hit {
   std::optional<Interval> time;
   std::optional<std::uint64_t> relative;
   double windowSeconds;
+  std::size_t recIndex, rawIndex;
+  bool hidden = false;
 };
 
 template <class Hist, class... Args>
@@ -231,12 +236,21 @@ public:
           std::ranges::find(tf->missingWatermarks, source) != tf->missingWatermarks.end() ||
           std::ranges::find(tf->unresolvedLayers, source) != tf->unresolvedLayers.end();
     }
+    const splitting::MosaixClusterLinks* clusters = nullptr;
+    const splitting::MosaixMaskedHits* excluded = nullptr;
     if (selection->accepted) {
       const auto* rec = event->GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
       const auto masked = event->Get<splitting::MosaixMaskedHits>(splitting::maskedTag);
       if (masked.size() > 1) throw std::runtime_error("Multiple MOSAIX pixel mask results");
-      if (!masked.empty())
-        for (auto index : masked.front()->indices) ++removed.at(tf->hits.at(index).layer);
+      if (!masked.empty()) {
+        excluded = masked.front();
+        for (auto index : excluded->indices) ++removed.at(tf->hits.at(index).layer);
+      }
+      const auto links = event->Get<splitting::MosaixClusterLinks>(splitting::clusterTag);
+      if (links.size() > 1 || (!links.empty() && links.front()->members.size() != rec->size()))
+        throw std::runtime_error("Inconsistent MOSAIX cluster links");
+      if (!links.empty()) clusters = links.front();
+      std::size_t recIndex = 0;
       for (const auto hit : *rec) {
         const auto linked = hit.getRawHit();
         if (!linked.isAvailable()) throw std::runtime_error("MOSAIX RecHit has no RawHit relation");
@@ -253,7 +267,8 @@ public:
         hits[meta.layer].push_back({point.y, point.z, windows[id.index],
             meta.nominal ? std::optional{meta.nominal->relativeWindow} : std::nullopt,
             meta.nominal && meta.nominal->durationSeconds.denominator ?
-                double(meta.nominal->durationSeconds.numerator) / meta.nominal->durationSeconds.denominator : 0.});
+                double(meta.nominal->durationSeconds.numerator) / meta.nominal->durationSeconds.denominator : 0.,
+            recIndex++, static_cast<std::size_t>(id.index)});
       }
     }
 
@@ -283,6 +298,14 @@ public:
     if (!selection->accepted)
       logRejected(*tf, *selection, header.getRunNumber(), before, offset);
     if (selection->accepted) {
+      hotChannels.beginFrame();
+      // The reconstruction factory emits masked indices in parent input order.
+      std::size_t next = 0;
+      for (std::size_t i = 0; i < raw->size(); ++i) {
+        const bool masked = excluded && next < excluded->indices.size() && excluded->indices[next] == i;
+        hotChannels.hit(raw->at(i).getCellID(), masked);
+        if (masked) ++next;
+      }
       // Count individual readout hits, never clusters or rejected bursts.
       for (unsigned layer = 0; layer < layers; ++layer) {
         if (!before[layer]) continue;
@@ -304,7 +327,14 @@ public:
       for (unsigned category = 0; category < counts[layer].size(); ++category)
         if (counts[layer][category])
           layerQuality->Fill(layer + .5, category + .5, counts[layer][category]);
-      for (const auto& hit : hits[layer]) maps[layer]->Fill(hit.x, hit.y);
+      for (auto& hit : hits[layer]) {
+        if (!displayMask.empty()) {
+          auto hidden = [&](std::size_t i) { return displayMask.contains(raw->at(i).getCellID()); };
+          hit.hidden = clusters ? std::ranges::any_of(clusters->members.at(hit.recIndex), hidden)
+                                : hidden(hit.rawIndex);
+        }
+        if (!hit.hidden) maps[layer]->Fill(hit.x, hit.y);
+      }
     }
     // Pair hits directly within this TF, with identical timing cuts for both views.
     for (unsigned layer = 0; layer < pairSlots; ++layer) {
@@ -333,6 +363,11 @@ public:
       sampler.join();
     }
     if (writer.joinable()) {
+      {
+        std::lock_guard lock(data->mutex);
+        finished = true;
+        if (data->totals.timeframes) ++data->totals.revision;
+      }
       writer.request_stop();
       writer.join();
     }
@@ -344,6 +379,10 @@ public:
     };
     if (!data->pending.empty()) throw std::runtime_error("Unfinished MOSAIX track parents at EOS");
     visitHistograms(write);
+    auto summary = hotChannels.summary();
+    if (displayMask.changed()) summary["monitoring_mask"] = displayMask.status(false);
+    if (TObjString(summary.dump().c_str()).Write("hot_channels") <= 0)
+      throw std::runtime_error("Cannot write MOSAIX hot channel candidates");
     if (data->totals.tracks) data->totals.timeframeTracks.write();
     const auto& totals = data->totals;
     if (totals.tracks && TObjString(nlohmann::json(*totals.tracks).dump().c_str()).Write("track_summary") <= 0)
@@ -387,9 +426,26 @@ private:
     TDirectory::TContext context(nullptr);
     std::lock_guard lock(data->mutex);
     const auto& totals = data->totals;
+    if (!finished && displayMask.update(cfg.snapshots.directory, totals.timeframes)) {
+      for (auto& map : maps) map->Reset();
+      for (unsigned i = 0; i < pairSlots; ++i) {
+        if (i == cfg.reference) continue;
+        xx[i]->Reset();
+        yy[i]->Reset();
+        auto& plots = windowsByLayer[i];
+        if (!plots.x[0]) continue;
+        for (unsigned radius = 0; radius <= 2; ++radius) {
+          plots.x[radius]->Reset();
+          plots.y[radius]->Reset();
+        }
+      }
+      ++data->totals.revision;
+    }
     if (totals.revision == previous) return copy;
     copy.revision = totals.revision;
     copy.tracks = totals.tracks;
+    copy.hotChannels = hotChannels.summary();
+    copy.monitoringMask = displayMask.status(!finished);
     copy.timeframeTracks = totals.timeframeTracks;
     copy.captured = std::chrono::system_clock::now();
     copy.timeframes = totals.timeframes;
@@ -544,6 +600,7 @@ private:
         const double delta = (b >= a ? 1. : -1.) * distance;
         if (plots.delta) plots.delta->Fill(delta);
         if (timed && plots.trend) plots.trend->Fill(elapsed, delta);
+        if (ref.hidden || target.hidden) continue;
         for (auto radius = distance; radius <= 2; ++radius) {
           plots.x[radius]->Fill(ref.x, target.x);
           plots.y[radius]->Fill(ref.y, target.y);
@@ -556,8 +613,8 @@ private:
     // Visit starts in order and retain only intervals that still overlap the
     // current start. An endpoint touching a start has no overlap.
     std::vector<std::pair<unsigned, const Hit*>> ordered;
-    for (const auto& hit : reference) if (hit.time) ordered.emplace_back(0, &hit);
-    for (const auto& hit : other) if (hit.time) ordered.emplace_back(1, &hit);
+    for (const auto& hit : reference) if (!hit.hidden && hit.time) ordered.emplace_back(0, &hit);
+    for (const auto& hit : other) if (!hit.hidden && hit.time) ordered.emplace_back(1, &hit);
     std::ranges::sort(ordered, [](const auto& a, const auto& b) {
       return a.second->time->start < b.second->time->start;
     });
@@ -576,6 +633,9 @@ private:
   }
 
   Configuration cfg;
+  mosaix::monitoring::HotChannels hotChannels;
+  mosaix::monitoring::MonitoringMask displayMask;
+  bool finished = false;
   std::shared_ptr<mosaix::monitoring::MonitoringState> data;
   std::unique_ptr<TH1D> quality, rawHitsPerTF;
   std::array<std::unique_ptr<TH1D>, layers> rawHitsByLayer;

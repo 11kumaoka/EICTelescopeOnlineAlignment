@@ -109,6 +109,17 @@ async function checkExisting(browser) {
     publish(meta);
     assert.equal((await page.request.get(url + 'latest.json')).headers()['cache-control'], 'no-store');
     await page.click('#refresh');
+    assert.equal(await page.locator('nav button').first().getAttribute('data-tab'), 'hits');
+    assert.equal(await page.getAttribute('#plots', 'data-view'), 'hits');
+    assert.equal(await page.inputValue('#map-fit'), 'data');
+    const limits = await page.evaluate(() => {
+      const axis = {fNbins: 10, fXmin: -5, fXmax: 5};
+      const bins = new Float64Array(12 * 12);
+      bins[0] = bins[2 * 12 + 3] = bins[5 * 12 + 7] = 1;
+      const hist = {fXaxis: axis, fYaxis: axis, fArray: bins, fEntries: 3};
+      return [mapZoom(hist, {layer: 0}), mapZoom(hist, {axis: 'y', left: 0, layer: 1})];
+    });
+    for (const bounds of limits) assert.deepEqual(bounds, [-3.1, 2.1, -4.08, 0.08]);
     await verify(page, meta, 'existing');
     const active = await page.locator('#active').elementHandle();
     const bad = {...meta, file: 'snapshot_999998.root', snapshot_id: 999998};

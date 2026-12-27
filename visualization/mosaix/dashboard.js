@@ -12,6 +12,7 @@ const plots = $('#plots');
 const notice = $('#notice');
 const dialog = $('dialog');
 const views = {
+  hits: () => layers.map(i => ({name: `hit_xy_l${i}`, title: layerLabel(i, true), layer: i, option: 'COLZ'})),
   correlations: (ref, tag = '', adjacent = false) => ['x', 'y'].flatMap(axis =>
     layers.filter(i => adjacent ? i > 0 : i !== ref).map(i => {
       const left = adjacent ? i - 1 : ref;
@@ -22,7 +23,6 @@ const views = {
     name: `delta_${kind}_ref${ref}_l${i}`, title: `${layerLabel(i)} − ${layerLabel(ref)}`, layer: i,
     option: kind === 'time' ? 'COLZ' : 'HIST'
   }))),
-  hits: () => layers.map(i => ({name: `hit_xy_l${i}`, title: layerLabel(i, true), layer: i, option: 'COLZ'})),
   quality: (hasLayerRawHits, hasMaskCounts) => [
     {name: 'timeframes', title: 'Timeframe counts'},
     ...(hasLayerRawHits ? layers.map(layer => ({
@@ -44,17 +44,57 @@ const views = {
 let current, timer, busy = false, paused = false;
 let baseline;
 
-// Only this browser tab owns the baseline. ROOT snapshots remain cumulative.
+// A tab-local baseline is valid only within one monitoring mask revision.
 function mapRange(meta, action) {
   if (action === 'reset') return {meta, maps: new Map()};
   if (!baseline || action === 'cumulative') return;
   const start = baseline.meta;
   const runs = m => Object.keys(m.run_numbers).sort().join(',');
-  if (meta.run_id !== start.run_id || runs(meta) !== runs(start) ||
+  if (meta.monitoring_mask?.session !== start.monitoring_mask?.session ||
+      meta.monitoring_mask?.revision !== start.monitoring_mask?.revision ||
+      meta.run_id !== start.run_id || runs(meta) !== runs(start) ||
       meta.reference_layer !== start.reference_layer || meta.active_layer_mask !== start.active_layer_mask ||
       meta.snapshot_id < start.snapshot_id || meta.timeframes < start.timeframes ||
       meta.captured_unix_ms < start.captured_unix_ms) return;
   return baseline;
+}
+
+function mapZoom(hist, spec) {
+  const axis = spec.axis === 'x' ? 0 : 1;
+  const sensor = spec.axis
+    ? [sensorBounds[spec.left][axis], sensorBounds[spec.layer][axis]]
+    : sensorBounds[spec.layer];
+  let bounds = sensor;
+  const nx = hist.fXaxis.fNbins, ny = hist.fYaxis.fNbins;
+  // Use bin edges so the outermost occupied bins are fully visible.
+  // ROOT stores X fastest, with underflow and overflow on both axes.
+  if (hist.fEntries) {
+    let left = nx, right = 0, bottom = ny, top = 0;
+    for (let j = 0; j < ny; ++j) {
+      const start = (j + 1) * (nx + 2) + 1;
+      for (let i = 0; i < nx; ++i) {
+        if (!hist.fArray[start + i]) continue;
+        left = Math.min(left, i);
+        right = Math.max(right, i + 1);
+        bottom = Math.min(bottom, j);
+        top = Math.max(top, j + 1);
+      }
+    }
+    function edges(axis, first, last) {
+      const step = (axis.fXmax - axis.fXmin) / axis.fNbins;
+      return [axis.fXmin + first * step, axis.fXmin + last * step];
+    }
+    if (left < right) {
+      bounds = [edges(hist.fXaxis, left, right), edges(hist.fYaxis, bottom, top)];
+      if ($('#map-fit').value === 'sensor') {
+        bounds = bounds.map(([lo, hi], i) => [Math.min(lo, sensor[i][0]), Math.max(hi, sensor[i][1])]);
+      }
+    }
+  }
+  return bounds.flatMap(([lo, hi]) => {
+    const margin = (hi - lo) * .02;
+    return [lo - margin, hi + margin];
+  });
 }
 
 function subtractMap(hist, range, reset) {
@@ -86,6 +126,163 @@ function element(tag, text, cls) {
   return node;
 }
 
+const hotLayer = $('#hot-layer');
+for (const layer of layers) hotLayer.add(new Option(layerLabel(layer), layer));
+
+const maskKey = p => [p.layer, p.tile, p.column, p.row].join('/');
+const pixelOf = ({layer, tile, column, row}) => ({layer, tile, column, row});
+let maskVersion, pendingMask, maskError = '';
+let selectedPixels = new Map();
+
+function restoreSelection(mask) {
+  selectedPixels = new Map((mask?.pixels ?? []).map(p => [maskKey(p), p]));
+  maskError = '';
+}
+
+async function submitMask(pixels) {
+  const mask = current.monitoring_mask;
+  if (!mask?.live || pendingMask) return;
+  const command = {session: mask.session, revision: mask.revision + 1, pixels};
+  pendingMask = command;
+  maskError = '';
+  showHotChannels(current.hot_channels);
+  try {
+    const response = await fetch('monitoring-mask', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(command)
+    });
+    if (!response.ok) throw new Error(response.status === 409
+      ? 'Mask changed or run ended. Refresh before retrying.' : 'Cannot submit mask (' + response.status + ').');
+  } catch (err) {
+    if (pendingMask !== command) return;
+    pendingMask = null;
+    maskError = err.message;
+    showHotChannels(current.hot_channels);
+  }
+}
+
+function maskControls(rows) {
+  const mask = current.monitoring_mask;
+  const version = JSON.stringify([current.run_id, mask?.session, mask?.revision]);
+  if (version !== maskVersion) {
+    maskVersion = version;
+    restoreSelection(mask);
+    pendingMask = null;
+  }
+  if (pendingMask && !mask?.live) {
+    pendingMask = null;
+    maskError = 'Run ended before the mask was applied.';
+  }
+  const active = new Map((mask?.pixels ?? []).map(p => [maskKey(p), p]));
+  const changed = active.size !== selectedPixels.size || Array.from(active.keys()).some(k => !selectedPixels.has(k));
+  const redraw = () => showHotChannels(current.hot_channels);
+  const busy = !!pendingMask;
+  $('#mask-select').disabled = busy || !rows.length;
+  $('#mask-select').onclick = () => {
+    for (const p of rows) selectedPixels.set(maskKey(p), pixelOf(p));
+    redraw();
+  };
+  $('#mask-undo').disabled = busy || !changed;
+  $('#mask-undo').onclick = () => { restoreSelection(mask); redraw(); };
+  $('#mask-apply').disabled = busy || !mask?.live || !changed || selectedPixels.size > 2048;
+  $('#mask-apply').onclick = () => submitMask([...selectedPixels.values()]);
+  $('#mask-clear').disabled = busy || !mask?.live || !active.size;
+  $('#mask-clear').onclick = () => { selectedPixels.clear(); submitMask([]); };
+  $('#mask-export').disabled = !selectedPixels.size;
+  $('#mask-export').onclick = () => {
+    const json = JSON.stringify([...selectedPixels.values()], null, 2);
+    const link = element('a');
+    link.href = URL.createObjectURL(new Blob([json], {type: 'application/json'}));
+    link.download = 'pixel_mask.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+  $('#mask-state').textContent = maskError || (busy ? 'Waiting for the next snapshot to confirm the mask. If paused, click Refresh.' :
+    selectedPixels.size > 2048 ? 'Select at most 2048 pixels for online use.' :
+    mask?.live ? 'Apply or clear resets hit maps and correlations for all viewers. Tracking is unchanged.' :
+    'Offline snapshot · Select pixels to export a run mask.');
+  $('#mask-summary').textContent = active.size + ' active · ' + selectedPixels.size + ' selected' +
+    (changed ? ' · Unapplied edits' : '');
+  const list = $('#mask-list');
+  list.replaceChildren();
+  for (const [key, p] of new Map([...active, ...selectedPixels])) {
+    const checked = selectedPixels.has(key);
+    const state = active.has(key) ? (checked ? 'Active' : 'Remove') : 'Add';
+    const button = element('button', layerLabel(p.layer) + ' T' + p.tile + ' C' + p.column + ' R' + p.row +
+      ' · ' + state + (checked ? ' ×' : ' ↶'));
+    button.disabled = busy;
+    button.onclick = () => {
+      if (checked) selectedPixels.delete(key);
+      else selectedPixels.set(key, p);
+      redraw();
+    };
+    list.append(button);
+  }
+  return active;
+}
+
+function showHotChannels(data) {
+  const panel = $('#hot-channels');
+  panel.hidden = !data;
+  if (!data) return;
+  const threshold = Number($('#hot-min').value);
+  const hideMasked = $('#hot-hide').checked;
+  const rows = data.channels.filter(c =>
+    (!hotLayer.value || c.layer === Number(hotLayer.value)) && !(hideMasked && c.masked)
+    && 100 * c.frames >= threshold * data.accepted);
+  rows.sort((a, b) => b.frames - a.frames || b.hits - a.hits || a.layer - b.layer ||
+    a.tile - b.tile || a.column - b.column || a.row - b.row);
+  $('#hot-count').textContent = format(rows.length) + ' shown';
+  $('#hot-rule').textContent = 'Hits in ≥ ' + data.min_frames + ' distinct TFs · ' +
+    format(data.accepted) + ' accepted TFs · Before masking and clustering · Top ' +
+    data.limit_per_layer + ' per layer by TF occupancy';
+  const active = maskControls(rows);
+  const body = panel.querySelector('tbody');
+  const scroll = panel.querySelector('.hot-scroll');
+  const offset = scroll.scrollTop;
+  body.replaceChildren();
+  if (!rows.length) {
+    const message = data.accepted < data.min_frames
+      ? 'Waiting for ' + data.min_frames + ' accepted TFs' : 'No candidates match these filters';
+    const cell = element('td', message);
+    cell.colSpan = 9;
+    body.insertRow().append(cell);
+  }
+  for (const c of rows) {
+    const row = body.insertRow();
+    for (const value of [layerLabel(c.layer), c.tile, c.column, c.row, format(c.hits), format(c.frames)])
+      row.append(element('td', value));
+    const pct = 100 * c.frames / data.accepted;
+    const occupancy = element('td', pct < .01 ? '<0.01%' : pct.toFixed(2) + '%');
+    const bar = element('span', undefined, 'hot-bar');
+    bar.style.setProperty('--fill', pct + '%');
+    occupancy.prepend(bar);
+    const status = element('td');
+    status.append(element('span', c.masked ? 'Masked' : 'Unmasked', c.masked ? 'masked' : 'unmasked'));
+    const choice = element('td');
+    const check = element('input');
+    check.type = 'checkbox';
+    const key = maskKey(c);
+    check.setAttribute('aria-label', 'Monitoring mask ' + key);
+    check.checked = selectedPixels.has(key);
+    check.disabled = !!pendingMask;
+    check.onchange = () => {
+      if (check.checked) selectedPixels.set(key, pixelOf(c));
+      else selectedPixels.delete(key);
+      maskControls(rows);
+    };
+    choice.append(check);
+    if (active.has(key)) choice.append(' Active');
+    row.append(occupancy, status, choice);
+  }
+  scroll.scrollTop = offset;
+}
+for (const control of [hotLayer, $('#hot-min'), $('#hot-hide')]) {
+  control.onchange = () => {
+    $('#hot-channels .hot-scroll').scrollTop = 0;
+    showHotChannels(current?.hot_channels);
+  };
+}
+
 function summary(meta) {
   const dl = element('dl');
   function item(label, value) {
@@ -99,7 +296,11 @@ function summary(meta) {
   item('Run number', Object.keys(meta.run_numbers).join(', '));
   item('Snapshot', '#' + meta.snapshot_id);
   item('Timeframes', format(meta.timeframes));
-  item('Total hits', format(layers.reduce((sum, i) => sum + meta.entries['hit_xy_l' + i], 0)));
+  if (meta.monitoring_mask?.revision) {
+    item('Monitoring mask', format(meta.monitoring_mask.pixels.length) + ' px');
+    item('Map TFs', format(meta.timeframes - meta.monitoring_mask.since_tf));
+  }
+  item(meta.monitoring_mask?.revision ? 'Map hits' : 'Total hits', format(layers.reduce((sum, i) => sum + meta.entries['hit_xy_l' + i], 0)));
   item('Reference', layerLabel(meta.reference_layer, true));
   const versions = item('Alignment · TF');
   for (const [key, count] of Object.entries(meta.alignment_versions)) {
@@ -320,6 +521,7 @@ async function load(action, retry = true) {
           grid.append(card);
           continue;
         }
+        if (view === 'hits' || view === 'correlations') spec.zoom = mapZoom(hist, spec);
         if (spec.points) {
           hist.fMarkerStyle = 20;
           hist.fMarkerSize = spec.points > 200 ? .35 : .7;
@@ -461,7 +663,7 @@ function dispose(container) {
   container.remove();
 }
 
-function draw(node, hist, spec) {
+async function draw(node, hist, spec) {
   JSROOT.settings.ToolBar = node.id === 'detail' ? 'popup' : false;
   const quality = spec.name === 'pixel_mask_counts';
   Object.assign(JSROOT.gStyle, {
@@ -495,7 +697,8 @@ function draw(node, hist, spec) {
       axis.fNdivisions = 505;
     }
   }
-  return JSROOT.draw(node, hist, spec.points ? spec.option : spec.option + ' NOSTAT');
+  const painter = await JSROOT.draw(node, hist, spec.points ? spec.option : spec.option + ' NOSTAT');
+  if (spec.zoom) await painter.getFramePainter().zoom(...spec.zoom);
 }
 
 async function expand(hist, spec, meta) {
@@ -516,10 +719,11 @@ async function refresh(action) {
   if (busy || dialog.open) return;
   busy = true;
   clearTimeout(timer);
-  $('#refresh').disabled = true;
+  $('#refresh').disabled = $('#map-fit').disabled = true;
   $('#reset-maps').disabled = $('#cumulative').disabled = true;
   try {
     current = await load(action);
+    showHotChannels(current?.hot_channels);
     await updateSubTF(current);
     notice.hidden = !!current;
     notice.className = '';
@@ -531,7 +735,7 @@ async function refresh(action) {
       (current ? ' · Showing snapshot #' + current.snapshot_id : '');
   } finally {
     busy = false;
-    $('#refresh').disabled = false;
+    $('#refresh').disabled = $('#map-fit').disabled = false;
     $('#reset-maps').disabled = !current;
     $('#cumulative').disabled = false;
     schedule();
@@ -541,6 +745,7 @@ async function refresh(action) {
 $('#close').onclick = () => dialog.close();
 dialog.onclose = () => { JSROOT.cleanup($('#detail')); schedule(); };
 $('#interval').onchange = schedule;
+$('#map-fit').onchange = () => refresh('fit');
 function selectRadius() {
   const mode = $('#pair-control').hidden ? 'reference' : $('#pairs').value;
   plots.querySelectorAll('#active [data-pairs]').forEach(sheet => {

@@ -29,6 +29,7 @@ async function main() {
     const expected = ['00','01','02','06','03','04'];
     const meta = JSON.parse(fs.readFileSync(path.join(run,'snapshots/latest.json'),'utf8'));
     assert.equal(meta.entries.track_multiplicity,meta.timeframes);
+    await click('correlations');
     if (meta.entries.corr_x_adj0_l1 !== undefined) {
       assert.equal(await page.inputValue('#pairs'),'adjacent');
       for (const radius of ['overlap','0','1','2']) {
