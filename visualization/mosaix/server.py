@@ -11,6 +11,8 @@ import re
 import shutil
 import stat
 import sys
+import tempfile
+import threading
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -51,6 +53,55 @@ def run_planes(root):
     return next(iter(orders), None)
 
 
+MASK_LOCK = threading.Lock()
+
+
+def validate_mask(command):
+    if not isinstance(command, dict) or set(command) != {"session", "revision", "pixels"}:
+        raise ValueError
+    if type(command["revision"]) is not int or not isinstance(command["session"], str):
+        raise ValueError
+    pixels = command["pixels"]
+    if not isinstance(pixels, list) or len(pixels) > 2048:
+        raise ValueError
+    limits = dict(layer=6, tile=12, column=156, row=444)
+    seen = set()
+    for pixel in pixels:
+        if not isinstance(pixel, dict) or pixel.keys() != limits.keys():
+            raise ValueError
+        if any(type(pixel[k]) is not int or not 0 <= pixel[k] < n for k, n in limits.items()):
+            raise ValueError
+        seen.add(tuple(pixel[k] for k in limits))
+    if len(seen) != len(pixels):
+        raise ValueError
+
+
+def queue_mask(directory, command):
+    # Use a fixed filename. Never follow a file supplied by the browser.
+    with MASK_LOCK:
+        index = directory / "latest.json"
+        target = directory / "monitoring_pixel_mask.json"
+        if index.is_symlink() or target.is_symlink() or directory.is_symlink():
+            return 403
+        current = json.loads(index.read_bytes()).get("monitoring_mask")
+        if not current or not current["live"] or command["session"] != current["session"] or (
+                command["revision"] != current["revision"] + 1):
+            return 409
+        if target.exists():
+            pending = json.loads(target.read_bytes())
+            if pending.get("session") == current["session"] and pending["revision"] > current["revision"]:
+                return 409
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+            name = Path(tmp.name)
+            try:
+                tmp.write(json.dumps(command).encode())
+                tmp.close()
+                os.replace(name, target)
+            finally:
+                name.unlink(missing_ok=True)
+        return 202
+
+
 class Handler(BaseHTTPRequestHandler):
     def __init__(self, *args, directory, runs=(), windows=None, planes=None, **kwargs):
         self.planes = planes
@@ -66,6 +117,31 @@ class Handler(BaseHTTPRequestHandler):
                          "frame-ancestors 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:")
         self.send_header("Cache-Control", "no-store")
         super().end_headers()
+
+    def do_POST(self):
+        if self.path != "/monitoring-mask":
+            return self.send_error(404)
+        port = self.server.server_port
+        suffix = "" if port == 80 else f":{port}"
+        host = self.headers.get("Host")
+        if host not in ("localhost" + suffix, "127.0.0.1" + suffix) or (
+                self.headers.get("Origin") != "http://" + host):
+            return self.send_error(403)
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if self.headers.get_content_type() != "application/json" or not 0 < size <= 262144:
+                return self.send_error(400)
+            command = json.loads(self.rfile.read(size))
+            validate_mask(command)
+        except (ValueError, RecursionError):
+            return self.send_error(400)
+        try:
+            status = queue_mask(self.directory, command)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return self.send_error(503)
+        self.send_response(status)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
 
     def do_GET(self):
         self.serve(True)

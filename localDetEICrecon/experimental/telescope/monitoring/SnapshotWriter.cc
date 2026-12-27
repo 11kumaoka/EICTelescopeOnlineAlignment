@@ -97,6 +97,7 @@ void publish(const fs::path& directory, const fs::path& target, const Snapshot& 
                 {"captured_unix_ms", millis}, {"run_id", cfg.runId},
                 {"timeframes", data.timeframes}, {"reference_layer", reference},
                 {"active_layer_mask", data.activeLayerMask}, {"alignment_versions", data.versions}};
+  if (!data.monitoringMask.is_null()) metadata["monitoring_mask"] = data.monitoringMask;
   if (!data.hotChannels.is_null()) metadata["hot_channels"] = data.hotChannels;
   if (data.tracks) {
     metadata["track_summary"] = *data.tracks;

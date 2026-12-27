@@ -74,9 +74,21 @@
         <label><input type="checkbox" id="hot-hide">Hide masked</label>
       </div>
       <p id="hot-rule"></p>
+      <div id="mask-tools">
+        <div class="mask-actions">
+          <strong>Monitoring mask</strong>
+          <button id="mask-select">Select shown</button>
+          <button id="mask-undo">Undo edits</button>
+          <button id="mask-export">Export JSON</button>
+          <button id="mask-clear">Clear mask</button>
+          <button id="mask-apply">Apply mask</button>
+        </div>
+        <p id="mask-state" role="status"></p>
+        <details><summary id="mask-summary"></summary><div id="mask-list"></div></details>
+      </div>
       <div class="hot-scroll">
         <table><thead><tr><th>Layer</th><th>Tile</th><th>Column</th><th>Row</th>
-          <th>Raw hits</th><th>TFs with hits</th><th>TF occupancy</th><th>Mask status</th>
+          <th>Raw hits</th><th>TFs with hits</th><th>TF occupancy</th><th>Run mask</th><th>Monitoring mask</th>
         </tr></thead><tbody></tbody></table>
       </div>
     </section>

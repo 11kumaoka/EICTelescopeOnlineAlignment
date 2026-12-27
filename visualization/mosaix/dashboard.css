@@ -227,3 +227,15 @@ nav [hidden],.sheet[hidden] {display:none}
 #hot-channels .masked,#hot-channels .unmasked {padding:3px 8px;border-radius:5px;font-size:12px;font-weight:600}
 #hot-channels .masked {background:#eaf1f7;color:#506377}
 #hot-channels .unmasked {background:#fff1d9;color:#874908}
+
+#mask-tools {padding:12px 16px;background:#f4fafb;border-block:1px solid var(--border);font-size:13px}
+.mask-actions,#mask-list {display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.mask-actions strong {margin-right:auto}
+#mask-tools button {background:white;border:1px solid #b2c4d4;border-radius:6px;padding:6px 10px}
+#mask-tools button:disabled {cursor:default;opacity:.45}
+#mask-tools button:not(:disabled):hover {border-color:var(--teal)}
+#mask-tools #mask-apply {background:var(--teal);color:white;border-color:var(--teal)}
+#mask-state {color:var(--muted);margin:8px 0}
+#mask-summary {cursor:pointer;color:var(--teal);font-weight:600}
+#mask-list {max-height:155px;overflow:auto;margin-top:8px}
+#hot-channels input {accent-color:var(--teal);vertical-align:middle;cursor:pointer}

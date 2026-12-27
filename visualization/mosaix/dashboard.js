@@ -42,13 +42,15 @@ const views = {
 let current, timer, busy = false, paused = false;
 let baseline;
 
-// Only this browser tab owns the baseline. ROOT snapshots remain cumulative.
+// A tab-local baseline is valid only within one monitoring mask revision.
 function mapRange(meta, action) {
   if (action === 'reset') return {meta, maps: new Map()};
   if (!baseline || action === 'cumulative') return;
   const start = baseline.meta;
   const runs = m => Object.keys(m.run_numbers).sort().join(',');
-  if (meta.run_id !== start.run_id || runs(meta) !== runs(start) ||
+  if (meta.monitoring_mask?.session !== start.monitoring_mask?.session ||
+      meta.monitoring_mask?.revision !== start.monitoring_mask?.revision ||
+      meta.run_id !== start.run_id || runs(meta) !== runs(start) ||
       meta.reference_layer !== start.reference_layer || meta.active_layer_mask !== start.active_layer_mask ||
       meta.snapshot_id < start.snapshot_id || meta.timeframes < start.timeframes ||
       meta.captured_unix_ms < start.captured_unix_ms) return;
@@ -87,6 +89,97 @@ function element(tag, text, cls) {
 const hotLayer = $('#hot-layer');
 for (const layer of layers) hotLayer.add(new Option(layerLabel(layer), layer));
 
+const maskKey = p => [p.layer, p.tile, p.column, p.row].join('/');
+const pixelOf = ({layer, tile, column, row}) => ({layer, tile, column, row});
+let maskVersion, pendingMask, maskError = '';
+let selectedPixels = new Map();
+
+function restoreSelection(mask) {
+  selectedPixels = new Map((mask?.pixels ?? []).map(p => [maskKey(p), p]));
+  maskError = '';
+}
+
+async function submitMask(pixels) {
+  const mask = current.monitoring_mask;
+  if (!mask?.live || pendingMask) return;
+  const command = {session: mask.session, revision: mask.revision + 1, pixels};
+  pendingMask = command;
+  maskError = '';
+  showHotChannels(current.hot_channels);
+  try {
+    const response = await fetch('monitoring-mask', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(command)
+    });
+    if (!response.ok) throw new Error(response.status === 409
+      ? 'Mask changed or run ended. Refresh before retrying.' : 'Cannot submit mask (' + response.status + ').');
+  } catch (err) {
+    if (pendingMask !== command) return;
+    pendingMask = null;
+    maskError = err.message;
+    showHotChannels(current.hot_channels);
+  }
+}
+
+function maskControls(rows) {
+  const mask = current.monitoring_mask;
+  const version = JSON.stringify([current.run_id, mask?.session, mask?.revision]);
+  if (version !== maskVersion) {
+    maskVersion = version;
+    restoreSelection(mask);
+    pendingMask = null;
+  }
+  if (pendingMask && !mask?.live) {
+    pendingMask = null;
+    maskError = 'Run ended before the mask was applied.';
+  }
+  const active = new Map((mask?.pixels ?? []).map(p => [maskKey(p), p]));
+  const changed = active.size !== selectedPixels.size || Array.from(active.keys()).some(k => !selectedPixels.has(k));
+  const redraw = () => showHotChannels(current.hot_channels);
+  const busy = !!pendingMask;
+  $('#mask-select').disabled = busy || !rows.length;
+  $('#mask-select').onclick = () => {
+    for (const p of rows) selectedPixels.set(maskKey(p), pixelOf(p));
+    redraw();
+  };
+  $('#mask-undo').disabled = busy || !changed;
+  $('#mask-undo').onclick = () => { restoreSelection(mask); redraw(); };
+  $('#mask-apply').disabled = busy || !mask?.live || !changed || selectedPixels.size > 2048;
+  $('#mask-apply').onclick = () => submitMask([...selectedPixels.values()]);
+  $('#mask-clear').disabled = busy || !mask?.live || !active.size;
+  $('#mask-clear').onclick = () => { selectedPixels.clear(); submitMask([]); };
+  $('#mask-export').disabled = !selectedPixels.size;
+  $('#mask-export').onclick = () => {
+    const json = JSON.stringify([...selectedPixels.values()], null, 2);
+    const link = element('a');
+    link.href = URL.createObjectURL(new Blob([json], {type: 'application/json'}));
+    link.download = 'pixel_mask.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+  };
+  $('#mask-state').textContent = maskError || (busy ? 'Waiting for the next snapshot to confirm the mask. If paused, click Refresh.' :
+    selectedPixels.size > 2048 ? 'Select at most 2048 pixels for online use.' :
+    mask?.live ? 'Apply or clear resets hit maps and correlations for all viewers. Tracking is unchanged.' :
+    'Offline snapshot · Select pixels to export a run mask.');
+  $('#mask-summary').textContent = active.size + ' active · ' + selectedPixels.size + ' selected' +
+    (changed ? ' · Unapplied edits' : '');
+  const list = $('#mask-list');
+  list.replaceChildren();
+  for (const [key, p] of new Map([...active, ...selectedPixels])) {
+    const checked = selectedPixels.has(key);
+    const state = active.has(key) ? (checked ? 'Active' : 'Remove') : 'Add';
+    const button = element('button', layerLabel(p.layer) + ' T' + p.tile + ' C' + p.column + ' R' + p.row +
+      ' · ' + state + (checked ? ' ×' : ' ↶'));
+    button.disabled = busy;
+    button.onclick = () => {
+      if (checked) selectedPixels.delete(key);
+      else selectedPixels.set(key, p);
+      redraw();
+    };
+    list.append(button);
+  }
+  return active;
+}
+
 function showHotChannels(data) {
   const panel = $('#hot-channels');
   panel.hidden = !data;
@@ -102,6 +195,7 @@ function showHotChannels(data) {
   $('#hot-rule').textContent = 'Hits in ≥ ' + data.min_frames + ' distinct TFs · ' +
     format(data.accepted) + ' accepted TFs · Before masking and clustering · Top ' +
     data.limit_per_layer + ' per layer by TF occupancy';
+  const active = maskControls(rows);
   const body = panel.querySelector('tbody');
   const scroll = panel.querySelector('.hot-scroll');
   const offset = scroll.scrollTop;
@@ -110,7 +204,7 @@ function showHotChannels(data) {
     const message = data.accepted < data.min_frames
       ? 'Waiting for ' + data.min_frames + ' accepted TFs' : 'No candidates match these filters';
     const cell = element('td', message);
-    cell.colSpan = 8;
+    cell.colSpan = 9;
     body.insertRow().append(cell);
   }
   for (const c of rows) {
@@ -124,7 +218,21 @@ function showHotChannels(data) {
     occupancy.prepend(bar);
     const status = element('td');
     status.append(element('span', c.masked ? 'Masked' : 'Unmasked', c.masked ? 'masked' : 'unmasked'));
-    row.append(occupancy, status);
+    const choice = element('td');
+    const check = element('input');
+    check.type = 'checkbox';
+    const key = maskKey(c);
+    check.setAttribute('aria-label', 'Monitoring mask ' + key);
+    check.checked = selectedPixels.has(key);
+    check.disabled = !!pendingMask;
+    check.onchange = () => {
+      if (check.checked) selectedPixels.set(key, pixelOf(c));
+      else selectedPixels.delete(key);
+      maskControls(rows);
+    };
+    choice.append(check);
+    if (active.has(key)) choice.append(' Active');
+    row.append(occupancy, status, choice);
   }
   scroll.scrollTop = offset;
 }
@@ -148,7 +256,11 @@ function summary(meta) {
   item('Run number', Object.keys(meta.run_numbers).join(', '));
   item('Snapshot', '#' + meta.snapshot_id);
   item('Timeframes', format(meta.timeframes));
-  item('Total hits', format(layers.reduce((sum, i) => sum + meta.entries['hit_xy_l' + i], 0)));
+  if (meta.monitoring_mask?.revision) {
+    item('Monitoring mask', format(meta.monitoring_mask.pixels.length) + ' px');
+    item('Map TFs', format(meta.timeframes - meta.monitoring_mask.since_tf));
+  }
+  item(meta.monitoring_mask?.revision ? 'Map hits' : 'Total hits', format(layers.reduce((sum, i) => sum + meta.entries['hit_xy_l' + i], 0)));
   item('Reference', layerLabel(meta.reference_layer, true));
   const versions = item('Alignment · TF');
   for (const [key, count] of Object.entries(meta.alignment_versions)) {

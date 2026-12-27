@@ -31,7 +31,7 @@ struct TimeframeTracks {
 
 struct Snapshot {
   TimeframeTracks timeframeTracks;
-  nlohmann::json hotChannels;
+  nlohmann::json hotChannels, monitoringMask;
   std::uint64_t revision = 0;
   std::optional<TrackSummary> tracks;
   std::uint64_t timeframes = 0;

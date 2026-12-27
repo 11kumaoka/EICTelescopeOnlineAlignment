@@ -275,6 +275,56 @@ def check_mask(build, root, provider, enabled):
     print(f'Pixel mask clustering={enabled}: original indices, burst cut, maps, tracks and counts verified')
 
 
+def check_monitoring_mask(build, root, provider, enabled):
+    import time
+    folder = root / f'display-{enabled}'
+    folder.mkdir()
+    (folder / 'geometry.xml').symlink_to(root / 'geometry.xml')
+    snapshots = folder / 'snapshots'
+    index = snapshots / 'latest.json'
+    # Mask the second member, leaving the representative Pixel untouched.
+    hits = [[0, 0, 120, 30, 1], [0, 0, 121, 30, 1], [1, 0, 120, 30, 1]]
+    frames = [dict(timeframe_id=i, hits=hits) for i in range(6)]
+
+    def checkpoint(count):
+        meta = json.loads(index.read_text())
+        state = meta['monitoring_mask']
+        assert state['live'] and meta['hot_channels']['accepted'] == count
+        if count == 6:
+            expected = 0 if enabled else 4
+            for key in ('hit_xy_l0', 'corr_x_ref0_l1', 'corr_y_adj0_l1'):
+                require(meta['entries'][key] == expected, key)
+            require(meta['entries']['hit_xy_l1'] == 4, 'Other layer changed')
+            require(meta['entries']['delta_window_ref0_l1'] == 6 * (2 - enabled), 'Timing changed')
+        pixels = [dict(layer=0, tile=0, column=121, row=30)] if count == 2 else []
+        request = dict(session=state['session'], revision=state['revision'] + 1, pixels=pixels)
+        tmp = snapshots / 'command.tmp'
+        tmp.write_text(json.dumps(request))
+        tmp.replace(snapshots / 'monitoring_pixel_mask.json')
+        deadline = time.monotonic() + 20
+        while True:
+            new = json.loads(index.read_text())
+            if new['monitoring_mask']['revision'] == request['revision']:
+                break
+            require(time.monotonic() < deadline, 'No display mask acknowledgement')
+            time.sleep(.05)
+        assert new['monitoring_mask']['pixels'] == pixels and new['monitoring_mask']['since_tf'] == count
+        assert new['hot_channels'] == meta['hot_channels']
+        assert all(v == 0 for k, v in new['entries'].items() if k.startswith(('hit_xy_', 'corr_')))
+        assert all(v == meta['entries'][k] for k, v in new['entries'].items()
+                   if not k.startswith(('hit_xy_', 'corr_')))
+
+    def send(command, receiver):
+        send_frames(command, receiver, frames, snapshots, checkpoint)
+
+    replay(build, provider, folder, 'mxtf', 4, True, send=send,
+           extra=[SWITCH + str(enabled), '-PMosaixMonitoring:trackEnabled=1',
+                  '-PMosaixMonitoring:snapshotEnabled=1', '-PMosaixMonitoring:snapshotIntervalSeconds=0.2',
+                  f'-PMosaixMonitoring:snapshotDirectory={snapshots}'])
+    assert not json.loads(index.read_text())['monitoring_mask']['live']
+    print(f'Monitoring mask clustering={enabled}: apply, cluster members, reset and clear verified')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ('build', 'aligned-provider', 'output'):
@@ -293,6 +343,7 @@ def main():
         check_parents(build, root, geometry, enabled, boundary, f'limit-{enabled}', 1, limit=1000)
         check_selection(build, root, provider, enabled)
         check_mask(build, root, provider, enabled)
+        check_monitoring_mask(build, root, provider, enabled)
     if args.measured:
         frames, _ = inspect(args.measured.read_bytes())
         cases = [(f['hits'], flood_fill(f['hits'])) for f in frames]

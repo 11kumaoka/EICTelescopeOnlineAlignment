@@ -141,6 +141,8 @@ def compare_bins(one, four):
             expected = json.loads(str(a.GetString()))
             actual = (json.loads(str(b.GetString())) if b else
                       json.loads(str(four.Get("snapshot_metadata").GetString()))["hot_channels"])
+            if "monitoring_mask" in expected and not b:
+                actual["monitoring_mask"] = json.loads(str(four.Get("snapshot_metadata").GetString()))["monitoring_mask"]
             if expected != actual:
                 raise ValueError("Hot channel counts differ")
             continue
