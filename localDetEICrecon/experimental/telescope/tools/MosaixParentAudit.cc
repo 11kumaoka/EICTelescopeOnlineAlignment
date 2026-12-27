@@ -1,6 +1,7 @@
 // Optional Timeslice-only validation sink. No unfolding or hit selection.
 #include "MosaixTimeframeInfo.h"
 #include "../splitting/MosaixClusterLinks.h"
+#include "../splitting/MosaixPixelMask.h"
 #include "../splitting/MosaixTimeframeSelection.h"
 #include "../alignment/AlignmentContextFactory.h"
 #include <chrono>
@@ -93,15 +94,21 @@ public:
         throw std::runtime_error("MOSAIX selection mismatch");
       const auto selectedHits = selection->accepted ? hits->size() : 0;
       std::vector<bool> seen(selectedHits);
+      const auto masked = event->Get<MosaixMaskedHits>(maskedTag);
+      if (masked.size() > 1) throw std::runtime_error("Multiple pixel mask results");
+      if (!masked.empty())
+        for (auto index : masked.front()->indices) seen.at(index) = true;
+      const auto kept = selectedHits - (masked.empty() ? 0 : masked.front()->indices.size());
+      size_t next = 0;
       auto samples = nlohmann::json::array();
       auto clusters = nlohmann::json::array();
-      if (tables.size() > 1 || rec->size() != (links ? links->members.size() : selectedHits))
+      if (tables.size() > 1 || rec->size() != (links ? links->members.size() : kept))
         throw std::runtime_error("MOSAIX RecHit count mismatch");
       for (size_t i = 0; i < rec->size(); ++i) {
         const auto hit = rec->at(i);
         const auto raw = hit.getRawHit();
         const auto pos = hit.getPosition();
-        size_t first = i;
+        size_t first;
         if (links) {
           const auto& members = links->members.at(i);
           first = members.at(0);
@@ -111,6 +118,10 @@ public:
           }
           clusters.push_back({{"members", members}, {"position", {pos.x, pos.y, pos.z}},
                               {"time", hit.getTime()}, {"timeError", hit.getTimeError()}});
+        } else {
+          while (next < seen.size() && seen[next]) ++next;
+          first = next++;
+          seen.at(first) = true;
         }
         if (!raw.isAvailable() || raw.getObjectID() != hits->at(first).getObjectID() ||
             hit.getCellID() != raw.getCellID() || !std::isfinite(pos.x) ||
@@ -130,6 +141,7 @@ public:
         }
       }
       record.push_back({{"rec_hits", rec->size()}});
+      if (!masked.empty()) record.back()["masked_indices"] = masked.front()->indices;
       if (exportWindows) {
         if (!event->Get<telescope::GeometryAlignmentService::Assignment>(
                 telescope::kMosaixAlignmentAssignment, false).empty())

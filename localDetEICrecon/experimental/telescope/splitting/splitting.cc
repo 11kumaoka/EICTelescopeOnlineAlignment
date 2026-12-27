@@ -6,6 +6,7 @@
 #include <JANA/JApplication.h>
 #include <JANA/JFactoryGenerator.h>
 #include "MosaixHitReconstruction.h"
+#include "MosaixPixelMask.h"
 #include <algorithms/tracking/ActsGeometryProvider.h>
 #include <DD4hep/VolumeManager.h>
 #include <Evaluator/DD4hepUnits.h>
@@ -32,12 +33,17 @@ class MosaixHitReconstructionFactory
   Input<mosaix::MosaixTimeframeSelection> m_selection{this};
   Input<AlignmentAssignment, true> m_alignment{this};
   Output<mosaix::MosaixClusterLinks> m_links{this};
+  Output<mosaix::MosaixMaskedHits> m_masked{this};
+  std::shared_ptr<const mosaix::MosaixPixelMask> m_mask;
   Service<DD4hep_service> m_geoSvc{this};
   Service<AlgorithmsInit_service> m_algorithmsInit{this};
   std::unique_ptr<Algorithm> m_algorithm;
   inline static std::mutex s_geometryMutex;
 
 public:
+  explicit MosaixHitReconstructionFactory(std::shared_ptr<const mosaix::MosaixPixelMask> mask)
+      : m_mask(std::move(mask)) {}
+
   void Configure() {
     std::lock_guard lock(s_geometryMutex);
     m_algorithm = std::make_unique<Algorithm>(GetPrefix());
@@ -47,14 +53,27 @@ public:
   }
 
   void reconstruct(edm4eic::TrackerHitCollection* output) {
-    // MOSAIX extension: keep the unmodified SVT path when disabled.
+    const auto* raw = m_rawTrackerHits_inCol();
+    std::unique_ptr<edm4eic::RawTrackerHitCollection> subset;
+    if (!m_mask->empty()) {
+      auto masked = std::make_unique<mosaix::MosaixMaskedHits>();
+      subset = std::make_unique<edm4eic::RawTrackerHitCollection>();
+      subset->setSubsetCollection();
+      for (std::size_t i = 0; i < raw->size(); ++i) {
+        const auto hit = raw->at(i);
+        if (m_mask->contains(hit.getCellID())) masked->indices.push_back(i);
+        else subset->push_back(hit);
+      }
+      raw = subset.get();
+      m_masked().push_back(masked.release());
+    }
     if (!config().enableClustering) {
-      m_algorithm->TrackerHitReconstruction::process({m_rawTrackerHits_inCol()}, {output});
+      m_algorithm->TrackerHitReconstruction::process({raw}, {output});
       return;
     }
     if (m_timeframe().size() != 1) throw std::runtime_error("Expected MOSAIX window metadata");
     auto links = std::make_unique<mosaix::MosaixClusterLinks>();
-    m_algorithm->process({m_rawTrackerHits_inCol()}, {output}, *m_timeframe().front(), *links);
+    m_algorithm->process({raw}, {output}, *m_timeframe().front(), *links);
     m_links().push_back(links.release());
   }
 
@@ -111,11 +130,16 @@ public:
 // before PreInit wires the factory's input and output collections.
 class MosaixHitReconstructionGenerator final : public JFactoryGenerator {
 public:
-  explicit MosaixHitReconstructionGenerator(JApplication* app) : m_app(app) {}
+  explicit MosaixHitReconstructionGenerator(JApplication* app) : m_app(app) {
+    std::string path;
+    app->SetDefaultParameter("MosaixSplitting:MosaixHitReconstruction:pixel_mask_file", path,
+                             "JSON array of masked MOSAIX pixel addresses");
+    m_mask = std::make_shared<const mosaix::MosaixPixelMask>(mosaix::loadPixelMask(path));
+  }
 
   void GenerateFactories(JFactorySet* factorySet) override {
     using Factory = MosaixHitReconstructionFactory;
-    auto factory = std::make_unique<Factory>();
+    auto factory = std::make_unique<Factory>(m_mask);
     factory->SetApplication(m_app);
     factory->SetPluginName(GetPluginName());
     factory->SetFactoryName(JTypeInfo::demangle<Factory>());
@@ -123,7 +147,7 @@ public:
     factory->config().timeResolution = 50000.f;
     factory->PreInit("MosaixHitReconstruction",
                      {"MosaixRawHits", "", mosaix::selectionTag, telescope::kMosaixAlignmentAssignment},
-                     {"MosaixRecHits", mosaix::clusterTag});
+                     {"MosaixRecHits", mosaix::clusterTag, mosaix::maskedTag});
     // MOSAIX extension: the Timeslice generator must register this switch
     // before JANA checks for unused parameters. Factory Init runs later.
     m_app->SetDefaultParameter(factory->GetPrefix() + ":enableClustering",
@@ -134,6 +158,7 @@ public:
 
 private:
   JApplication* m_app;
+  std::shared_ptr<const mosaix::MosaixPixelMask> m_mask;
 };
 }
 

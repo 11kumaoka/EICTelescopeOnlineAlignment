@@ -4,6 +4,7 @@
 #include "MosaixTimeframeInfo.h"
 #include "TrackMonitoring.h"
 #include "../splitting/MosaixTimeframeSelection.h"
+#include "../splitting/MosaixPixelMask.h"
 #include "../alignment/AlignmentContextFactory.h"
 
 #include <JANA/JApplication.h>
@@ -115,6 +116,14 @@ public:
     rawHitsPerTF = histogram<TH1D>("raw_hits_per_tf", "All parent Timeslices;Raw hits per TF;Timeframes",
                                     128, -0.5, 127.5);
     rawHitsPerTF->SetCanExtend(TH1::kXaxis);
+    maskCounts = histogram<TH2D>("pixel_mask_counts", "Raw hits in accepted TFs;Layer;Pixel mask",
+                                 layers + 1, 0., layers + 1., 3, 0., 3.);
+    maskCounts->GetXaxis()->SetBinLabel(1, "All");
+    for (unsigned layer = 0; layer < layers; ++layer)
+      maskCounts->GetXaxis()->SetBinLabel(layer + 2, ("L" + std::to_string(layer)).c_str());
+    maskCounts->GetYaxis()->SetBinLabel(1, "Before");
+    maskCounts->GetYaxis()->SetBinLabel(2, "Masked");
+    maskCounts->GetYaxis()->SetBinLabel(3, "After");
     layerQuality = histogram<TH2D>("layer_quality", "Readout counts;Layer;Category", 6, 0., 6., 5, 0., 5.);
     const char* categories[] = {"no_raw_hits", "coverage_issue", "late_hit", "incomplete_window_hit", "unknown_time_hit"};
     for (int index = 0; index < 5; ++index)
@@ -171,6 +180,7 @@ public:
 
     std::array<std::vector<Hit>, layers> hits;
     std::array<std::array<unsigned, 5>, layers> counts{};
+    std::array<std::size_t, layers> before{}, removed{};
     const unsigned mask = tf->activeLayerMask;
     if (!(mask & (1u << cfg.reference)))
       throw std::runtime_error("MOSAIX monitoring reference layer is inactive");
@@ -182,6 +192,7 @@ public:
     bool nominal = tf->timeBasis != Info::TimeBasis::BoardTicks;
     for (const auto& meta : tf->hits) {
       auto& count = counts.at(meta.layer);
+      ++before[meta.layer];
       if (statistics && nominal) {
         if (meta.nominal) occupied[meta.nominal->relativeWindow] |= 1u << meta.layer;
         else nominal = false;
@@ -204,6 +215,10 @@ public:
     }
     if (selection->accepted) {
       const auto* rec = event->GetCollection<edm4eic::TrackerHit>("MosaixRecHits");
+      const auto masked = event->Get<splitting::MosaixMaskedHits>(splitting::maskedTag);
+      if (masked.size() > 1) throw std::runtime_error("Multiple MOSAIX pixel mask results");
+      if (!masked.empty())
+        for (auto index : masked.front()->indices) ++removed.at(tf->hits.at(index).layer);
       for (const auto hit : *rec) {
         const auto linked = hit.getRawHit();
         if (!linked.isAvailable()) throw std::runtime_error("MOSAIX RecHit has no RawHit relation");
@@ -245,6 +260,17 @@ public:
     quality->Fill(0.5);
     quality->Fill(selection->accepted ? 4.5 : 5.5);
     rawHitsPerTF->Fill(selection->nRawHits);
+    if (selection->accepted) {
+      // Count individual readout hits, never clusters or rejected bursts.
+      for (unsigned layer = 0; layer < layers; ++layer) {
+        if (!before[layer]) continue;
+        for (double x : {0.5, layer + 1.5}) {
+          maskCounts->Fill(x, 0.5, before[layer]);
+          maskCounts->Fill(x, 1.5, removed[layer]);
+          maskCounts->Fill(x, 2.5, before[layer] - removed[layer]);
+        }
+      }
+    }
     if (raw->empty()) quality->Fill(1.5);
     const bool coverageIssue = !tf->boardIssues.empty() || std::ranges::any_of(
         counts, [](const auto& layer) { return layer[1] != 0; });
@@ -314,6 +340,7 @@ private:
     visit(*quality);
     visit(*rawHitsPerTF);
     visit(*layerQuality);
+    visit(*maskCounts);
     for (unsigned layer = 0; layer < layers; ++layer) {
       visit(*maps[layer]);
     }
@@ -469,7 +496,7 @@ private:
   Configuration cfg;
   std::shared_ptr<mosaix::monitoring::MonitoringState> data;
   std::unique_ptr<TH1D> quality, rawHitsPerTF;
-  std::unique_ptr<TH2D> layerQuality;
+  std::unique_ptr<TH2D> layerQuality, maskCounts;
   std::array<std::unique_ptr<TH2D>, layers> maps;
   std::array<std::unique_ptr<TH2D>, pairSlots> xx, yy;
   // Destroy first, so the capture callback cannot outlive any of its inputs.
