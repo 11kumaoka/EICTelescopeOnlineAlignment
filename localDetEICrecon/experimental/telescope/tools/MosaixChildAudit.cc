@@ -46,7 +46,9 @@ public:
     const auto* parentRaw = view->raw;
     const auto* parentRec = view->rec;
     const auto* links = view->links;
-    if ((links ? links->members.size() : parentRaw->size()) != parentRec->size())
+    // Unclustered RecHits may be a proper subset. Check the exact original
+    // ObjectID for every emitted hit below, including gaps due to masking.
+    if (links ? links->members.size() != parentRec->size() : parentRec->size() > parentRaw->size())
       throw std::runtime_error("MOSAIX parent RawHit/RecHit count mismatch");
     auto rawRecords = nlohmann::json::array();
     std::set<unsigned> layers,commonLayers;

@@ -1,5 +1,8 @@
 #include "MosaixHitReconstruction.h"
 #include "MosaixCellID.h"
+#include "MosaixPixelMask.h"
+#include <fstream>
+#include <nlohmann/json.hpp>
 
 #include <algorithms/geo.h>
 #include <DDRec/CellIDPositionConverter.h>
@@ -50,12 +53,34 @@ struct Components {
 };
 } // namespace
 
+MosaixPixelMask loadPixelMask(const std::string& path) {
+  MosaixPixelMask mask;
+  if (path.empty()) return mask;
+  std::ifstream file(path);
+  if (!file) throw std::runtime_error("Cannot open MOSAIX pixel mask: " + path);
+  const auto pixels = nlohmann::json::parse(file);
+  if (!pixels.is_array()) throw std::runtime_error("Expected an array of MOSAIX mask pixels");
+  for (const auto& pixel : pixels) {
+    if (!pixel.is_object() || pixel.size() != 4)
+      throw std::runtime_error("Invalid MOSAIX pixel mask entry");
+    auto coordinate = [&](const char* key) {
+      const auto& value = pixel.at(key);
+      if (!value.is_number_unsigned())
+        throw std::runtime_error(std::string("Invalid MOSAIX mask coordinate: ") + key);
+      return value.get<std::uint64_t>();
+    };
+    mask.insert(eic::telescope::streaming::mosaixCellID(
+        coordinate("layer"), coordinate("tile"), coordinate("column"), coordinate("row")));
+  }
+  return mask;
+}
+
 void MosaixHitReconstruction::process(const Input& input, const Output& output,
                                      const Info& tf, MosaixClusterLinks& links) const {
   const auto [raw_hits] = input;
   auto [rec_hits] = output;
   const auto n = raw_hits->size();
-  if (tf.hits.size() != n) throw std::runtime_error("MOSAIX window count mismatch");
+  if (!raw_hits->isSubsetCollection() && tf.hits.size() != n) throw std::runtime_error("MOSAIX window count mismatch");
 
   // MOSAIX extension: group within one sensor and one parent TF. Signed
   // neighbors prevent wrapping at column/row boundaries.
@@ -66,7 +91,8 @@ void MosaixHitReconstruction::process(const Input& input, const Output& output,
   std::vector<bool> distinct(n);
   for (size_t i = 0; i < n; ++i) {
     const auto id = raw_hits->at(i).getCellID();
-    const auto& hit = tf.hits[i];
+    // A PODIO subset preserves the parent ObjectID, not the subset position.
+    const auto& hit = tf.hits.at(raw_hits->at(i).getObjectID().index);
     const unsigned tile = ((id >> 23) & 15) - 1;
     const int x = (id >> 32) & 255, y = (id >> 40) & 511;
     if (eic::telescope::streaming::mosaixCellID(hit.layer, tile, x, y) != id)
@@ -102,7 +128,7 @@ void MosaixHitReconstruction::process(const Input& input, const Output& output,
   }
   const auto converter = algorithms::GeoSvc::instance().cellIDPositionConverter();
   links.centroidsMM.reserve(links.members.size());
-  for (const auto& members : links.members) {
+  for (auto& members : links.members) {
     // First input is the deterministic representative for surface lookup,
     // window, covariance and the standard EDM relation. Count each pixel
     // center once even when the readout repeats a RawHit. No charge weights.
@@ -121,6 +147,9 @@ void MosaixHitReconstruction::process(const Input& input, const Output& output,
     links.centroidsMM.push_back(center);
     rec.setPosition({float(center[0]), float(center[1]), float(center[2])});
     rec_hits->push_back(rec);
+    // Only the local centroid calculation uses compacted indices.
+    if (raw_hits->isSubsetCollection())
+      for (auto& i : members) i = raw_hits->at(i).getObjectID().index;
   }
 }
 } // namespace eicrecon::telescope::splitting

@@ -31,8 +31,8 @@ env -u TESTBENCH_CONTAINER -u TESTBENCH_IMAGE bash environment/run.sh \
 - +X 下流の barrel-compatible 表現。1 Tube 層と 1 Air module を用い、12 Tile は 6 × 2 の
   Silicon box。列・行方向の仮 pitch は 22.8 µm と 20.8 µm。箱の面内寸法は
   3.5568 × 9.2352 mm、厚さは仮の 0.05 mm。Tile 中心間隔は 4.5、11 mm。
-- Module 中心は (250,0,0) mm、module 基底は (−Y,−Z,+X)。Tile の面内向きを交互に
-  180°反転させ、独立の姿勢と左右の Pixel 軸を検査する。物理的な Tile 番号と GTA の
+- Module 中心は (250,0,0) mm、module 基底は (−Y,−Z,+X)。奇数 Tile を Local Y 軸周りに
+  180°回転し、交互の Column 方向と共通の Row 方向を検査する。物理的な Tile 番号と GTA の
   対応を示す配置ではない。
 - corrected は pivot (250,0,0) mm のまわりの Global 回転 Rx(+0.03) × Rz(−0.02) rad と
   Global 平行移動 (0.60, −0.35, −0.40) mm を適用する。1 回の共通変換を module 内の

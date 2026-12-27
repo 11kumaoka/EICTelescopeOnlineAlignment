@@ -10,13 +10,17 @@ from matplotlib.colors import LogNorm
 from matplotlib.patches import Rectangle
 import numpy as np
 
-from geometry.mosaix import decode
+from geometry.mosaix import Geometry, decode
 from mosaixReplayer.mxcr_measured import read_profile
 from validation.check_measured_mxtf import N, WIDTH
 
 
 def distributions(directory, active):
     # RawHit CellIDs are also RecHit CellIDs, verified by MosaixParentAudit.
+    # The display grid follows the module axes (-Global Y, -Global Z).
+    geometry = Geometry()
+    axes = {(layer, tile): geometry.tile_pose(layer, tile).rotation
+            for layer in active for tile in range(12)}
     by_tf = np.zeros((N, len(active)), dtype=int)
     by_window = np.zeros((len(active), 12), dtype=int)
     by_tile = np.zeros_like(by_window)
@@ -30,8 +34,11 @@ def distributions(directory, active):
                 by_tf[event[0], i] += 1
                 by_window[i, stamp // WIDTH] += 1
                 by_tile[i, tile] += 1
-                if tile % 2:
-                    col, row = 155-col, 443-row
+                rotation = axes[plane, tile]
+                if rotation[1][0] > 0:
+                    col = 155 - col
+                if rotation[2][1] > 0:
+                    row = 443 - row
                 maps[i, 444*(tile//6)+row, 156*(tile%6)+col] += 1
     summary = json.loads((directory / 'receiver/summary.json').read_text())
     if int(by_tf.sum()) != summary['rec_hits'] or summary['timeslices'] != N:

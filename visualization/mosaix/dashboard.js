@@ -23,10 +23,11 @@ const views = {
     option: kind === 'time' ? 'COLZ' : 'HIST'
   }))),
   hits: () => layers.map(i => ({name: `hit_xy_l${i}`, title: layerLabel(i, true), layer: i, option: 'COLZ'})),
-  quality: hasSelection => [
+  quality: (hasSelection, hasMaskCounts) => [
     {name: 'timeframes', title: 'Timeframe counts', option: 'HIST TEXT0'},
     ...(hasSelection ? [{name: 'raw_hits_per_tf', title: 'Raw hits per TF · All timeframes', option: 'HIST'}] : []),
-    {name: 'layer_quality', title: 'Layer quality', option: 'COLZ TEXT'}
+    {name: 'layer_quality', title: 'Layer quality', option: 'COLZ TEXT'},
+    ...(hasMaskCounts ? [{name: 'pixel_mask_counts', title: 'Pixel mask · Accepted TFs', option: 'COLZ TEXT'}] : [])
   ],
   tracks: () => [
     ...['x', 'y'].flatMap(axis => layers.map(layer => ({
@@ -230,11 +231,12 @@ async function load(action, retry = true) {
     const enabled = Object.hasOwn(meta, 'track_summary') || Object.hasOwn(meta.entries, 'track_chi2');
     const hasWindows = views.windows(meta.reference_layer).some(spec => Object.hasOwn(meta.entries, spec.name));
     const adjacent = Object.hasOwn(meta.entries, 'corr_x_adj0_l1');
+    const hasMaskCounts = Object.hasOwn(meta.entries, 'pixel_mask_counts');
     const hasSelection = Object.hasOwn(meta.entries, 'raw_hits_per_tf');
     if (hasSelection && meta.entries.raw_hits_per_tf !== meta.timeframes)
       throw new Error('Incomplete raw hit distribution');
     const timeframePlots = Object.hasOwn(meta, 'mean_tracks_window');
-    const expected = (enabled ? (timeframePlots ? 36 : 35) : 18) + Number(hasSelection)
+    const expected = (enabled ? (timeframePlots ? 36 : 35) : 18) + Number(hasSelection) + Number(hasMaskCounts)
       + (hasWindows ? 40 : 0) + (adjacent ? (hasWindows ? 40 : 10) : 0);
     if (Object.keys(meta.entries).length !== expected)
       throw new Error('Incomplete histogram set');
@@ -250,7 +252,7 @@ async function load(action, retry = true) {
           }
         }
       } else if (view === 'quality') {
-        sheets.push([view, makeSpecs(hasSelection)]);
+        sheets.push([view, makeSpecs(hasSelection, hasMaskCounts)]);
       } else sheets.push([view, makeSpecs(meta.reference_layer)]);
     }
     for (const [view, specs, radius, pairs] of sheets) {
@@ -335,6 +337,12 @@ async function load(action, retry = true) {
           if (hist.fEntries < total)
             card.append(element('div', 'Acquisition time missing for ' + format(total - hist.fEntries) + ' pairs', 'scale'));
         }
+        if (spec.name === 'pixel_mask_counts') {
+          const [before, removed, after] = [1, 2, 3].map(y => hist.getBinContent(1, y));
+          if (before !== removed + after) throw new Error('Inconsistent pixel mask totals');
+          spec.title = 'Pixel mask · Accepted TFs';
+          spec.count = format(before) + ' before · ' + format(removed) + ' masked · ' + format(after) + ' after';
+        }
         if (spec.name === 'timeframes' && hasSelection) {
           const total = hist.fArray[1], accepted = hist.fArray[5], rejected = hist.fArray[6];
           if (total !== meta.timeframes || accepted + rejected !== total)
@@ -349,7 +357,7 @@ async function load(action, retry = true) {
         detail.innerHTML = '<svg><use href="#expand"/></svg>';
         detail.onclick = () => expand(hist, spec, meta);
         head.append(element('strong', spec.title),
-          element('span', format(spec.points ?? hist.fEntries) + (view === 'hits' ? ' hits' : ' entries'), 'count'), detail);
+          element('span', spec.count ?? format(spec.points ?? hist.fEntries) + (view === 'hits' ? ' hits' : ' entries'), 'count'), detail);
         const plot = element('div', undefined, 'plot');
         card.prepend(head);
         if (spec.residual) {
@@ -409,7 +417,7 @@ function dispose(container) {
 
 function draw(node, hist, spec) {
   JSROOT.settings.ToolBar = node.id === 'detail' ? 'popup' : false;
-  const quality = spec.name === 'layer_quality' || spec.name === 'timeframes';
+  const quality = ['layer_quality', 'timeframes', 'pixel_mask_counts'].includes(spec.name);
   Object.assign(JSROOT.gStyle, {
     fOptTitle: 0, fOptStat: 0, fPadTopMargin: quality ? .10 : .06, fPadBottomMargin: quality ? .14 : .17,
     fPadLeftMargin: spec.name === 'layer_quality' ? .32 : .17, fPadRightMargin: .16
@@ -455,7 +463,7 @@ function draw(node, hist, spec) {
 async function expand(hist, spec, meta) {
   if (busy) return;
   clearTimeout(timer);
-  $('dialog strong').textContent = `${spec.name} · Snapshot #${meta.snapshot_id} · ${format(spec.points ?? hist.fEntries)} entries`;
+  $('dialog strong').textContent = `${spec.name} · Snapshot #${meta.snapshot_id} · ${spec.count ?? format(spec.points ?? hist.fEntries) + ' entries'}`;
   dialog.showModal();
   await draw($('#detail'), JSROOT.clone(hist), spec);
 }

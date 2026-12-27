@@ -68,10 +68,27 @@ def _path(value):
     return (REPO / value).resolve()
 
 
+def _pixel_mask(path):
+    # Validate and freeze the very same bytes, including original formatting.
+    if not path.is_file():
+        raise ValueError(f"Expected a pixel mask file: {path}")
+    content = path.read_bytes()
+    pixels = json.loads(content.decode("utf-8-sig"), object_pairs_hook=_unique)
+    if not isinstance(pixels, list):
+        raise ValueError("Expected a JSON array of MOSAIX mask pixels")
+    for pixel in pixels:
+        _fields(pixel, "layer tile column row")
+        encode(**pixel)
+    return content
+
+
 def _validate(c):
     _fields(c, "run_number geometry endpoint active_layers workers clustering unfolder "
             "tracking alignment monitoring output_directory" +
-            (" max_raw_hits_per_tf" if "max_raw_hits_per_tf" in c else ""))
+            (" max_raw_hits_per_tf" if "max_raw_hits_per_tf" in c else "") +
+            (" pixel_mask_file" if "pixel_mask_file" in c else ""))
+    if "pixel_mask_file" in c:
+        _path(c["pixel_mask_file"])
     _integer(c.get("max_raw_hits_per_tf", 0), 0)
     _integer(c["run_number"])
     _integer(c["workers"], 1, 256)
@@ -159,6 +176,8 @@ def _parameters(c, run):
                      "MosaixSplitting:alignmentConfig": str(run / "alignment.json")}
     if "max_raw_hits_per_tf" in c:
         selection["MosaixTimeframeSelection:max_raw_hits_per_tf"] = c["max_raw_hits_per_tf"]
+    if "pixel_mask_file" in c:
+        selection["MosaixSplitting:MosaixHitReconstruction:pixel_mask_file"] = str(run / "pixel_mask.json")
     # MXTF carries relative windows. Only opt in when the same run's Builder
     # publishes the discarded acquisition origins before sending each TF.
     if c["monitoring"].get("builder_acquisition"):
@@ -269,6 +288,8 @@ def _inspect(run):
     if _digest(manifest) != state.get("manifest_sha256") or frozen.get("run_id") != run.name:
         raise ValueError("Run manifest mismatch")
     names = ["geometry.json", "geometry.xml", "environment.json"]
+    if "pixel_mask_file" in frozen["config"]:
+        names.append("pixel_mask.json")
     if "alignment.json" in frozen["sha256"]:
         names.append("alignment.json")
     for name in names:
@@ -317,6 +338,7 @@ def status(output_directory, run_id):
 def configure(config_file, *, reprocess_of=None):
     c = _read(Path(config_file))
     root = _validate(c)
+    mask = _pixel_mask(_path(c["pixel_mask_file"])) if "pixel_mask_file" in c else None
     geometry = _read(_path(c["geometry"]["config"]))
     try:
         xml = Geometry(geometry, pose=c["geometry"]["pose"]).compact(acts_metadata=True)
@@ -352,6 +374,12 @@ def configure(config_file, *, reprocess_of=None):
                         parameters=_parameters(c, run), artifacts=ARTIFACTS,
                         sha256={n: _digest(run / n) for n in
                                 ("geometry.json", "geometry.xml", "environment.json")})
+        if mask is not None:
+            with (run / "pixel_mask.json").open("xb") as stream:
+                stream.write(mask)
+                stream.flush()
+                os.fsync(stream.fileno())
+            manifest["sha256"]["pixel_mask.json"] = hashlib.sha256(mask).hexdigest()
         if "daq_planes" in geometry:
             manifest["daq_planes"] = geometry["daq_planes"]
         if "MosaixSplitting:alignmentConfig" in manifest["parameters"]:

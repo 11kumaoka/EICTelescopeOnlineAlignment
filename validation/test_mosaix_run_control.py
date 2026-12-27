@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -64,6 +65,32 @@ class ConfigureTests(unittest.TestCase):
         self.write()
         saved = rc.configure(self.file)
         self.assertEqual(saved["manifest"]["parameters"][key], 1000)
+
+    def test_pixel_mask_snapshot(self):
+        source = self.base / "hot.json"
+        key = "MosaixSplitting:MosaixHitReconstruction:pixel_mask_file"
+        self.assertNotIn(key, rc._parameters(self.c, self.root))
+        self.c["pixel_mask_file"] = str(source)
+        self.write()
+        pixel = dict(layer=5, tile=11, column=155, row=443)
+        for bad in ({}, [dict(pixel, layer=6)], [dict(pixel, tile=-1)],
+                    [dict(pixel, row=444)], [dict(pixel, column=True)], [dict(pixel, plane=5)]):
+            source.write_text(json.dumps(bad))
+            with self.assertRaises(ValueError):
+                rc.configure(self.file)
+        content = json.dumps([pixel], indent=2).encode()
+        source.write_bytes(content)
+        saved = rc.configure(self.file)
+        run = self.root / saved["run_id"]
+        frozen = run / "pixel_mask.json"
+        self.assertEqual(frozen.read_bytes(), content)
+        self.assertEqual(saved["manifest"]["sha256"][frozen.name], hashlib.sha256(content).hexdigest())
+        self.assertEqual(saved["manifest"]["parameters"][key], str(frozen))
+        source.unlink()
+        rc._validate_frozen(run, rc._inspect(run))
+        frozen.write_text("[]")
+        with self.assertRaisesRegex(ValueError, "Snapshot mismatch"):
+            rc._inspect(run)
 
     def test_switch(self):
         self.invalid("clustering", ["false", 1, None])

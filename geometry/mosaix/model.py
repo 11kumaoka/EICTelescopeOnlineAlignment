@@ -30,7 +30,8 @@ def finite_vector(values, count, name, *, positive=False):
 def validate_config(config):
     required = {"layer_x_mm", "module_size_mm", "tube_radial_margins_mm", "tube_length_mm"}
     optional = {"daq_planes", "flip_layers_x", "flip_tile_row_layers", "passive_plane05_x_mm",
-                "tile_spacing_mm", "tile_poses", "pixel_pitch_mm", "sensor_thickness_mm", "updates"}
+                "tile_spacing_mm", "tile_poses", "tile_row_orientation", "pixel_pitch_mm",
+                "sensor_thickness_mm", "updates"}
     if not isinstance(config, dict) or required - config.keys() or config.keys() - required - optional:
         raise ValueError("Unexpected MOSAIX geometry configuration fields")
     config = copy.deepcopy(config)
@@ -55,6 +56,8 @@ def validate_config(config):
                   2, "pixel_pitch_mm", positive=True)
     finite_vector([config.setdefault("sensor_thickness_mm", DEFAULT_THICKNESS)],
                   1, "sensor_thickness_mm", positive=True)
+    if config.get("tile_row_orientation", "alternating") not in ("uniform", "alternating"):
+        raise ValueError("tile_row_orientation must be uniform or alternating")
     if ("tile_poses" in config) == ("tile_spacing_mm" in config):
         raise ValueError("Specify exactly one of tile_spacing_mm or tile_poses")
     if "tile_spacing_mm" in config:
@@ -129,8 +132,11 @@ def nominal_tiles(layer, config):
         width, length, _ = tile_size(config)
         if column_spacing < width + TOLERANCE or row_spacing < length + TOLERANCE:
             raise ValueError("Nominal tile spacing would overlap or touch")
+        # Older JSON files omitted the setting and rotated odd tiles about Z.
+        # A half-turn about Y reverses the same column axis but preserves rows.
+        odd_axis = "y" if config.get("tile_row_orientation") == "uniform" else "z"
         tiles = [
-            RigidTransform(axis_rotation("z", math.pi * (tile % 2)),
+            RigidTransform(axis_rotation(odd_axis, math.pi * (tile % 2)),
                            ((tile % 6 - 2.5) * column_spacing, (tile // 6 - 0.5) * row_spacing, 0.),
                            parent=f"layer{layer}", child=f"L{layer}T{tile}")
             for tile in range(TILES)

@@ -45,7 +45,7 @@ JSON で行う。既定値は [phase2_fixture.json](phase2_fixture.json)。生�
 | --- | --- |
 | Layer pivot の Global X | 250、300、350、400、450、500 mm |
 | RSU 配置 | 1 Air module / Layer、module 軸は (−Y, −Z, +X) |
-| Tile | 6 列 × 2 行、中心間隔 4.5 × 11 mm、Tile local XY の向きを交互に 180° 回転 |
+| Tile | 6 列 × 2 行、中心間隔 4.5 × 11 mm、奇数 Tile は Local Y 軸周りに 180° 回転し、全 Tile の Row 方向を統一 |
 | Sensitive box | 3.5568 × 9.2352 × 0.05 mm、Silicon |
 | Air module | 31 × 25 × 2 mm |
 | Layer Tube | 内半径 X−5 mm、外半径 X+7 mm、長さ 32 mm |

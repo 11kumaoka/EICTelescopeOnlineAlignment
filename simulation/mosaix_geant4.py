@@ -55,12 +55,15 @@ def pencil_probes(geometry):
                 inverse = geometry.tile_pose(layer, tile_id).inverse()
                 if intersects_box(inverse.apply(position), matvec(inverse.rotation, DIRECTION), half):
                     crossings.add((layer, tile_id))
-        expected = {(layer, tile) for layer in range(LAYERS)} if tile is not None else set()
-        if crossings != expected:
-            raise ValueError(
-                f"{name}: fixture pencil crosses {sorted(crossings)}, expected {sorted(expected)}"
-            )
-        probes.append({"name": name, "position_mm": position, "expected_tiles": sorted(expected)})
+        # A flipped layer can put a different tile on the same global ray.
+        if tile is None:
+            valid = not crossings
+        else:
+            valid = ((0, tile) in crossings and
+                     sorted(layer for layer, _ in crossings) == list(range(LAYERS)))
+        if not valid:
+            raise ValueError(f"{name}: unexpected pencil coverage {sorted(crossings)}")
+        probes.append({"name": name, "position_mm": position, "expected_tiles": sorted(crossings)})
     return probes
 
 

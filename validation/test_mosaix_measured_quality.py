@@ -27,7 +27,7 @@ class MeasuredQuality(unittest.TestCase):
         h = dict(cell=encode(0,1,12,37),xyz=xyz)
         data = [(None,[h,h])]
         uniform(data)
-        np.testing.assert_allclose((h['xyz']+xyz)/2,geo.tile_pose(0,1).translation)
+        np.testing.assert_allclose(h['xyz'], geo.pixel_global(0,1,155-12,37))
         uniform(data)
         np.testing.assert_allclose(h['xyz'],xyz)
 

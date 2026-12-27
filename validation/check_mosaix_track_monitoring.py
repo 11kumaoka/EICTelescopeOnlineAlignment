@@ -113,7 +113,11 @@ def audit(out, kind, frames, aligned):
 
 def expected_values(children, rows):
     # The nominal fixture has module axes (-Y,-Z) in global coordinates.
-    # Odd tiles rotate through pi. The only live correction is a translation.
+    # The only live correction is a translation. Project local residuals
+    # using the same column and row axes as the simulated hits.
+    geometry = Geometry()
+    rotations = {(layer, tile): geometry.tile_pose(layer, tile).rotation
+                 for layer in range(6) for tile in range(12)}
     groups = defaultdict(lambda: defaultdict(list))
     for c, row in zip(children, rows, strict=True):
         key = str(c['run']), str(c.get('alignmentVersion', 'unassigned'))
@@ -129,8 +133,10 @@ def expected_values(children, rows):
             for index, state in zip(track['hitIndices'], track['states'], strict=True):
                 layer, tile, _, _ = decode(c['recHits'][index]['cellID'])
                 require(layer == c['hits'][index]['layer'] and state['measurement'] == index, state)
-                for axis, local in zip('xy', state['residualMM'], strict=True):
-                    values[f'residual_{axis}_l{layer}'].append((1000 if tile % 2 else -1000) * local)
+                col, row_residual = state['residualMM']
+                for axis, direction in zip('xy', rotations[layer, tile][1:], strict=True):
+                    projected = direction[0] * col + direction[1] * row_residual
+                    values[f'residual_{axis}_l{layer}'].append(1000 * projected)
     return groups
 
 

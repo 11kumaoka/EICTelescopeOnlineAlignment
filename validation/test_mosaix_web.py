@@ -65,6 +65,15 @@ class WebTests(unittest.TestCase):
         self.assertIsNone(detail["progress"]["accepted"])
         self.assertEqual(self.request("/api/0/runs/" + rid + "/verify", {})[0], 409)
 
+    def test_pixel_mask_options(self):
+        path = self.root / "hot.json"
+        path.write_text('[{"layer":0,"tile":1,"column":2,"row":3}]')
+        self.config["pixel_mask_file"] = str(path)
+        self.assertEqual(self.request("/api/0/configure", self.config)[0], 409)
+        self.api.pixel_masks = [str(path)]
+        self.assertEqual(self.request("/api/options")[1]["pixel_masks"], [str(path)])
+        self.assertEqual(self.request("/api/0/configure", self.config)[0], 201)
+
     def test_cli_to_web(self):
         path = self.root / "config.json"
         rc._save(path, self.config)

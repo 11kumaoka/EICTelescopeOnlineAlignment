@@ -189,12 +189,86 @@ def check_selection(build, root, provider, enabled):
         counts = final.Get('timeframes')
         require([counts.GetBinContent(i) for i in (1, 2, 5, 6)] == [5, 1, 3, 2], 'TF selection counts')
         raw = final.Get('raw_hits_per_tf')
+        mask = final.Get('pixel_mask_counts')
+        require([mask.GetBinContent(1, y) for y in (1, 2, 3)] == [12, 0, 12], 'Disabled mask')
         require(raw.GetEntries() == raw.Integral() == 5 and raw.GetBinContent(raw.FindBin(1001)) == 1,
                 'Raw hit distribution')
         for name in meta['entries']:
             if name.startswith(('hit_xy_', 'corr_', 'delta_window_')):
                 require(final.Get(name).GetEntries() == 2, name)
     print(f'TF selection with clustering={enabled}: 5 parents, 3 accepted, 2 rejected, 2 tracks')
+
+
+def check_mask(build, root, provider, enabled):
+    import ROOT
+    from calibration.reconstruction.mosaix_snapshot import compare_snapshot
+
+    folder = root / f'mask-{enabled}'
+    folder.mkdir()
+    (folder / 'geometry.xml').symlink_to(root / 'geometry.xml')
+    mask = folder / 'mask.json'
+    mask.write_text(json.dumps([dict(layer=0, tile=0, column=121, row=30)]))
+    option = f'-PMosaixSplitting:MosaixHitReconstruction:pixel_mask_file={mask}'
+    hot = [0, 0, 121, 30, 1]
+    six = [[layer, 0, 120, 30, 1] for layer in range(6)]
+    # The hot pixel would join two otherwise disconnected clusters. Removing
+    # it must leave the original window and parent indices of both endpoints.
+    bridge = [hot, six[0], hot, [0, 0, 122, 30, 1], six[0], [0, 0, 122, 30, 2]]
+    out = folder / 'parent'
+    plugins = ['dd4hep', 'evaluator', 'acts', 'algorithms_init', 'beam', 'MosaixSplitting', 'MosaixParentAudit']
+    params = ['-PMosaixSplitting:reconstructOnly=1', f'-Pdd4hep:xml_files={root}/geometry.xml',
+              '-Pacts:MaterialMap=', SWITCH + str(enabled), option, '-Pmosaix_audit:check_rec_hits=1',
+              f'-Pmosaix_audit:output={out}/events.jsonl']
+    env = {key: f"{build}:{os.getenv(key, '')}" for key in ('LD_LIBRARY_PATH', 'JANA_PLUGIN_PATH')}
+    run_mxtf(build, out, 1, plugins, params, env, send=sender([dict(timeframe_id=0, hits=bridge)]))
+    row = json.loads((out / 'events.jsonl').read_text())
+    require([r[0] for r in row[4]] == [encode(*h[:4]) for h in bridge], row)
+    result = row[-1]
+    require(result['masked_indices'] == [0, 2] and result['rec_hits'] == (3 if enabled else 4), result)
+    if enabled:
+        require([cluster['members'] for cluster in result['clusters']] == [[1, 4], [3], [5]], result)
+
+    hits = [hot, *six[:2], hot, *six[2:]]
+    if enabled:
+        hits.append(six[0])
+    # The oversized TF would pass if masking were applied before selection.
+    cases = [hits, hits + [hot], [hot, hot], [], hits]
+    snapshots = folder / 'snapshots'
+    frames = [dict(timeframe_id=i, hits=h) for i, h in enumerate(cases)]
+    out = replay(build, provider, folder, 'mxtf', 4, True, send=sender(frames),
+                 extra=[SWITCH + str(enabled), option,
+                        f'-PMosaixTimeframeSelection:max_raw_hits_per_tf={len(hits)}',
+                        '-PMosaixMonitoring:trackEnabled=1', '-PMosaixMonitoring:snapshotEnabled=1',
+                        f'-PMosaixMonitoring:snapshotDirectory={snapshots}'])
+    parents = records(out, 'parents')
+    require([p['hits'] for p in parents] == list(map(len, cases)), parents)
+    require([p['children'] for p in parents] == [1, 0, 0, 0, 1], parents)
+    for child in records(out, 'children'):
+        for info in child['hits']:
+            layer = info['layer']
+            idx = [1, 2, 4, 5, 6, 7][layer]
+            require(info['parentRawHitIndex'] == idx, info)
+            if enabled:
+                require(info['parentRawHitIndices'] == ([1, 8] if layer == 0 else [idx]), info)
+        require(all(hit[0] != encode(*hot[:4]) for hit in child['rawHits']), child)
+    tracks = records(out, 'tracks')
+    require([r['tfID'] for r in tracks] == [0, 4] and all(len(r['resolvedTracks']) == 1 for r in tracks), tracks)
+    meta = json.loads((snapshots / 'latest.json').read_text())
+    with ROOT.TFile.Open(str(out / 'monitoring.root')) as final, ROOT.TFile.Open(str(snapshots / meta['file'])) as snap:
+        for _ in compare_snapshot(final, snap, meta):
+            pass
+        quality = final.Get('timeframes')
+        require([quality.GetBinContent(i) for i in (1, 5, 6)] == [5, 4, 1], 'Burst cut changed')
+        counts = final.Get('pixel_mask_counts')
+        for x in range(1, 8):
+            before = (18 if x == 1 else 8) + 2 * enabled if x <= 2 else 2
+            removed = 6 if x <= 2 else 0
+            require([counts.GetBinContent(x, y) for y in (1, 2, 3)] ==
+                    [before, removed, before - removed], f'Pixel mask bin {x}')
+        for name in meta['entries']:
+            if name.startswith(('hit_xy_', 'corr_', 'delta_window_')):
+                require(final.Get(name).GetEntries() == 2, name)
+    print(f'Pixel mask clustering={enabled}: original indices, burst cut, maps, tracks and counts verified')
 
 
 def main():
@@ -214,6 +288,7 @@ def main():
         boundary = [([pixel] * 1000, [list(range(1000))]), ([pixel] * 1001, [])]
         check_parents(build, root, geometry, enabled, boundary, f'limit-{enabled}', 1, limit=1000)
         check_selection(build, root, provider, enabled)
+        check_mask(build, root, provider, enabled)
     if args.measured:
         frames, _ = inspect(args.measured.read_bytes())
         cases = [(f['hits'], flood_fill(f['hits'])) for f in frames]

@@ -87,9 +87,10 @@ class Progress:
 
 
 class Controller:
-    def __init__(self, outputs, geometries, dashboard):
+    def __init__(self, outputs, geometries, dashboard, pixel_masks=()):
         self.roots = [rc._path(p) for p in outputs]
         self.geometries = geometries
+        self.pixel_masks = pixel_masks
         self.dashboard = dashboard
         self.progress = Progress()
         self.verifying = set()
@@ -104,7 +105,7 @@ class Controller:
                 if order is not None:
                     from geometry.mosaix.planes import plane_order
                     planes[name] = list(plane_order(order))
-        return dict(defaults=DEFAULT, daq_planes=planes, outputs=list(map(str, self.roots)),
+        return dict(defaults=DEFAULT, pixel_masks=self.pixel_masks, daq_planes=planes, outputs=list(map(str, self.roots)),
                     geometries=self.geometries, dashboard=self.dashboard)
 
     def history(self, root):
@@ -152,6 +153,8 @@ class Controller:
                                  verify=final and not busy))
 
     def configure(self, root, body):
+        if "pixel_mask_file" in body and body["pixel_mask_file"] not in self.pixel_masks:
+            raise ValueError("Choose a server-approved pixel mask")
         if (body["output_directory"] != str(root) or body["geometry"]["config"] not in self.geometries):
             raise ValueError("Choose a server-approved output and geometry")
         with tempfile.TemporaryDirectory() as tmp:
@@ -258,6 +261,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", action="append")
     parser.add_argument("--geometry", action="append")
+    parser.add_argument("--pixel-mask", action="append", default=[], help="Allowed pixel mask JSON (repeatable)")
     parser.add_argument("--dashboard", default="http://127.0.0.1:8080/")
     parser.add_argument("--port", type=int, default=8091)
     parser.add_argument("--docker-published", action="store_true", help="Only with Docker -p 127.0.0.1:PORT:PORT")
@@ -267,7 +271,7 @@ def main():
     host = "0.0.0.0" if args.docker_published else "127.0.0.1"
     with ThreadingHTTPServer((host, args.port), Handler) as server:
         server.api = Controller(args.output or [DEFAULT["output_directory"]],
-                                args.geometry or [DEFAULT["geometry"]["config"]], args.dashboard)
+                                args.geometry or [DEFAULT["geometry"]["config"]], args.dashboard, args.pixel_mask)
         print(f"http://127.0.0.1:{server.server_port}/", flush=True)
         server.serve_forever()
 

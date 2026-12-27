@@ -26,7 +26,7 @@ async function main() {
         await page.click('[data-tab=quality]');
         await page.waitForSelector('#subtf article');
         const meta = JSON.parse(fs.readFileSync(path.join(root,run,'snapshots/latest.json')));
-        assert.equal(await page.locator('#active .quality article').count(),meta.entries.raw_hits_per_tf === undefined ? 2 : 3);
+        assert.equal(await page.locator('#active .quality article').count(),2 + ['raw_hits_per_tf','pixel_mask_counts'].filter(k=>k in meta.entries).length);
         assert.deepEqual(await page.locator('#subtf h3').allTextContents(),['Window Count Distribution','Window Count History']);
         const labels = await page.locator('#subtf button').allTextContents();
         if (run==='hit5') assert.equal(labels[5],'L5 · Inactive');

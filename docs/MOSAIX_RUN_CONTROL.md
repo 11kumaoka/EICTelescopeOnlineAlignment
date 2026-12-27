@@ -40,11 +40,39 @@ BlockingIOError、書き込み失敗は OSError として扱う。競合後は�
 | workers | nthreads。運用範囲 1〜256 |
 | clustering | MosaixSplitting:MosaixHitReconstruction:enableClustering |
 | max_raw_hits_per_tf | MosaixTimeframeSelection:max_raw_hits_per_tf。0〜2147483647 の整数。省略時と 0 は無効 |
+| pixel_mask_file | マスクする論理 Pixel の JSON ファイル。省略時は無効 |
 | unfolder | mosaix_split_timeframes=1。MosaixTimeframeSplitter:min_track_hits は 3〜有効層数、search_window_range は非負 |
 | tracking | mosaix_seed_tracks=1、MosaixTracking:MosaixCKF:Chi2CutOff に正の chi2_cut_off |
 | alignment | MosaixSplitting:eventAlignment=1、MosaixMille:versioned=1、acceptedTracksPerBatch と diagnostics。L0〜4 のみ有効なら 5 層採用、それ以外は従来の 6 層採用 |
 | monitoring | MosaixMonitoring:trackEnabled=1、referenceLayer は有効層、snapshotEnabled は snapshots |
 | output_directory | 共通の保存ルート。直下に Run ID ごとの新規ディレクトリを作成。既存 Run 内への入れ子は禁止 |
+
+### Hot Channel Mask
+
+Run 設定のトップレベルに `"pixel_mask_file": "masks/hot.json"` を指定する。
+相対パスの基準はリポジトリ直下。Web GUI ではサーバー起動時に
+`--pixel-mask masks/hot.json` を指定し、Reconstruction の Pixel mask から選ぶ。
+候補を複数登録する場合はオプションを繰り返す。
+
+```json
+[
+  {"layer": 0, "tile": 1, "column": 52, "row": 230},
+  {"layer": 3, "tile": 11, "column": 155, "row": 443}
+]
+```
+
+各値は 0 始まりの論理アドレス。範囲は Geometry Layer 0–5、Tile 0–11、
+Column 0–155、Row 0–443。DAQ Plane、GTA、設置方向による座標変換は適用しない。
+空配列は無効。重複指定は一つにまとめ、同じ Pixel の全 Window の Hit を除外する。
+
+Configure 時に原本を Run 内の `pixel_mask.json` に複製し、SHA-256 を
+`manifest.json` の `sha256` に保存する。Start 時には保存したファイルを検証して使用する。
+EICrecon 直接実行では `-PMosaixSplitting:MosaixHitReconstruction:pixel_mask_file=masks/hot.json` を指定する。
+
+バースト判定にはマスク前の全 RawHit を使う。採用 TF でのみ Hit Reconstruction が
+対象 Pixel を Clustering 前に取り除く。Clustering 無効時にも同じマスクが適用される。
+Data quality の `pixel_mask_counts` は採用 TF の RawHit 数を全体と L0–L5 ごとに
+Before、Masked、After で示す。After はクラスタ化前の残存 Hit 数。空 TF とバースト除外 TF は各欄に加算されない。
 
 ### TF ごとの Raw Hit 上限
 
