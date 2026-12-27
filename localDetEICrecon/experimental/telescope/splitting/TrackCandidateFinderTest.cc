@@ -82,5 +82,59 @@ int main() {
     check(threw,"duplicate identity rejected");
     pass("empty TF and malformed hit identity");
   }
+  {
+    std::vector<Hit> h;
+    for (size_t l=0; l<6; ++l) {
+      h.push_back(hit(l,l,0));
+      h.push_back(hit(10+l,l,20));
+    }
+    auto events = Finder::findTimeClusters(h,cfg);
+    check(events.size()==1 && events[0].hitIds.size()==12, "multi-track time region");
+    check(Finder::find(h,cfg,true).size()==2, "two in-event paths");
+    check(Finder::find(h,cfg).size()==2, "legacy track events");
+    pass("one time cluster with two spatial tracks");
+  }
+  {
+    auto c=cfg;
+    std::vector<Hit> h{hit(5,0,0),hit(7,1,99,9),hit(9,2,-99,-9),
+                       hit(11,3,99,9),hit(12,4,0,0,55000)};
+    check(Finder::findTimeClusters(h,c).empty(), "50 us excludes 55 us");
+    c.searchTimeNs=55000;
+    auto events=Finder::findTimeClusters(h,c);
+    check(events.size()==1 && !events.front().recovered && events.front().hitIds.size()==5,
+          "inclusive 55 us and no spatial cut");
+    c.minCoincidentLayers=6;
+    check(Finder::findTimeClusters(h,c).empty(),"custom threshold");
+    pass("time boundary and timing-only acceptance");
+  }
+  {
+    std::vector<Hit> h{hit(4,0,0),hit(2,1,99,8),hit(7,3,-99,3),hit(9,5,1,5)};
+    check(Finder::findTimeClusters(h,cfg).empty(),"bad Z correlation");
+    h.push_back(hit(10,1,55,1.5));
+    const auto r=Finder::findTimeClusters(h,cfg);
+    check(r.size()==1 && r[0].recovered && r[0].hitIds.size()==5,"recovery with extra noise");
+    h.erase(h.begin()+2);
+    check(Finder::findTimeClusters(h,cfg).empty(),"three layers even with duplicates");
+    auto c=cfg;
+    c.recoveryMinLayers=3;
+    check(Finder::findTimeClusters(h,c).size()==1,"custom recovery threshold");
+    pass("Z recovery uses beam X, any hit per layer, no Y cut");
+  }
+  {
+    std::vector<Hit> h;
+    for (size_t l=0; l<5; ++l) {
+      h.push_back(hit(l,l,0,0,0));
+      h.push_back(hit(10+l,l,0,0,100000));
+    }
+    h.push_back(hit(30,5,0,0,50000));
+    const auto r=Finder::findTimeClusters(h,cfg);
+    check(r.size()==2 && r[0].peakTimeNs==0 && r[1].peakTimeNs==100000 &&
+          r[0].hitIds.size()==6 && r[1].hitIds.size()==5,"no chaining or shared hit reuse");
+    std::reverse(h.begin(),h.end());
+    const auto reversed=Finder::findTimeClusters(h,cfg);
+    check(reversed.size()==2 && reversed[0].hitIds==r[0].hitIds && reversed[1].hitIds==r[1].hitIds,
+          "time ordering independent of collection order");
+    pass("overlapping windows and two distinct peaks");
+  }
   std::cout<<"MOSAIX_TRACK_CANDIDATE_TEST_OK "<<passed<<'\n';
 }

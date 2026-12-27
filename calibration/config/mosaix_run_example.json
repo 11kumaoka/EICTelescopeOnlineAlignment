@@ -6,7 +6,15 @@
   "workers": 4,
   "clustering": true,
   "max_raw_hits_per_tf": 0,
-  "unfolder": {"min_track_hits": 3, "search_window_range": 1},
+  "unfolder": {
+    "event_identification": "time",
+    "search_time_ns": 50000,
+    "min_coincident_layers": 5,
+    "recovery_min_layers": 4,
+    "recovery_max_residual_z_mm": 1.0,
+    "min_track_hits": 3,
+    "search_window_range": 1
+  },
   "tracking": {"chi2_cut_off": 15},
   "alignment": {"accepted_tracks_per_batch": 1000, "diagnostics": false},
   "monitoring": {"reference_layer": 0, "snapshots": true},

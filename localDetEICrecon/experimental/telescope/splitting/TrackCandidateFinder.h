@@ -9,6 +9,10 @@ namespace eicrecon::telescope::splitting {
 struct TrackCandidateFinder {
   struct ConfigT {
     size_t nLayers = 6;
+    double searchTimeNs = 50000.;  // inclusive half-width about a RecHit window start
+    size_t minCoincidentLayers = 5;
+    size_t recoveryMinLayers = 4;
+    double recoveryMaxResidualZ = 1.; // mm, independent of the seed fit
     size_t minTrackHits = 3;      // counts distinct detector layers
     size_t minCommonHits = 3;     // exact hit identity in distinct layers
     size_t searchWindowRange = 1;
@@ -29,10 +33,15 @@ struct TrackCandidateFinder {
     std::vector<size_t> hitIds; // union; can contain multiple hits in a layer
     size_t nLayers = 0;
     double residual = 0.;
+    double peakTimeNs = 0.; // time mode only
+    bool recovered = false;
   };
   using PhysicsEventMap = std::vector<TrackCandidate>;
 
-  static PhysicsEventMap find(const std::vector<Hit>& hits, const ConfigT& config);
+  static PhysicsEventMap findTimeClusters(const std::vector<Hit>& hits, const ConfigT& config);
+  // A child already selected in time only needs the spatial seed search.
+  static PhysicsEventMap find(const std::vector<Hit>& hits, const ConfigT& config,
+                              bool spatialOnly = false);
 };
 
 } // namespace eicrecon::telescope::splitting

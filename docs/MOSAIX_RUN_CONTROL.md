@@ -74,6 +74,33 @@ EICrecon 直接実行では `-PMosaixSplitting:MosaixHitReconstruction:pixel_mas
 Data quality の `pixel_mask_counts` は採用 TF の RawHit 数を全体と L0–L5 ごとに
 Before、Masked、After で示す。After はクラスタ化前の残存 Hit 数。空 TF とバースト除外 TF は各欄に加算されない。
 
+### Event Identification
+
+Run Control の Reconstruction で Time cluster（既定）または Track candidate を選ぶ。
+JSON の `unfolder` 内の設定は `MosaixTimeframeSplitter:` の同名パラメータに渡す。
+
+```json
+{
+  "unfolder": {
+    "event_identification": "time",
+    "search_time_ns": 50000,
+    "min_coincident_layers": 5,
+    "recovery_min_layers": 4,
+    "recovery_max_residual_z_mm": 1.0,
+    "min_track_hits": 3,
+    "search_window_range": 1
+  }
+}
+```
+
+各 RecHit の読み出し窓開始時刻を中心に前後 50 µs（端点を含む）を探索する。
+前後 55 µs には `search_time_ns` を 55000 にする。5 層以上は時間一致のみで採用する。
+4 層では両端の層を結ぶ X–Z 直線からの Z 残差が中間の各層で 1 mm 以内なら救済する。
+時間領域内の全 Hit を 1 つの Child にまとめてから Seed を探索するため、
+Track が 0 本または複数本の Child もある。3 層構成では既定の条件を満たさない。
+従来の Track Candidate 単位で比較するには `event_identification` を `"track"` にする。
+`search_window_range` は従来方式だけで使い、`min_track_hits` は両方式の Seed 探索に使う。
+
 ### TF ごとの Raw Hit 上限
 
 Run 設定のトップレベルに `"max_raw_hits_per_tf": 1000` を指定する。Web GUI では

@@ -2,8 +2,9 @@
 
 ## Scope and style
 
-The bundle was based on `2244627`. The development branch
-`feature/mosaix-event-unfolder` also integrates beamtest `6964a01`.
+The time-clustering branch starts from DecKekBT `c82e04a`. The default
+`time` mode builds children before spatial seeding. Select `track` to
+reproduce the earlier one-child-per-candidate comparison.
 
 The directory `localDetEICrecon/experimental/telescope/splitting/` follows
 the user's EICrecon `src/global/splitting/` style (local
@@ -32,14 +33,14 @@ Timeslice parent (TelescopeStreaming)
       |
   TimeframeSplitter: TrackCandidateFinder -> PhysicsEventMap
       |
-  0..N PhysicsEvent children, one per selected candidate
+  0..N PhysicsEvent children, one per time region (or per legacy candidate)
       EventHeader: actual run, process-local serial event number
       MosaixRawHits and MosaixRecHits: cloned independently into each child;
         RecHit raw association points to the child's RawTrackerHit
       PODIO Frame parameter MosaixPhysicsEvent (JSON):
         tfID, eventID (child ordinal), physicsEventNumber, original TF bounds,
         exact per-selected-hit window bounds and original parent hit indices,
-        forward/backward/common hit identities and residual
+        time peak and recovery flag, or legacy path identities and residual
       |
   Optional MosaixSeeds -> ACTS CKF -> resolved ACTS tracks
   Optional alignment snapshot inherited from the Timeslice
@@ -139,7 +140,42 @@ bash environment/run.sh python3 -Bu -m validation.check_mosaix_clustering \
   --build build/mosaix_step62 --aligned-provider "$provider" --output "$r/check"
 ```
 
-## Algorithm
+## Time clustering (default)
+
+The local plugin wires the same Timeslice inputs and PhysicsEvent outputs
+as before. As in EICrecon `src/global/splitting/TimeframeSplitter.cc`,
+`Unfold` builds the event map at `child_idx == 0`. The existing
+`TrackCandidateFinder` implements event identification. No additional
+JANA factory or persistent collection is required.
+
+1. Use the selected parent RecHits and their original window starts in ns.
+   Selection, pixel masking, optional clustering, late/open-window flags and
+   tracking layer selection precede the time search. Repeated pixels and
+   clustered members cannot inflate the distinct layer count.
+2. Sort by time and parent RecHit index. For each distinct hit time, count
+   layers in the inclusive interval ±`search_time_ns`. Two moving boundaries
+   avoid copying the full hit list for every candidate.
+3. Accept five or more layers by time alone. For four layers, try lines in
+   global X–Z through pairs of hits on the outermost occupied layers. At
+   least one hit on **each** intermediate layer must be within the configured
+   Z residual of the same line. There is no Y or slope cut for recovery.
+   The default recovery floor excludes three layers and below.
+4. Prefer peaks meeting the timing threshold at the central timestamp,
+   then more layers in the interval, more central layers, more central hits,
+   more hits in the interval, and finally earlier times. Accepted peaks
+   claim every remaining RecHit in their fixed window. Suppress anchors
+   already claimed and recheck layer support and recovery on unused hits.
+   This avoids transitive window growth and duplicate parent RecHits.
+5. Emit children in peak-time order. A child keeps every selected RecHit
+   and its complete RawHit membership in parent collection order. Frame
+   metadata adds `eventIdentification`, `peakTimeNs`, `searchTimeNs` and
+   `recoveredZ` in place of the legacy directional path fields.
+6. If requested, `MosaixSeed_factory` searches this child's spatial paths
+   using the existing forward/backward finder without another timing gate.
+   Unique paths yield seeds. A child can have zero, one or several resolved
+   tracks. No association is made between separate parent TFs.
+
+### Legacy track identification (`event_identification=track`)
 
 1. Each hit in each of the six layers can start a forward or backward
    search, including starts in later layers if earlier hits are missing.
@@ -178,9 +214,14 @@ end in provenance.
 
 | Parameter | Default | Unit/meaning |
 |---|---:|---|
-| min_track_hits | 3 | distinct layers, minimum floor 3 |
+| event_identification | time | time or track |
+| search_time_ns | 50000 | inclusive half-width in ns, use 55000 for ±55 µs |
+| min_coincident_layers | 5 | distinct layers for timing-only acceptance |
+| recovery_min_layers | 4 | minimum for Z recovery, 3 through min_coincident_layers |
+| recovery_max_residual_z_mm | 1.0 | largest allowed absolute Z residual on each intermediate layer |
+| min_track_hits | 3 | distinct layers for seed paths or legacy candidates, minimum floor 3 |
 | min_common_hits | 3 | exact matched hits in distinct layers, minimum floor 3 |
-| search_window_range | 1 | forward/backward neighbor count |
+| search_window_range | 1 | legacy mode only, forward/backward neighbor count |
 | timeResolution_MOSAIX | 50000 | ns, fallback only when an open window is explicitly accepted |
 | max_initial_slope | 0.10 | transverse mm / beam-axis mm (provisional) |
 | max_residual | 1.0 | transverse mm (provisional) |
@@ -191,6 +232,13 @@ The spatial defaults are engineering choices pending simulation efficiency,
 purity, noise and alignment studies, not measured sensor resolutions.
 
 ## Validation
+
+`validation/check_mosaix_clustering.py` compares both modes on identical MXTF
+parents through ACTS and PODIO. The simultaneous two-track fixture produces
+one child with two resolved tracks in time mode and two children in track
+mode. It also covers separated peaks, four-layer recovery, three layers,
+and a five-layer coincidence without a track. Historical candidate counts
+in the examples below refer to track mode.
 
 The standalone component builds with a C++20 compiler, no JANA, PODIO,
 DD4hep or ZeroMQ. From repository root:

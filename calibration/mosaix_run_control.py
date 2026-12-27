@@ -111,7 +111,20 @@ def _validate(c):
         _integer(layer, 0, 5)
     if len(set(layers)) != len(layers):
         raise ValueError("Duplicate active layer")
-    _fields(c["unfolder"], "min_track_hits search_window_range")
+    unfolder = c["unfolder"]
+    optional = ("event_identification", "search_time_ns", "min_coincident_layers",
+                "recovery_min_layers", "recovery_max_residual_z_mm")
+    _fields(unfolder, "min_track_hits search_window_range" +
+            "".join(" " + key for key in optional if isinstance(unfolder, dict) and key in unfolder))
+    if unfolder.get("event_identification", "time") not in ("time", "track"):
+        raise ValueError("Unknown event identification mode")
+    minimum = unfolder.get("min_coincident_layers", 5)
+    _integer(minimum, 3, 6)
+    _integer(unfolder.get("recovery_min_layers", 4), 3, minimum)
+    for key in ("search_time_ns", "recovery_max_residual_z_mm"):
+        value = unfolder.get(key, 1)
+        if type(value) not in (int, float) or not 0 < value < math.inf:
+            raise ValueError(f"Expected positive finite {key}")
     _integer(c["unfolder"]["min_track_hits"], 3, len(layers))
     _integer(c["unfolder"]["search_window_range"], 0)
     tracking = c["tracking"]

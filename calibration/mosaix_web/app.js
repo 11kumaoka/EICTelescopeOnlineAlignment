@@ -175,7 +175,10 @@ function config() {
     endpoint:val("endpoint"),active_layers:active(),workers:num("workers"),clustering:flag("clustering"),
     max_raw_hits_per_tf:num("max_raw_hits_per_tf"),
     ...(val("pixel_mask_file") ? {pixel_mask_file:val("pixel_mask_file")} : {}),
-    unfolder:{min_track_hits:num("hits"),search_window_range:num("window")},
+    unfolder:{min_track_hits:num("hits"),search_window_range:num("window"),
+      event_identification:val("event_identification"),search_time_ns:num("search_time_ns"),
+      min_coincident_layers:num("min_coincident_layers"),recovery_min_layers:num("recovery_min_layers"),
+      recovery_max_residual_z_mm:num("recovery_max_residual_z_mm")},
     tracking:{chi2_cut_off:num("cut"),...(monitorOnly06() ? {layers:[0,1,2,4,5]} : {})},
     alignment:{accepted_tracks_per_batch:num("batch"),diagnostics:flag("diagnostics"),
       ...(!$("plane06-control").hidden && val("plane06Mode")==="any5" ? {min_layers:5} : {})},
@@ -214,6 +217,9 @@ async function init() {
   options.geometries.forEach(g=>fields.geometry.add(new Option(g,g)));
   const defaults = {run_number:c.run_number,endpoint:c.endpoint,pose:c.geometry.pose,workers:c.workers,
     max_raw_hits_per_tf:c.max_raw_hits_per_tf ?? 0,
+    event_identification:c.unfolder.event_identification ?? "time",search_time_ns:c.unfolder.search_time_ns ?? 50000,
+    min_coincident_layers:c.unfolder.min_coincident_layers ?? 5,recovery_min_layers:c.unfolder.recovery_min_layers ?? 4,
+    recovery_max_residual_z_mm:c.unfolder.recovery_max_residual_z_mm ?? 1,
     hits:c.unfolder.min_track_hits,window:c.unfolder.search_window_range,cut:c.tracking.chi2_cut_off,
     batch:c.alignment.accepted_tracks_per_batch};
   for (const [key,value] of Object.entries(defaults)) fields[key].value = value;

@@ -160,6 +160,50 @@ def check_tracking(build, root, provider, workers, enabled):
     return children, tracks
 
 
+def check_time_clusters(build, root, provider, mode):
+    from calibration.reconstruction.mosaix import podio_options
+    from validation.check_mosaix_podio import verify
+
+    # Both trajectories cross the same six planes in the same window.
+    one = [[i, 0, 120, 30, 1] for i in range(6)]
+    two = [[i, 4, 120, 30, 1] for i in range(6)]
+    later = [[*h[:4], 5] for h in one]
+    # Five layers with no good straight-line seed must still form a child.
+    scattered = [[i, t, 120, 30, 1] for i, t in enumerate([0, 11, 4, 6, 2])]
+    cases = [one + two, one[:3], one[:4], later + one, scattered, []]
+    folder = root / f'identification-{mode}'
+    folder.mkdir()
+    (folder / 'geometry.xml').symlink_to(root / 'geometry.xml')
+    prefix = '-PMosaixTimeframeSplitter:'
+    frames = [dict(timeframe_id=i, hits=h) for i, h in enumerate(cases)]
+    out = replay(build, provider, folder, 'mxtf', 4, True, send=sender(frames),
+                 extra_plugins=['podio'],
+                 extra=[*podio_options(folder / 'mxtf-4-on'), SWITCH + '1',
+                        prefix + 'event_identification=' + mode, prefix + 'search_time_ns=55000',
+                        prefix + 'min_coincident_layers=5', prefix + 'recovery_min_layers=4',
+                        prefix + 'recovery_max_residual_z_mm=1', '-PMosaixMonitoring:trackEnabled=1'])
+    parents = records(out, 'parents')
+    children = records(out, 'children')
+    tracks = records(out, 'tracks')
+    counts = [p['children'] for p in parents]
+    if mode == 'track':
+        require(counts[:4] == [2, 1, 1, 2], counts)
+        require(all('forwardHitIds' in c for c in children), 'Legacy metadata')
+    else:
+        require(counts == [1, 0, 1, 2, 1, 0], counts)
+        require(len(children[0]['seedPaths']) == 2 and len(children[0]['hits']) == 12, 'Two seeds')
+        require(len(tracks[0]['resolvedTracks']) == 2, 'Two resolved tracks in one event')
+        require(children[1]['recoveredZ'] and not children[0]['recoveredZ'], 'Recovery')
+        require([c['peakTimeNs'] for c in children[2:4]] == [50000, 250000], 'Time ordering')
+        require(all(c['searchTimeNs'] == 55000 and c['alignmentVersion'] == int(c['tfID'] >= 2)
+                    for c in children), 'Time settings or alignment propagation')
+        require(not children[-1]['seedPaths'] and not tracks[-1]['resolvedTracks'], 'Timing-only event')
+        refs = [(c['tfID'], h['parentRecHitIndex']) for c in children for h in c['hits']]
+        require(len(set(refs)) == len(refs), 'Reused parent hit')
+    verify(out)
+    print(f'Event identification {mode}: {counts}')
+
+
 def check_selection(build, root, provider, enabled):
     import ROOT
     from calibration.reconstruction.mosaix_snapshot import compare_snapshot
@@ -365,6 +409,8 @@ def main():
         check_selection(build, root, provider, enabled)
         check_mask(build, root, provider, enabled)
         check_monitoring_mask(build, root, provider, enabled)
+    for mode in ("time", "track"):
+        check_time_clusters(build, root, provider, mode)
     if args.measured:
         frames, _ = inspect(args.measured.read_bytes())
         cases = [(f['hits'], flood_fill(f['hits'])) for f in frames]

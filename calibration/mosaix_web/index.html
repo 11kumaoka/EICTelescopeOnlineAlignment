@@ -59,8 +59,13 @@
       <label class="switch"><input name="clustering" type="checkbox">Clustering</label>
       <label>Max raw hits / TF（0 で無効）<input name="max_raw_hits_per_tf" type="number" min="0" max="2147483647" required></label>
       <label class="wide">Pixel mask<select name="pixel_mask_file"><option value="">無効</option></select></label>
-      <label>Unfolder · Min hits<input name="hits" type="number" min="3" max="6" required></label>
-      <label>Search window<input name="window" type="number" min="0" required></label>
+      <label>Event identification<select name="event_identification"><option value="time">Time cluster</option><option value="track">Track candidate</option></select></label>
+      <label>Time search ± (ns)<input name="search_time_ns" type="number" min="0" step="any" required></label>
+      <label>Coincident layers<input name="min_coincident_layers" type="number" min="3" max="6" required></label>
+      <label>Recovery layers<input name="recovery_min_layers" type="number" min="3" max="6" required></label>
+      <label>Recovery Z residual (mm)<input name="recovery_max_residual_z_mm" type="number" min="0" step="any" required></label>
+      <label>Seed · Min hits<input name="hits" type="number" min="3" max="6" required></label>
+      <label>Track mode · Search window<input name="window" type="number" min="0" required></label>
       <label>Tracking · χ² cut<input name="cut" type="number" min="0" step="any" required></label>
       <label>Alignment · Batch size<input name="batch" type="number" min="1" required></label>
       <label class="switch"><input name="diagnostics" type="checkbox">Mille diagnostics</label>

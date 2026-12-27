@@ -52,7 +52,8 @@ public:
       throw std::runtime_error("MOSAIX parent RawHit/RecHit count mismatch");
     auto rawRecords = nlohmann::json::array();
     std::set<unsigned> layers,commonLayers;
-    const auto common=metadata.at("commonHitIds").get<std::set<size_t>>();
+    const bool timeCluster = metadata.value("eventIdentification", "") == "time";
+    const auto common = timeCluster ? std::set<size_t>{} : metadata.at("commonHitIds").get<std::set<size_t>>();
     auto records=nlohmann::json::array();
     for(size_t i=0;i<rec->size();++i) {
       const auto hit=rec->at(i);
@@ -95,7 +96,7 @@ public:
                          {"timeNS",hit.getTime()},{"timeErrorNS",hit.getTimeError()}});
     }
     if (rawRecords.size() != raw->size()) throw std::runtime_error("Unlinked MOSAIX child RawHit");
-    if(layers.size()<3 || commonLayers.size()<3 || layers.size()!=metadata.at("nLayers").get<size_t>())
+    if(layers.size()<3 || (!timeCluster && commonLayers.size()<3) || layers.size()!=metadata.at("nLayers").get<size_t>())
       throw std::runtime_error("MOSAIX child has fewer than 3 required distinct layers");
     metadata["rawHits"]=std::move(rawRecords);
     metadata["recHits"]=std::move(records);

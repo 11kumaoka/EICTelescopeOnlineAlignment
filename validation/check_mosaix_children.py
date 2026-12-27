@@ -285,7 +285,7 @@ def check_path(args, output, export, geometry, compact, eic_env, endpoint=None):
     for threads in (1, 4):
         target = output / f'threads-{threads}'
         plugins = ['dd4hep', 'evaluator', 'acts', 'algorithms_init', 'beam', 'MosaixSplitting', 'MosaixChildAudit']
-        parameters = [f'-Pdd4hep:xml_files={compact}',
+        parameters = [f'-Pdd4hep:xml_files={compact}', '-PMosaixTimeframeSplitter:event_identification=track',
                       '-Pmosaix_seed_tracks=1', '-Pmosaix_child_audit:check_seeds=1',
                       f'-Pmosaix_child_audit:output={target / "children.jsonl"}']
         if args.acts:
