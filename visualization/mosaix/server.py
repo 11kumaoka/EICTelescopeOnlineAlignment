@@ -4,6 +4,7 @@ import argparse
 from functools import partial
 import hashlib
 import json
+from itertools import product
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ import threading
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from geometry.mosaix import Geometry, LAYERS, TILES, load_config
 from geometry.mosaix.planes import plane_order
 from visualization.mosaix.subtf_monitor import WindowMonitor
 from visualization.mosaix.fit_monitor import monitor
@@ -38,6 +40,26 @@ ASSETS = {
     "/dashboard.js": (HERE / "dashboard.js", "text/javascript"),
     "/jsroot-7.10.1.js": (BUNDLE, "text/javascript"),
 }
+
+
+def sensor_bounds(root):
+    """Project the active tile corners onto Monitoring X and Y in mm."""
+    path = root / "geometry.json"
+    try:
+        geometry = Geometry(load_config(path)) if path.is_file() and not path.is_symlink() else Geometry()
+    except ValueError as error:
+        # Archived runs may only have a mapping or use an older geometry schema.
+        print(f"Using development sensor bounds for {path}: {error}", file=sys.stderr)
+        geometry = Geometry()
+    width, height, _ = geometry.tile_size_mm
+    bounds = []
+    for layer in range(LAYERS):
+        tiles = [geometry.tile_pose(layer, i) for i in range(TILES)]
+        corners = [tile.apply((sx * width / 2, sy * height / 2, 0))
+                   for tile in tiles for sx, sy in product((-1, 1), repeat=2)]
+        _, x, y = zip(*corners)
+        bounds.append([[min(x), max(x)], [min(y), max(y)]])
+    return bounds
 
 
 def run_planes(root):
@@ -103,7 +125,8 @@ def queue_mask(directory, command):
 
 
 class Handler(BaseHTTPRequestHandler):
-    def __init__(self, *args, directory, runs=(), windows=None, planes=None, **kwargs):
+    def __init__(self, *args, directory, runs=(), windows=None, planes=None, bounds=None, **kwargs):
+        self.bounds = bounds
         self.planes = planes
         self.windows = windows
         self.runs = runs
@@ -156,7 +179,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         route = self.path.partition("?")[0]
         if route == "/planes.js":
-            payload = ("const daqPlanes = " + json.dumps(self.planes) + ";").encode()
+            payload = (f"const daqPlanes = {json.dumps(self.planes)};\n"
+                       f"const sensorBounds = {json.dumps(self.bounds)};").encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/javascript")
             self.send_header("Content-Length", str(len(payload)))
@@ -241,7 +265,8 @@ def main():
         mapping = args.window_log.parent / 'daq_planes.json'
         if mapping.exists() and plane_order(json.loads(mapping.read_text())['daq_planes']) != planes:
             parser.error("Window log and snapshots have different DAQ mappings")
-    handler = partial(Handler, planes=planes, windows=WindowMonitor(args.window_log), directory=args.snapshots.resolve(),
+    handler = partial(Handler, planes=planes, bounds=sensor_bounds(args.snapshots.resolve().parent),
+                      windows=WindowMonitor(args.window_log), directory=args.snapshots.resolve(),
                       runs=[p.resolve() for p in args.alignment_run])
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as http:
         print(f"http://127.0.0.1:{http.server_port}/", flush=True)

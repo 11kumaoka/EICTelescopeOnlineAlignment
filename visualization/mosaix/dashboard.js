@@ -12,6 +12,7 @@ const plots = $('#plots');
 const notice = $('#notice');
 const dialog = $('dialog');
 const views = {
+  hits: () => layers.map(i => ({name: `hit_xy_l${i}`, title: layerLabel(i, true), layer: i, option: 'COLZ'})),
   correlations: (ref, tag = '', adjacent = false) => ['x', 'y'].flatMap(axis =>
     layers.filter(i => adjacent ? i > 0 : i !== ref).map(i => {
       const left = adjacent ? i - 1 : ref;
@@ -22,7 +23,6 @@ const views = {
     name: `delta_${kind}_ref${ref}_l${i}`, title: `${layerLabel(i)} − ${layerLabel(ref)}`, layer: i,
     option: kind === 'time' ? 'COLZ' : 'HIST'
   }))),
-  hits: () => layers.map(i => ({name: `hit_xy_l${i}`, title: layerLabel(i, true), layer: i, option: 'COLZ'})),
   quality: (hasSelection, hasMaskCounts) => [
     {name: 'timeframes', title: 'Timeframe counts', option: 'HIST TEXT0'},
     ...(hasSelection ? [{name: 'raw_hits_per_tf', title: 'Raw hits per TF · All timeframes', option: 'HIST'}] : []),
@@ -55,6 +55,44 @@ function mapRange(meta, action) {
       meta.snapshot_id < start.snapshot_id || meta.timeframes < start.timeframes ||
       meta.captured_unix_ms < start.captured_unix_ms) return;
   return baseline;
+}
+
+function mapZoom(hist, spec) {
+  const axis = spec.axis === 'x' ? 0 : 1;
+  const sensor = spec.axis
+    ? [sensorBounds[spec.left][axis], sensorBounds[spec.layer][axis]]
+    : sensorBounds[spec.layer];
+  let bounds = sensor;
+  const nx = hist.fXaxis.fNbins, ny = hist.fYaxis.fNbins;
+  // Use bin edges so the outermost occupied bins are fully visible.
+  // ROOT stores X fastest, with underflow and overflow on both axes.
+  if (hist.fEntries) {
+    let left = nx, right = 0, bottom = ny, top = 0;
+    for (let j = 0; j < ny; ++j) {
+      const start = (j + 1) * (nx + 2) + 1;
+      for (let i = 0; i < nx; ++i) {
+        if (!hist.fArray[start + i]) continue;
+        left = Math.min(left, i);
+        right = Math.max(right, i + 1);
+        bottom = Math.min(bottom, j);
+        top = Math.max(top, j + 1);
+      }
+    }
+    function edges(axis, first, last) {
+      const step = (axis.fXmax - axis.fXmin) / axis.fNbins;
+      return [axis.fXmin + first * step, axis.fXmin + last * step];
+    }
+    if (left < right) {
+      bounds = [edges(hist.fXaxis, left, right), edges(hist.fYaxis, bottom, top)];
+      if ($('#map-fit').value === 'sensor') {
+        bounds = bounds.map(([lo, hi], i) => [Math.min(lo, sensor[i][0]), Math.max(hi, sensor[i][1])]);
+      }
+    }
+  }
+  return bounds.flatMap(([lo, hi]) => {
+    const margin = (hi - lo) * .02;
+    return [lo - margin, hi + margin];
+  });
 }
 
 function subtractMap(hist, range, reset) {
@@ -475,6 +513,7 @@ async function load(action, retry = true) {
           grid.append(card);
           continue;
         }
+        if (view === 'hits' || view === 'correlations') spec.zoom = mapZoom(hist, spec);
         if (spec.points) {
           hist.fMarkerStyle = 20;
           hist.fMarkerSize = spec.points > 200 ? .35 : .7;
@@ -578,7 +617,7 @@ function dispose(container) {
   container.remove();
 }
 
-function draw(node, hist, spec) {
+async function draw(node, hist, spec) {
   JSROOT.settings.ToolBar = node.id === 'detail' ? 'popup' : false;
   const quality = ['layer_quality', 'timeframes', 'pixel_mask_counts'].includes(spec.name);
   Object.assign(JSROOT.gStyle, {
@@ -620,7 +659,8 @@ function draw(node, hist, spec) {
     hist.fFillColor = 38;
     hist.fFillStyle = 1001;
   }
-  return JSROOT.draw(node, hist, spec.points ? spec.option : spec.option + ' NOSTAT');
+  const painter = await JSROOT.draw(node, hist, spec.points ? spec.option : spec.option + ' NOSTAT');
+  if (spec.zoom) await painter.getFramePainter().zoom(...spec.zoom);
 }
 
 async function expand(hist, spec, meta) {
@@ -641,7 +681,7 @@ async function refresh(action) {
   if (busy || dialog.open) return;
   busy = true;
   clearTimeout(timer);
-  $('#refresh').disabled = true;
+  $('#refresh').disabled = $('#map-fit').disabled = true;
   $('#reset-maps').disabled = $('#cumulative').disabled = true;
   try {
     current = await load(action);
@@ -657,7 +697,7 @@ async function refresh(action) {
       (current ? ' · Showing snapshot #' + current.snapshot_id : '');
   } finally {
     busy = false;
-    $('#refresh').disabled = false;
+    $('#refresh').disabled = $('#map-fit').disabled = false;
     $('#reset-maps').disabled = !current;
     $('#cumulative').disabled = false;
     schedule();
@@ -667,6 +707,7 @@ async function refresh(action) {
 $('#close').onclick = () => dialog.close();
 dialog.onclose = () => { JSROOT.cleanup($('#detail')); schedule(); };
 $('#interval').onchange = schedule;
+$('#map-fit').onchange = () => refresh('fit');
 function selectRadius() {
   const mode = $('#pair-control').hidden ? 'reference' : $('#pairs').value;
   plots.querySelectorAll('#active [data-pairs]').forEach(sheet => {

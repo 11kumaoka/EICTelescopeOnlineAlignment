@@ -362,10 +362,16 @@ uploads or remote resources are enabled.
 
 ### Using the dashboard
 
-- **Correlations** opens first. The top row compares X and the bottom
+- **Hit maps** opens first and shows the six X–Y maps. Total hits sums their entries.
+  **Map range → Fit data** frames each hit map and correlation using the outer
+  edges of its occupied bins. **Full sensor** also includes the active tile
+  envelope from the run geometry (development geometry for missing or unsupported configurations). Empty plots
+  use the sensor envelope. Each axis has 2% padding at both ends within the
+  stored histogram range. Expanded views use the same zoom. ROOT binning and
+  counts are unchanged.
+- **Correlations** compares layer pairs. The top row compares X and the bottom
   row compares Y. The horizontal axis uses the reference layer specified
   in the snapshot. The vertical axis uses each other layer in turn.
-- **Hit maps** shows the six X–Y maps. Total hits sums their entries.
 - **Data quality** shows timeframe counts, raw hits per TF and layer quality. Header timeframes
   come from `latest.json`. The histogram entries include quality categories.
   The **Hot channel candidates** table ranks logical pixels by the fraction of
