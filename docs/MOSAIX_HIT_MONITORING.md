@@ -367,6 +367,18 @@ uploads or remote resources are enabled.
 - **Hit maps** shows the six X–Y maps. Total hits sums their entries.
 - **Data quality** shows timeframe counts, raw hits per TF and layer quality. Header timeframes
   come from `latest.json`. The histogram entries include quality categories.
+  The **Hot channel candidates** table ranks logical pixels by the fraction of
+  accepted TFs containing the pixel, then by raw hits. Repeated hits within
+  one TF count once toward occupancy. The denominator includes empty accepted
+  TFs. Rejected bursts are excluded. Counts accumulate before pixel masking
+  and clustering, so masked channels remain visible.
+  Each layer contributes up to 50 pixels observed in at least three TFs.
+  The initial occupancy filter is 1%. Select Any to see all retained rows,
+  choose a layer or hide masked pixels. Filters apply after ranking.
+  Candidates are diagnostic only. A concentrated beam can also produce high
+  occupancy. No mask is applied automatically. The ranking is stored under
+  `hot_channels` in snapshot metadata and as a JSON TObjString in the final
+  monitoring ROOT file. Older snapshots omit the table.
 - Use the top-right icon on a plot for a larger JSROOT view. Drag to zoom
   and use the context menu for details. The dialog holds the current
   snapshot until closed. Pause polling to inspect plots across tabs.

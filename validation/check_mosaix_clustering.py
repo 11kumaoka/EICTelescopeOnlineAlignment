@@ -259,6 +259,10 @@ def check_mask(build, root, provider, enabled):
             pass
         quality = final.Get('timeframes')
         require([quality.GetBinContent(i) for i in (1, 5, 6)] == [5, 4, 1], 'Burst cut changed')
+        candidates = meta['hot_channels']
+        require(candidates == json.loads(str(final.Get('hot_channels').GetString())), candidates)
+        require(candidates['accepted'] == 4 and candidates['channels'] == [
+            dict(layer=0, tile=0, column=121, row=30, hits=6, frames=3, masked=True)], candidates)
         counts = final.Get('pixel_mask_counts')
         for x in range(1, 8):
             before = (18 if x == 1 else 8) + 2 * enabled if x <= 2 else 2

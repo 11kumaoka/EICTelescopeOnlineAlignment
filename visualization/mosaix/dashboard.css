@@ -205,3 +205,25 @@ nav [hidden],.sheet[hidden] {display:none}
 .chi2-history .track-note {grid-column:1/-1}
 .chi2-history .version-chart svg {max-height:265px}
 @media(max-width:820px){.chi2-history {grid-template-columns:1fr}}
+
+#hot-channels {display:none;background:white;border:1px solid var(--border);border-radius:9px;margin-bottom:14px}
+#plots[data-view=quality] #hot-channels:not([hidden]) {display:block}
+.hot-head {display:flex;flex-wrap:wrap;align-items:center;gap:14px;padding:12px 16px 0}
+.hot-head strong {font-size:16px}
+#hot-count {color:var(--teal);margin-right:auto;font-weight:600}
+.hot-head label,#hot-rule {color:var(--muted);font-size:13px}
+.hot-head select,.hot-head select:hover {color:inherit;background:white;border-color:#b2c4d4;height:31px}
+.hot-head input {accent-color:var(--teal)}
+#hot-rule {margin:9px 16px 13px}
+.hot-scroll {overflow:auto;max-height:320px;border-radius:0 0 9px 9px}
+#hot-channels table {width:100%;border-spacing:0;white-space:nowrap;font-variant-numeric:tabular-nums}
+#hot-channels th,#hot-channels td {text-align:right;padding:9px 16px;border-top:1px solid #edf1f6}
+#hot-channels th {position:sticky;top:0;background:#eaf1f7;color:var(--muted);font-size:12px}
+#hot-channels :is(th,td):first-child {text-align:left}
+#hot-channels :is(th,td):last-child {text-align:center}
+#hot-channels tr:hover {background:#f4fafb}
+#hot-channels td[colspan] {color:var(--muted);padding:20px}
+.hot-bar {display:inline-block;width:74px;height:7px;margin-right:12px;border-radius:5px;background:linear-gradient(to right,var(--teal) var(--fill),#e5edef var(--fill))}
+#hot-channels .masked,#hot-channels .unmasked {padding:3px 8px;border-radius:5px;font-size:12px;font-weight:600}
+#hot-channels .masked {background:#eaf1f7;color:#506377}
+#hot-channels .unmasked {background:#fff1d9;color:#874908}

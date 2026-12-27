@@ -84,6 +84,57 @@ function element(tag, text, cls) {
   return node;
 }
 
+const hotLayer = $('#hot-layer');
+for (const layer of layers) hotLayer.add(new Option(layerLabel(layer), layer));
+
+function showHotChannels(data) {
+  const panel = $('#hot-channels');
+  panel.hidden = !data;
+  if (!data) return;
+  const threshold = Number($('#hot-min').value);
+  const hideMasked = $('#hot-hide').checked;
+  const rows = data.channels.filter(c =>
+    (!hotLayer.value || c.layer === Number(hotLayer.value)) && !(hideMasked && c.masked)
+    && 100 * c.frames >= threshold * data.accepted);
+  rows.sort((a, b) => b.frames - a.frames || b.hits - a.hits || a.layer - b.layer ||
+    a.tile - b.tile || a.column - b.column || a.row - b.row);
+  $('#hot-count').textContent = format(rows.length) + ' shown';
+  $('#hot-rule').textContent = 'Hits in ≥ ' + data.min_frames + ' distinct TFs · ' +
+    format(data.accepted) + ' accepted TFs · Before masking and clustering · Top ' +
+    data.limit_per_layer + ' per layer by TF occupancy';
+  const body = panel.querySelector('tbody');
+  const scroll = panel.querySelector('.hot-scroll');
+  const offset = scroll.scrollTop;
+  body.replaceChildren();
+  if (!rows.length) {
+    const message = data.accepted < data.min_frames
+      ? 'Waiting for ' + data.min_frames + ' accepted TFs' : 'No candidates match these filters';
+    const cell = element('td', message);
+    cell.colSpan = 8;
+    body.insertRow().append(cell);
+  }
+  for (const c of rows) {
+    const row = body.insertRow();
+    for (const value of [layerLabel(c.layer), c.tile, c.column, c.row, format(c.hits), format(c.frames)])
+      row.append(element('td', value));
+    const pct = 100 * c.frames / data.accepted;
+    const occupancy = element('td', pct < .01 ? '<0.01%' : pct.toFixed(2) + '%');
+    const bar = element('span', undefined, 'hot-bar');
+    bar.style.setProperty('--fill', pct + '%');
+    occupancy.prepend(bar);
+    const status = element('td');
+    status.append(element('span', c.masked ? 'Masked' : 'Unmasked', c.masked ? 'masked' : 'unmasked'));
+    row.append(occupancy, status);
+  }
+  scroll.scrollTop = offset;
+}
+for (const control of [hotLayer, $('#hot-min'), $('#hot-hide')]) {
+  control.onchange = () => {
+    $('#hot-channels .hot-scroll').scrollTop = 0;
+    showHotChannels(current?.hot_channels);
+  };
+}
+
 function summary(meta) {
   const dl = element('dl');
   function item(label, value) {
@@ -482,6 +533,7 @@ async function refresh(action) {
   $('#reset-maps').disabled = $('#cumulative').disabled = true;
   try {
     current = await load(action);
+    showHotChannels(current?.hot_channels);
     await updateSubTF(current);
     notice.hidden = !!current;
     notice.className = '';

@@ -107,7 +107,7 @@ def read_root(root, reference, hit_counts, correlation_counts, *, windows=False)
              for prefix in ("delta_window", "delta_time", *(f"corr_{a}_w{r}" for a in "xy" for r in range(3)))} if windows else set()
     tags = ("", "_w0", "_w1", "_w2") if windows else ("",)
     extra.update(f"corr_{a}{tag}_adj{i}_l{i+1}" for a in "xy" for tag in tags for i in range(5))
-    if {key.GetName() for key in source.GetListOfKeys()} != expected.keys() | extra | {"timeframes", "layer_quality", "raw_hits_per_tf", "pixel_mask_counts"}:
+    if {key.GetName() for key in source.GetListOfKeys()} != expected.keys() | extra | {"timeframes", "layer_quality", "raw_hits_per_tf", "pixel_mask_counts", "hot_channels"}:
         raise ValueError("Unexpected ROOT histogram inventory")
     for name, count in expected.items():
         hist = source.Get(name)
@@ -137,6 +137,13 @@ def verify_board(source, geometry, output):
 def compare_bins(one, four):
     for key in one.GetListOfKeys():
         a, b = one.Get(key.GetName()), four.Get(key.GetName())
+        if key.GetName() == "hot_channels":
+            expected = json.loads(str(a.GetString()))
+            actual = (json.loads(str(b.GetString())) if b else
+                      json.loads(str(four.Get("snapshot_metadata").GetString()))["hot_channels"])
+            if expected != actual:
+                raise ValueError("Hot channel counts differ")
+            continue
         if a.GetEntries() != b.GetEntries() or any(
             a.GetBinContent(i) != b.GetBinContent(i) for i in range(a.GetNcells())
         ):
