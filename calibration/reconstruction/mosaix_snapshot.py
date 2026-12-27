@@ -14,6 +14,13 @@ def compare_snapshot(final, snap, meta):
         expected += 1
         if meta["entries"]["raw_hits_per_tf"] != meta["timeframes"]:
             raise ValueError("Invalid raw hit distribution count")
+    names = [f"raw_hits_per_tf_l{i}" for i in range(6)]
+    if any(name in meta["entries"] for name in names):
+        expected += len(names)
+        mask = meta.get("active_layer_mask", 63)
+        for i, name in enumerate(names):
+            if meta["entries"].get(name) != (meta["timeframes"] if mask & (1 << i) else 0):
+                raise ValueError(f"Invalid layer raw hit distribution count: {name}")
     if "pixel_mask_counts" in meta["entries"]:
         expected += 1
     if "mean_tracks_window" in meta:

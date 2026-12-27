@@ -41,7 +41,8 @@ async function verify(page, directory, name) {
   assert.deepEqual(fields, measured ? ['13','0','N/A','0','0'] :
     ['192','168',expected.track_chi2_ndf[0],'917','917']);
   const extra = meta.mean_tracks_window ? 3 : 0;
-  assert.equal(await page.locator('#active article').count(), Object.keys(meta.entries).length + (extra ? 2 : 0));
+  const hidden = ['layer_quality', 'raw_hits_per_tf'].filter(k => k in meta.entries);
+  assert.equal(await page.locator('#active article').count(), Object.keys(meta.entries).length - hidden.length + (extra ? 2 : 0));
   if (extra) {
     for (const key of ['tracks_per_timeframe', 'mean_tracks_per_timeframe']) {
       const card = page.locator('#active [data-hist="' + key + '"]');
@@ -51,7 +52,16 @@ async function verify(page, directory, name) {
   }
   assert.equal(await page.locator('#active .tracks article').count(), 17 + extra);
   for (const [key, count] of Object.entries(meta.entries)) {
+    if (hidden.includes(key)) continue;
     const card = page.locator('#active [data-hist="' + key + '"]');
+    if (key === 'timeframes') {
+      assert.equal(await card.locator('.tf-quality-count strong').first().textContent(), meta.timeframes.toLocaleString('en-US'));
+      continue;
+    }
+    if (key === 'pixel_mask_counts') {
+      assert.match(await card.locator('.count').textContent(), /before · .* masked · .* after/);
+      continue;
+    }
     const label = await card.locator('.count').textContent();
     if (measured && /_l[35]$/.test(key)) {
       assert.equal(label, 'Inactive');

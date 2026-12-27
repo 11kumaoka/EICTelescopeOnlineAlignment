@@ -84,7 +84,12 @@ Tracking 対象外の層も含む全読み出し層の合計が 1000 なら採�
 親 TF の ID と Raw Hit は保持し、Hit Map と Correlation には含めない。
 
 Data quality の `timeframes` で total、accepted、rejected を確認できる。
-`raw_hits_per_tf` は空 TF と除外 TF も含む全 TF の分布。選別結果は JANA 内部で共有し、
+`raw_hits_per_tf_l0`〜`raw_hits_per_tf_l5` は各有効 Layer の空 TF と除外 TF も含む全 TF の分布（Log X / Log Y）。
+0 Hit の TF 数は各プロットの見出しで別に表示する。旧 ROOT の合計分布と quality 診断は互換性維持のため保存するが画面には表示しない。
+Rejected TF の詳細は `eicrecon.log` の `MosaixRejectedTF` 行（JSON）に出力する。
+例: `grep 'MosaixRejectedTF ' eicrecon.log`。
+処理時刻と取得時の時間基準を区別し、観測された Window ID と時刻を Layer ごとに記録する。
+選別結果は JANA 内部で共有し、
 PODIO の出力スキーマは変わらない。
 `verification.json` の `tf_audit.accepted` は受信側が受理した TF 数であり、選別で除外した TF も含む。
 空 TF など、選別を通過しても Physics Event を生成しない TF があるため、

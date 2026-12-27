@@ -24,8 +24,8 @@ const updateSubTF = (() => {
     for (let v = lo; v <= hi; v += step) result.push(v);
     return result;
   };
-  function chart(data, active, history) {
-    const title = history ? 'Window Count History' : 'Window Count Distribution';
+  function chart(data, active) {
+    const title = 'Window Count Distribution';
     const card = dom('article', '');
     card.append(dom('h3', title));
     const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
@@ -35,7 +35,7 @@ const updateSubTF = (() => {
     card.append(svg);
     let lo = Infinity, hi = -Infinity, max = 1;
     const lines = active.map(i => {
-      const points = history ? data.history.map(([tf, v]) => [tf, v[i]]) : data.distribution[i];
+      const points = data.distribution[i];
       for (const [x,y] of points) {
         lo = Math.min(lo, x); hi = Math.max(hi, x);
         if (y !== null) max = Math.max(max, y);
@@ -53,27 +53,18 @@ const updateSubTF = (() => {
       shape(svg,'text',{x:61,y:Y(v)+4,'text-anchor':'end'},v);
     }
     for (const v of ticks(lo,hi)) shape(svg,'text',{x:X(v),y:264},v);
-    shape(svg,'text',{x:345,y:290,class:'caption'},history?'Timeframe ID':'Number of Windows per Sub-Timeframe');
-    shape(svg,'text',{transform:'translate(16 135) rotate(-90)',class:'caption'},history?'Number of Windows':'Number of Timeframes');
+    shape(svg,'text',{x:345,y:290,class:'caption'},'Number of Windows per Sub-Timeframe');
+    shape(svg,'text',{transform:'translate(16 135) rotate(-90)',class:'caption'},'Number of Timeframes');
     const visible = lines.filter(line=>!hidden.has(line.i));
     for (const {i,points} of visible) {
       const g = shape(svg,'g',{'data-layer':i,stroke:colors[i],fill:'none'});
-      let path = '', start = true;
-      for (const [x,y] of points) {
-        if (y === null) { start = true; continue; }
-        if (history) {
-          path += (start?'M':'L') + X(x) + ',' + Y(y);
-          start = false;
-        } else {
-          path += 'M'+X(x)+','+Y(0)+'V'+Y(y);
-        }
-      }
+      let path = '';
+      for (const [x,y] of points) if (y !== null)
+        path += 'M'+X(x)+','+Y(0)+'V'+Y(y);
       // Nested strokes keep identical layer counts visible. No numeric jitter.
-      shape(g,'path',{d:path,'stroke-width':1.8+(5-i)*(history?.95:2.15),opacity:.88});
-      if (!history || points.length < 60) {
-        for (const [x,y] of points) if (y !== null)
-          shape(g,'circle',{cx:X(x),cy:Y(y),r:2+(5-i)*.9,fill:colors[i]});
-      }
+      shape(g,'path',{d:path,'stroke-width':1.8+(5-i)*2.15,opacity:.88});
+      for (const [x,y] of points) if (y !== null)
+        shape(g,'circle',{cx:X(x),cy:Y(y),r:2+(5-i)*.9,fill:colors[i]});
     }
     const readout = dom('p','');
     card.append(readout);
@@ -82,7 +73,7 @@ const updateSubTF = (() => {
         const point = points.find(p=>p[0] === x);
         return layerLabel(i)+' '+(point ? point[1] ?? 'Unknown' : data.distribution[i].length ? 0 : 'Unknown');
       });
-      readout.textContent = (history?'TF ':'Windows ')+x+'   ·   '+values.join('   /   ');
+      readout.textContent = 'Windows '+x+'   ·   '+values.join('   /   ');
     }
     show(hi);
     svg.onpointermove = event => {
@@ -99,7 +90,7 @@ const updateSubTF = (() => {
     head.className = 'subtf-head';
     head.append(dom('h2','Integration windows'));
     head.append(dom('span',data ? 'TF Builder · '+data.mode+' · '+data.timeframes.toLocaleString('en-US')+
-      ' TF · History: last '+data.history.length : 'Unknown · No matching TF Builder window log'));
+      ' TF' : 'Unknown · No matching TF Builder window log'));
     const legend = dom('div','');
     legend.className = 'subtf-legend';
     for (const [i,color] of colors.entries()) {
@@ -118,8 +109,8 @@ const updateSubTF = (() => {
       legend.append(button);
     }
     panel.replaceChildren(head,legend);
-    if (data) panel.append(chart(data,active,false),chart(data,active,true));
-    else for (const name of ['Window Count Distribution','Window Count History']) {
+    if (data) panel.append(chart(data,active));
+    else for (const name of ['Window Count Distribution']) {
       const card = dom('article','');
       card.append(dom('h3',name),dom('p','Unknown'));
       panel.append(card);

@@ -132,7 +132,22 @@ Nominal inputs add 40 plots to the original 18 (35 with tracks).
   maps and correlations before clustering. The default of 0 accepts all.
   `layer_quality` distinguishes no raw hits
   from reported layer coverage issues, and counts late, incomplete-window
-  and unknown-time hits. Categories can overlap.
+  and unknown-time hits. Categories can overlap. These legacy diagnostics remain
+  in ROOT for compatibility but are not displayed in Data Quality: zero suppression
+  means no raw hits is not evidence of missing data.
+- Data Quality displays numeric Total/Empty/Accepted/Rejected counts and
+  `raw_hits_per_tf_l0` through `raw_hits_per_tf_l5` for active layers. Every
+  parent contributes, including rejected and zero-hit TFs. Each plot uses Log X
+  and Log Y; zero-hit TFs are counted separately (ROOT underflow). Positive
+  bins are integer-width through 128 hits and progressively wider thereafter;
+  Y is the number of TFs per bin, not a density. Inactive layers have no entries.
+  Window Count Distribution remains; Window Count History is hidden.
+- Each rejected parent emits one `MosaixRejectedTF` JSON line to the EICrecon
+  log, containing run/TF IDs, UTC processing Unix milliseconds, selection reason,
+  total and per-layer raw hits, time basis and distinct observed window IDs and
+  rational acquisition times. Absolute IDs are included only when actually
+  available; MXTF acquisition offsets are logged when known. Board-tick input
+  reports its actual tick intervals rather than invented window IDs.
 
 ROOT histograms are detached from ROOT directories and filled under a
 processor mutex. On normal shutdown they are written to a new

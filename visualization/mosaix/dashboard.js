@@ -23,10 +23,12 @@ const views = {
     option: kind === 'time' ? 'COLZ' : 'HIST'
   }))),
   hits: () => layers.map(i => ({name: `hit_xy_l${i}`, title: layerLabel(i, true), layer: i, option: 'COLZ'})),
-  quality: (hasSelection, hasMaskCounts) => [
-    {name: 'timeframes', title: 'Timeframe counts', option: 'HIST TEXT0'},
-    ...(hasSelection ? [{name: 'raw_hits_per_tf', title: 'Raw hits per TF · All timeframes', option: 'HIST'}] : []),
-    {name: 'layer_quality', title: 'Layer quality', option: 'COLZ TEXT'},
+  quality: (hasLayerRawHits, hasMaskCounts) => [
+    {name: 'timeframes', title: 'Timeframe counts'},
+    ...(hasLayerRawHits ? layers.map(layer => ({
+      name: `raw_hits_per_tf_l${layer}`, title: `Raw hits per TF · ${layerLabel(layer, true)}`,
+      layer, rawDistribution: true, option: 'HIST LOGX LOGY'
+    })) : []),
     ...(hasMaskCounts ? [{name: 'pixel_mask_counts', title: 'Pixel mask · Accepted TFs', option: 'COLZ TEXT'}] : [])
   ],
   tracks: () => [
@@ -235,9 +237,15 @@ async function load(action, retry = true) {
     const hasSelection = Object.hasOwn(meta.entries, 'raw_hits_per_tf');
     if (hasSelection && meta.entries.raw_hits_per_tf !== meta.timeframes)
       throw new Error('Incomplete raw hit distribution');
+    const layerRawNames = layers.map(i => 'raw_hits_per_tf_l' + i);
+    const hasLayerRawHits = layerRawNames.some(name => Object.hasOwn(meta.entries, name));
+    const activeMask = meta.active_layer_mask ?? 63;
+    if (hasLayerRawHits && layerRawNames.some((name, i) =>
+      meta.entries[name] !== ((activeMask & (1 << i)) ? meta.timeframes : 0)))
+      throw new Error('Inconsistent per-layer raw hit distribution');
     const timeframePlots = Object.hasOwn(meta, 'mean_tracks_window');
     const expected = (enabled ? (timeframePlots ? 36 : 35) : 18) + Number(hasSelection) + Number(hasMaskCounts)
-      + (hasWindows ? 40 : 0) + (adjacent ? (hasWindows ? 40 : 10) : 0);
+      + (hasLayerRawHits ? layers.length : 0) + (hasWindows ? 40 : 0) + (adjacent ? (hasWindows ? 40 : 10) : 0);
     if (Object.keys(meta.entries).length !== expected)
       throw new Error('Incomplete histogram set');
     const sheets = [];
@@ -252,7 +260,7 @@ async function load(action, retry = true) {
           }
         }
       } else if (view === 'quality') {
-        sheets.push([view, makeSpecs(hasSelection, hasMaskCounts)]);
+        sheets.push([view, makeSpecs(hasLayerRawHits, hasMaskCounts)]);
       } else sheets.push([view, makeSpecs(meta.reference_layer)]);
     }
     for (const [view, specs, radius, pairs] of sheets) {
@@ -343,15 +351,53 @@ async function load(action, retry = true) {
           spec.title = 'Pixel mask · Accepted TFs';
           spec.count = format(before) + ' before · ' + format(removed) + ' masked · ' + format(after) + ' after';
         }
-        if (spec.name === 'timeframes' && hasSelection) {
-          const total = hist.fArray[1], accepted = hist.fArray[5], rejected = hist.fArray[6];
-          if (total !== meta.timeframes || accepted + rejected !== total)
-            throw new Error('Inconsistent timeframe selection counts');
-          spec.title = 'Total ' + format(total) + ' · Accepted ' + format(accepted) + ' · Rejected ' + format(rejected);
+        if (spec.name === 'timeframes') {
+          const total = hist.fArray[1], empty = hist.fArray[2];
+          const values = [['Total', total], ['Empty', empty]];
+          if (total !== meta.timeframes || empty > total)
+            throw new Error('Inconsistent timeframe counts');
+          if (hasSelection) {
+            const accepted = hist.fArray[5], rejected = hist.fArray[6];
+            if (accepted + rejected !== total)
+              throw new Error('Inconsistent timeframe selection counts');
+            values.push(['Accepted', accepted], ['Rejected', rejected]);
+          }
+          head.append(element('strong', spec.title));
+          const numbers = element('div', undefined, 'tf-quality-counts');
+          for (const [label, value] of values) {
+            const cell = element('div', undefined, 'tf-quality-count');
+            cell.append(element('span', label), element('strong', format(value)));
+            numbers.append(cell);
+          }
+          card.classList.add('tf-quality-summary');
+          card.append(head, numbers);
+          if (!hasLayerRawHits)
+            card.append(element('p', 'Per-layer raw hit distributions require new monitoring snapshots.', 'scale'));
+          grid.append(card);
+          continue;
         }
-        if (spec.name === 'layer_quality' && mask !== 63)
-          head.append(element('span', 'Inactive: ' + layers.filter(i => !(mask & (1 << i)))
-            .map(i => layerLabel(i)).join(', '), 'disabled-layers'));
+        if (spec.rawDistribution) {
+          const zero = hist.fArray[0];
+          const positive = hist.fArray.slice(1, -1);
+          const overflow = hist.fArray[hist.fArray.length - 1];
+          if (zero + positive.reduce((a,b) => a+b, 0) + overflow !== hist.fEntries || overflow)
+            throw new Error('Inconsistent raw hit histogram bins: ' + spec.name);
+          spec.count = format(hist.fEntries) + ' TF · ' + format(zero) + ' with 0 hits';
+          // Only positive x values are plottable on log X. Limit display to
+          // occupied positive bins, keeping an explicit frame for all-zero data.
+          const bins = hist.fXaxis.fNbins;
+          let last = bins;
+          while (last > 1 && hist.fArray[last] === 0) --last;
+          // ROOT TAxis range is inclusive and bit 11 enables the zoom.
+          hist.fXaxis.fFirst = 1;
+          hist.fXaxis.fLast = Math.min(bins, Math.max(8, last + 1));
+          hist.fXaxis.fBits |= (1 << 11);
+          hist.fMinimum = .5;
+          hist.fMaximum = Math.max(2, ...positive) * 1.3;
+          hist.fFillColor = 38;
+          hist.fFillStyle = 1001;
+          card.append(element('div', 'All timeframes · Log X / Log Y · 0 hits counted separately', 'scale'));
+        }
         const detail = element('button');
         detail.setAttribute('aria-label', 'Expand ' + spec.name);
         detail.innerHTML = '<svg><use href="#expand"/></svg>';
@@ -417,10 +463,10 @@ function dispose(container) {
 
 function draw(node, hist, spec) {
   JSROOT.settings.ToolBar = node.id === 'detail' ? 'popup' : false;
-  const quality = ['layer_quality', 'timeframes', 'pixel_mask_counts'].includes(spec.name);
+  const quality = spec.name === 'pixel_mask_counts';
   Object.assign(JSROOT.gStyle, {
     fOptTitle: 0, fOptStat: 0, fPadTopMargin: quality ? .10 : .06, fPadBottomMargin: quality ? .14 : .17,
-    fPadLeftMargin: spec.name === 'layer_quality' ? .32 : .17, fPadRightMargin: .16
+    fPadLeftMargin: .17, fPadRightMargin: .16
   });
   if (spec.points) {
     // Give JSROOT an explicit frame, including for a singleton or all-zero run.
@@ -434,7 +480,7 @@ function draw(node, hist, spec) {
     frame.fMaximum = Math.max(1, hist.fY.reduce((a, b) => Math.max(a, b), 0) * 1.1);
     frame.fMinimum = -.04 * frame.fMaximum;
   }
-  const compactTrack = (spec.points || spec.option === 'HIST') && node.id !== 'detail';
+  const compactTrack = (spec.points || spec.option === 'HIST' || spec.rawDistribution) && node.id !== 'detail';
   if (compactTrack) Object.assign(JSROOT.gStyle, {
     fPadBottomMargin: .24, fPadLeftMargin: .19, fPadRightMargin: .07
   });
@@ -448,14 +494,6 @@ function draw(node, hist, spec) {
         : (axis === frame.fYaxis ? 2.3 : 1.65);
       axis.fNdivisions = 505;
     }
-  } else if (spec.name === 'layer_quality') {
-    hist.fYaxis.fTitle = '';
-    hist.fXaxis.fTitleOffset = 1.55;
-  }
-  if (spec.name === 'timeframes') {
-    hist.fMaximum = Math.max(...hist.fArray) * 1.17 || 1;
-    hist.fFillColor = 38;
-    hist.fFillStyle = 1001;
   }
   return JSROOT.draw(node, hist, spec.points ? spec.option : spec.option + ' NOSTAT');
 }

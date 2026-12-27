@@ -26,8 +26,8 @@ async function main() {
         await page.click('[data-tab=quality]');
         await page.waitForSelector('#subtf article');
         const meta = JSON.parse(fs.readFileSync(path.join(root,run,'snapshots/latest.json')));
-        assert.equal(await page.locator('#active .quality article').count(),2 + ['raw_hits_per_tf','pixel_mask_counts'].filter(k=>k in meta.entries).length);
-        assert.deepEqual(await page.locator('#subtf h3').allTextContents(),['Window Count Distribution','Window Count History']);
+        assert.equal(await page.locator('#active .quality article').count(),1 + Object.keys(meta.entries).filter(k=>k.startsWith('raw_hits_per_tf_l') || k==='pixel_mask_counts').length);
+        assert.deepEqual(await page.locator('#subtf h3').allTextContents(),['Window Count Distribution']);
         const labels = await page.locator('#subtf button').allTextContents();
         if (run==='hit5') assert.equal(labels[5],'L5 · Inactive');
         if (name==='missing' || name==='mismatch') {

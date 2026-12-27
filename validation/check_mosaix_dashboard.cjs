@@ -42,16 +42,28 @@ async function verify(page, meta, screenshot = '') {
     '#' + meta.snapshot_id, meta.timeframes.toLocaleString('en-US'), total.toLocaleString('en-US'),
     'Layer ' + meta.reference_layer]);
   const counts = await page.locator('#active article').evaluateAll(cards =>
-    Object.fromEntries(cards.map(c => [c.dataset.hist,
+    Object.fromEntries(cards.filter(c => c.querySelector('.count') && !c.classList.contains('inactive')).map(c => [c.dataset.hist,
       Number(c.querySelector('.count').textContent.split(' ')[0].replaceAll(',', ''))])));
-  const {pixel_mask_counts, ...entries} = meta.entries;
+  const {pixel_mask_counts, timeframes, layer_quality, raw_hits_per_tf, ...entries} = meta.entries;
+  assert.equal(await page.locator('#active [data-hist=layer_quality]').count(), 0);
+  assert.equal(await page.locator('#active [data-hist=raw_hits_per_tf]').count(), 0);
+  const labels = await page.locator('#active .tf-quality-count span').allTextContents();
+  assert.deepEqual(labels, raw_hits_per_tf === undefined ? ['Total','Empty'] : ['Total','Empty','Accepted','Rejected']);
+  assert.equal(await page.locator('#active .tf-quality-count strong').first().textContent(), meta.timeframes.toLocaleString('en-US'));
+  for (const name of Object.keys(entries))
+    if (name.startsWith('raw_hits_per_tf_l') && !((meta.active_layer_mask ?? 63) & (1 << Number(name.at(-1))))) delete entries[name];
   if (pixel_mask_counts !== undefined) {
     const text = await page.locator('#active [data-hist=pixel_mask_counts] .count').textContent();
     assert.match(text, /before · 0 masked · .* after/);
     delete counts.pixel_mask_counts;
   }
   assert.deepEqual(counts, entries);
-  const quality = Object.hasOwn(counts, 'raw_hits_per_tf') ? 3 : 2;
+  for (const key of Object.keys(entries).filter(k => k.startsWith('raw_hits_per_tf_l'))) {
+    const card = page.locator('#active [data-hist="' + key + '"]');
+    assert.match(await card.locator('.count').textContent(), /TF · [\d,]+ with 0 hits/);
+    assert.match(await card.locator('.scale').textContent(), /Log X \/ Log Y/);
+  }
+  const quality = Object.keys(counts).filter(k => k.startsWith('raw_hits_per_tf_l')).length;
   const adjacent = Object.hasOwn(counts, 'corr_x_adj0_l1');
   const windows = Object.keys(counts).some(k => k.startsWith('delta_window_'));
   assert.equal(Object.keys(counts).length, quality + 16 + (windows ? 40 : 0) + (adjacent ? (windows ? 40 : 10) : 0));
@@ -63,7 +75,7 @@ async function verify(page, meta, screenshot = '') {
       if (!n.querySelector('svg path') || n.clientHeight < 100) throw Error('Missing JSROOT plot');
       return Math.round(n.getBoundingClientRect().top);
     }));
-    assert.equal(new Set(positions).size, view === 'quality' ? Math.ceil(size / 2) : 2);
+    if (view !== 'quality') assert.equal(new Set(positions).size, 2);
     if (screenshot) {
       await page.mouse.move(0, 0);
       await page.screenshot({path: path.join(output, screenshot + '-' + view + '.png')});

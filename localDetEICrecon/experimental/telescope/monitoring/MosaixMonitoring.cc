@@ -29,6 +29,8 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
+#include <syncstream>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -52,6 +54,7 @@ struct Configuration {
   std::string output = "monitoring.root";
   std::string auditPath, acquisitionLog;
   unsigned windowsPerTF = 0;
+  int maxRawHitsPerTF = 0;
   mosaix::monitoring::SnapshotConfig snapshots;
   unsigned reference = 0;
   int xBins = 240, yBins = 240;
@@ -116,6 +119,19 @@ public:
     rawHitsPerTF = histogram<TH1D>("raw_hits_per_tf", "All parent Timeslices;Raw hits per TF;Timeframes",
                                     128, -0.5, 127.5);
     rawHitsPerTF->SetCanExtend(TH1::kXaxis);
+    // Positive x-axis for logarithmic display. Zero hits go to the underflow bin.
+    // Individual integer bins through 128, then progressively wider bins.
+    // Fixed edges keep layer plots and successive snapshots comparable.
+    std::vector<double> rawEdges;
+    for (unsigned n = 0; n <= 128; ++n) rawEdges.push_back(n + .5);
+    for (double edge = 256.5; edge <= std::ldexp(1., 65); edge *= 2.)
+      rawEdges.push_back(edge);
+    for (unsigned layer = 0; layer < layers; ++layer) {
+      const auto name = "raw_hits_per_tf_l" + std::to_string(layer);
+      rawHitsByLayer[layer] = histogram<TH1D>(name.c_str(),
+          "All parent Timeslices;Raw hits per TF (positive);Timeframes per bin",
+          static_cast<int>(rawEdges.size() - 1), rawEdges.data());
+    }
     maskCounts = histogram<TH2D>("pixel_mask_counts", "Raw hits in accepted TFs;Layer;Pixel mask",
                                  layers + 1, 0., layers + 1., 3, 0., 3.);
     maskCounts->GetXaxis()->SetBinLabel(1, "All");
@@ -152,6 +168,8 @@ public:
     auto* params = GetApplication()->GetJParameterManager();
     if (params->Exists("telescope_zmq_source:run_id"))
       cfg.snapshots.runId = params->GetParameterValue<std::string>("telescope_zmq_source:run_id");
+    if (params->Exists("MosaixTimeframeSelection:max_raw_hits_per_tf"))
+      cfg.maxRawHitsPerTF = params->GetParameterValue<int>("MosaixTimeframeSelection:max_raw_hits_per_tf");
     if (statistics)
       sampler = mosaix::monitoring::startStatistics(GetApplication(), cfg.snapshots, data, statistics);
     if (!cfg.snapshots.enabled) return;
@@ -260,6 +278,10 @@ public:
     quality->Fill(0.5);
     quality->Fill(selection->accepted ? 4.5 : 5.5);
     rawHitsPerTF->Fill(selection->nRawHits);
+    for (unsigned layer = 0; layer < layers; ++layer)
+      if (mask & (1u << layer)) rawHitsByLayer[layer]->Fill(before[layer]);
+    if (!selection->accepted)
+      logRejected(*tf, *selection, header.getRunNumber(), before, offset);
     if (selection->accepted) {
       // Count individual readout hits, never clusters or rejected bursts.
       for (unsigned layer = 0; layer < layers; ++layer) {
@@ -339,6 +361,7 @@ private:
     data->visitTracks(visit);
     visit(*quality);
     visit(*rawHitsPerTF);
+    for (const auto& hist : rawHitsByLayer) visit(*hist);
     visit(*layerQuality);
     visit(*maskCounts);
     for (unsigned layer = 0; layer < layers; ++layer) {
@@ -380,6 +403,65 @@ private:
       copy.histograms.push_back(std::move(clone));
     });
     return copy;
+  }
+
+  // Log observed windows only: zero suppression prevents reconstructing
+  // absent windows from hit metadata. Never infer a missing window as an error.
+  void logRejected(const Info& tf,
+                   const eicrecon::telescope::splitting::MosaixTimeframeSelection& selection,
+                   int run, const std::array<std::size_t, layers>& before,
+                   std::optional<std::uint64_t> offset) const {
+    using Json = nlohmann::json;
+    namespace splitting = eicrecon::telescope::splitting;
+    const auto tick = [](const Info::Tick& t) {
+      return Json::array({t.numerator, t.denominator});
+    };
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    const char* basis = tf.timeBasis == Info::TimeBasis::BoardTicks ? "board_ticks" :
+        tf.timeBasis == Info::TimeBasis::DirectNominalWindow ? "direct_nominal_window" : "tf_relative_window";
+    Json row{{"run_id", cfg.snapshots.runId}, {"run_number", run}, {"timeframe_id", tf.index},
+        {"processing_unix_ms", now}, {"reason",
+        selection.reason == splitting::MosaixTimeframeSelection::Reason::MaxRawHitsExceeded ?
+            "MaxRawHitsExceeded" : "Unknown"}, {"raw_hits", selection.nRawHits},
+        {"raw_hits_by_layer", before}, {"max_raw_hits_per_tf", cfg.maxRawHitsPerTF},
+        {"active_layer_mask", tf.activeLayerMask},
+        {"time_basis", basis}, {"acquisition_window_offset", nullptr}};
+    if (offset) row["acquisition_window_offset"] = *offset;
+    if (tf.triggerIds) row["trigger_ids"] = *tf.triggerIds;
+    if (tf.timeBasis == Info::TimeBasis::BoardTicks) {
+      row["tf_start_board_ticks"] = tf.start;
+      row["tf_end_board_ticks"] = tf.end;
+      row["board_hz"] = tf.boardHz;
+    }
+    std::array<std::set<Json>, layers> observed;
+    for (const auto& hit : tf.hits) {
+      Json w;
+      if (hit.nominal) {
+        const auto& n = *hit.nominal;
+        w = {{"relative_window_id", n.relativeWindow},
+             {"absolute_window_id", nullptr},
+             {"start_seconds_rational", tick(n.startSeconds)},
+             {"duration_seconds_rational", tick(n.durationSeconds)}};
+        if (n.absoluteWindow) w["absolute_window_id"] = *n.absoluteWindow;
+        if (tf.timeBasis == Info::TimeBasis::TfRelativeWindow && offset &&
+            n.relativeWindow <= UINT64_MAX - *offset) {
+          const auto id = *offset + n.relativeWindow;
+          w["acquisition_window_id"] = id;
+          if (n.durationSeconds.denominator)
+            w["acquisition_elapsed_seconds"] = double(id) * n.durationSeconds.numerator /
+                n.durationSeconds.denominator;
+        }
+      } else {
+        w = {{"window_id", nullptr}, {"start_board_ticks_rational", tick(hit.start)},
+             {"end_board_ticks_rational", nullptr}};
+        if (hit.end) w["end_board_ticks_rational"] = tick(*hit.end);
+      }
+      observed.at(hit.layer).insert(std::move(w));
+    }
+    row["observed_windows_by_layer"] = observed;
+    // One machine-readable line in the existing EICrecon run log.
+    std::osyncstream(std::cerr) << "MosaixRejectedTF " << row.dump() << std::endl;
   }
 
   struct WindowPlots {
@@ -496,6 +578,7 @@ private:
   Configuration cfg;
   std::shared_ptr<mosaix::monitoring::MonitoringState> data;
   std::unique_ptr<TH1D> quality, rawHitsPerTF;
+  std::array<std::unique_ptr<TH1D>, layers> rawHitsByLayer;
   std::unique_ptr<TH2D> layerQuality, maskCounts;
   std::array<std::unique_ptr<TH2D>, layers> maps;
   std::array<std::unique_ptr<TH2D>, pairSlots> xx, yy;

@@ -193,9 +193,30 @@ def check_selection(build, root, provider, enabled):
         require([mask.GetBinContent(1, y) for y in (1, 2, 3)] == [12, 0, 12], 'Disabled mask')
         require(raw.GetEntries() == raw.Integral() == 5 and raw.GetBinContent(raw.FindBin(1001)) == 1,
                 'Raw hit distribution')
+        for i in range(6):
+            layer = final.Get(f'raw_hits_per_tf_l{i}')
+            # Every active layer contributes once per TF, even when empty/rejected.
+            expected = [sum(hit[0] == i for hit in hits) for hits in cases]
+            require(layer.GetEntries() == len(cases), 'Layer raw hit entries')
+            require(layer.GetBinContent(0) == expected.count(0), 'Zero hit count')
+            for bin_id in range(1, layer.GetNbinsX() + 2):
+                require(layer.GetBinContent(bin_id) ==
+                        sum(layer.FindBin(n) == bin_id for n in expected), 'Layer raw hit bin')
         for name in meta['entries']:
             if name.startswith(('hit_xy_', 'corr_', 'delta_window_')):
                 require(final.Get(name).GetEntries() == 2, name)
+    rejected = [json.loads(line.split('MosaixRejectedTF ', 1)[1])
+                for line in (out / 'eicrecon.log').read_text().splitlines()
+                if 'MosaixRejectedTF ' in line]
+    rejected.sort(key=lambda row: row['timeframe_id'])
+    require([row['timeframe_id'] for row in rejected] == [1, 3], rejected)
+    for row in rejected:
+        hits = cases[row['timeframe_id']]
+        require(row['reason'] == 'MaxRawHitsExceeded' and row['raw_hits'] == len(hits)
+                and row['max_raw_hits_per_tf'] == 6 and row['processing_unix_ms'] > 0, row)
+        require(row['raw_hits_by_layer'] == [sum(h[0] == i for h in hits) for i in range(6)], row)
+        for i, windows in enumerate(row['observed_windows_by_layer']):
+            require({w['relative_window_id'] for w in windows} == {h[4] for h in hits if h[0] == i}, row)
     print(f'TF selection with clustering={enabled}: 5 parents, 3 accepted, 2 rejected, 2 tracks')
 
 

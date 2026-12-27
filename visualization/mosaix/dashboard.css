@@ -53,7 +53,13 @@ strong {font-size:14px;font-weight:630}
 .card-head button:hover {color:var(--teal);background:#e4f6f3}
 .plot {height:clamp(206px,min(19vw,calc(50vh - 211px)),400px);margin:6px}
 .hits .plot {height:clamp(218px,calc(50vh - 211px),470px)}
-.quality .plot {height:clamp(360px,58vh,660px)}
+.quality .plot {height:clamp(260px,33vh,420px)}
+.tf-quality-summary {grid-column:1/-1}
+.tf-quality-counts {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:14px}
+.tf-quality-count {display:flex;flex-direction:column;gap:5px;font-variant-numeric:tabular-nums}
+.tf-quality-count span {color:var(--muted);font-size:12px}
+.tf-quality-count strong {font-size:clamp(17px,2vw,25px)}
+@media(max-width:600px){.tf-quality-counts{grid-template-columns:repeat(2,minmax(0,1fr))}}
 #notice {padding:14px;background:#e2edf7;border-radius:6px;color:#244d70;margin-bottom:14px}
 #notice.error {color:#8f3908;background:#ffefd8}
 footer {justify-content:space-between;color:var(--muted);font-size:12px;margin-top:14px}
