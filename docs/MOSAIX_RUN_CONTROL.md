@@ -85,7 +85,7 @@ Tracking 対象外の層も含む全読み出し層の合計が 1000 なら採�
 
 Data quality の `timeframes` で total、accepted、rejected を確認できる。
 `raw_hits_per_tf_l0`〜`raw_hits_per_tf_l5` は各有効 Layer の空 TF と除外 TF も含む全 TF の分布（Log X / Log Y）。
-0 Hit の TF 数は各プロットの見出しで別に表示する。旧 ROOT の合計分布と quality 診断は互換性維持のため保存するが画面には表示しない。
+Raw hits per TF では各層の分布を色別の折れ線で重ねて表示する。凡例には各層の 0 Hit の TF 数を示し、クリックで線の表示を切り替えられる。旧 ROOT の合計分布と quality 診断は互換性維持のため保存するが画面には表示しない。
 Rejected TF の詳細は `eicrecon.log` の `MosaixRejectedTF` 行（JSON）に出力する。
 例: `grep 'MosaixRejectedTF ' eicrecon.log`。
 処理時刻と取得時の時間基準を区別し、観測された Window ID と時刻を Layer ごとに記録する。

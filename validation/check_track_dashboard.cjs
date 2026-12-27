@@ -42,7 +42,11 @@ async function verify(page, directory, name) {
     ['192','168',expected.track_chi2_ndf[0],'917','917']);
   const extra = meta.mean_tracks_window ? 3 : 0;
   const hidden = ['layer_quality', 'raw_hits_per_tf'].filter(k => k in meta.entries);
-  assert.equal(await page.locator('#active article').count(), Object.keys(meta.entries).length - hidden.length + (extra ? 2 : 0));
+  const raw = Object.keys(meta.entries).filter(k => k.startsWith('raw_hits_per_tf_l'));
+  hidden.push(...raw);
+  assert.equal(await page.locator('#active .raw-overlay .plot svg.root_canvas').count(), Number(raw.length > 0));
+  assert.equal(await page.locator('#active article').count(),
+    Object.keys(meta.entries).length - hidden.length + Number(raw.length > 0) + (extra ? 2 : 0));
   if (extra) {
     for (const key of ['tracks_per_timeframe', 'mean_tracks_per_timeframe']) {
       const card = page.locator('#active [data-hist="' + key + '"]');

@@ -50,20 +50,29 @@ async function verify(page, meta, screenshot = '') {
   const labels = await page.locator('#active .tf-quality-count span').allTextContents();
   assert.deepEqual(labels, raw_hits_per_tf === undefined ? ['Total','Empty'] : ['Total','Empty','Accepted','Rejected']);
   assert.equal(await page.locator('#active .tf-quality-count strong').first().textContent(), meta.timeframes.toLocaleString('en-US'));
-  for (const name of Object.keys(entries))
-    if (name.startsWith('raw_hits_per_tf_l') && !((meta.active_layer_mask ?? 63) & (1 << Number(name.at(-1))))) delete entries[name];
+  const raw = Object.keys(entries).filter(k => k.startsWith('raw_hits_per_tf_l'));
+  const quality = Number(raw.length > 0);
+  if (quality) {
+    const card = page.locator('#active .raw-overlay');
+    assert.equal(await card.locator('svg.root_canvas').count(), 1);
+    assert.match(await card.locator('.scale').textContent(), /Log X \/ Log Y/);
+    for (const name of raw) {
+      const layer = Number(name.at(-1));
+      const key = card.locator('.raw-legend button[data-layer="' + layer + '"]');
+      if ((meta.active_layer_mask ?? 63) & (1 << layer)) {
+        assert.match(await key.textContent(), /[\d,]+ TF with 0 hits/);
+        assert.equal(await card.locator('svg [objname="' + name + '"]').count(), 1);
+      } else assert.equal(await key.count(), 0);
+      delete entries[name];
+    }
+    entries.raw_hits_by_layer = meta.timeframes;
+  }
   if (pixel_mask_counts !== undefined) {
     const text = await page.locator('#active [data-hist=pixel_mask_counts] .count').textContent();
     assert.match(text, /before · 0 masked · .* after/);
     delete counts.pixel_mask_counts;
   }
   assert.deepEqual(counts, entries);
-  for (const key of Object.keys(entries).filter(k => k.startsWith('raw_hits_per_tf_l'))) {
-    const card = page.locator('#active [data-hist="' + key + '"]');
-    assert.match(await card.locator('.count').textContent(), /TF · [\d,]+ with 0 hits/);
-    assert.match(await card.locator('.scale').textContent(), /Log X \/ Log Y/);
-  }
-  const quality = Object.keys(counts).filter(k => k.startsWith('raw_hits_per_tf_l')).length;
   const adjacent = Object.hasOwn(counts, 'corr_x_adj0_l1');
   const windows = Object.keys(counts).some(k => k.startsWith('delta_window_'));
   assert.equal(Object.keys(counts).length, quality + 16 + (windows ? 40 : 0) + (adjacent ? (windows ? 40 : 10) : 0));

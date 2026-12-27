@@ -137,8 +137,10 @@ Nominal inputs add 40 plots to the original 18 (35 with tracks).
   means no raw hits is not evidence of missing data.
 - Data Quality displays numeric Total/Empty/Accepted/Rejected counts and
   `raw_hits_per_tf_l0` through `raw_hits_per_tf_l5` for active layers. Every
-  parent contributes, including rejected and zero-hit TFs. Each plot uses Log X
-  and Log Y; zero-hit TFs are counted separately (ROOT underflow). Positive
+  parent contributes, including rejected and zero-hit TFs. A single log-log
+  plot overlays the active layers as colored lines. Click a legend entry to
+  toggle a layer in both views. Each entry reports the zero-hit TF count
+  (ROOT underflow) separately. Positive
   bins are integer-width through 128 hits and progressively wider thereafter;
   Y is the number of TFs per bin, not a density. Inactive layers have no entries.
   Window Count Distribution remains; Window Count History is hidden.

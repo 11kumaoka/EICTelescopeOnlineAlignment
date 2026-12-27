@@ -54,7 +54,9 @@ async function real(page, directory, name, integrated=false) {
   assert.equal(await page.locator('#active .version-chart svg').count(), 6);
   if (integrated) {
     assert(Object.keys(run).length >= 2);
-    for (const [tab, count] of Object.entries({correlations:10, hits:6, quality:Object.keys(read(directory).entries).filter(k=>k==='pixel_mask_counts' || (k.startsWith('raw_hits_per_tf_l') && ((read(directory).active_layer_mask ?? 63) & (1 << Number(k.at(-1)))))).length, tracks:17})) {
+    const entries = read(directory).entries;
+    const quality = Number('raw_hits_per_tf_l0' in entries) + Number('pixel_mask_counts' in entries);
+    for (const [tab, count] of Object.entries({correlations:10, hits:6, quality, tracks:17})) {
       await page.click('[data-tab='+tab+']');
       const plots = page.locator('#active .sheet.'+tab+' .plot svg.root_canvas:visible');
       if (count) await plots.first().waitFor();

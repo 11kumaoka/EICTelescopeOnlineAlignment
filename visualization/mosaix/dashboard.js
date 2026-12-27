@@ -25,10 +25,8 @@ const views = {
   }))),
   quality: (hasLayerRawHits, hasMaskCounts) => [
     {name: 'timeframes', title: 'Timeframe counts'},
-    ...(hasLayerRawHits ? layers.map(layer => ({
-      name: `raw_hits_per_tf_l${layer}`, title: `Raw hits per TF · ${layerLabel(layer, true)}`,
-      layer, rawDistribution: true, option: 'HIST LOGX LOGY'
-    })) : []),
+    ...(hasLayerRawHits ? [{name: 'raw_hits_by_layer', title: 'Raw hits per TF',
+      rawDistribution: true, option: 'L LOGX LOGY'}] : []),
     ...(hasMaskCounts ? [{name: 'pixel_mask_counts', title: 'Pixel mask · Accepted TFs', option: 'COLZ TEXT'}] : [])
   ],
   tracks: () => [
@@ -491,11 +489,18 @@ async function load(action, retry = true) {
           grid = element('div', undefined, 'timeframe-grid');
           sheet.append(grid);
         }
-        const hist = await file.readObject(spec.name);
-        if (!hist || hist.fName !== spec.name || (spec.points
-          ? hist._typename !== 'TGraph' || hist.fNpoints !== spec.points
-          : (tracks && hist._typename !== 'TH1D') || hist.fEntries !== meta.entries[spec.name]))
-          throw new Error('Inconsistent histogram ' + spec.name);
+        let hist;
+        if (spec.rawDistribution) {
+          spec.series = await rawSeries(file, meta, mask);
+          hist = spec.series[0].hist;
+          spec.count = format(meta.timeframes) + ' TF';
+        } else {
+          hist = await file.readObject(spec.name);
+          if (!hist || hist.fName !== spec.name || (spec.points
+            ? hist._typename !== 'TGraph' || hist.fNpoints !== spec.points
+            : (tracks && hist._typename !== 'TH1D') || hist.fEntries !== meta.entries[spec.name]))
+            throw new Error('Inconsistent histogram ' + spec.name);
+        }
         if (range && (view === 'hits' || view === 'correlations'))
           subtractMap(hist, range, action === 'reset');
         const card = element('article');
@@ -579,26 +584,8 @@ async function load(action, retry = true) {
           continue;
         }
         if (spec.rawDistribution) {
-          const zero = hist.fArray[0];
-          const positive = hist.fArray.slice(1, -1);
-          const overflow = hist.fArray[hist.fArray.length - 1];
-          if (zero + positive.reduce((a,b) => a+b, 0) + overflow !== hist.fEntries || overflow)
-            throw new Error('Inconsistent raw hit histogram bins: ' + spec.name);
-          spec.count = format(hist.fEntries) + ' TF · ' + format(zero) + ' with 0 hits';
-          // Only positive x values are plottable on log X. Limit display to
-          // occupied positive bins, keeping an explicit frame for all-zero data.
-          const bins = hist.fXaxis.fNbins;
-          let last = bins;
-          while (last > 1 && hist.fArray[last] === 0) --last;
-          // ROOT TAxis range is inclusive and bit 11 enables the zoom.
-          hist.fXaxis.fFirst = 1;
-          hist.fXaxis.fLast = Math.min(bins, Math.max(8, last + 1));
-          hist.fXaxis.fBits |= (1 << 11);
-          hist.fMinimum = .5;
-          hist.fMaximum = Math.max(2, ...positive) * 1.3;
-          hist.fFillColor = 38;
-          hist.fFillStyle = 1001;
-          card.append(element('div', 'All timeframes · Log X / Log Y · 0 hits counted separately', 'scale'));
+          card.classList.add('raw-overlay');
+          card.append(element('div', 'All timeframes · Log X / Log Y · Select layers in the legend', 'scale'));
         }
         const detail = element('button');
         detail.setAttribute('aria-label', 'Expand ' + spec.name);
@@ -663,6 +650,69 @@ function dispose(container) {
   container.remove();
 }
 
+const hiddenRawLayers = new Set();
+const rawPalette = new JSROOT.ObjectPainter();
+const rawColors = layerColors.map(color => rawPalette.addColor(color));
+
+async function rawSeries(file, meta, mask) {
+  const series = [];
+  let peak = 2, last = 1;
+  for (const layer of layers) {
+    if (!(mask & (1 << layer))) continue;
+    const name = 'raw_hits_per_tf_l' + layer;
+    const hist = await file.readObject(name);
+    if (hist?._typename !== 'TH1D' || hist.fName !== name || hist.fEntries !== meta.timeframes)
+      throw new Error('Inconsistent histogram ' + name);
+    const bins = hist.fArray;
+    if (bins.at(-1) || bins.reduce((sum, n) => sum + n, 0) !== hist.fEntries)
+      throw new Error('Inconsistent raw hit histogram bins: ' + name);
+    for (let i = 1; i <= hist.fXaxis.fNbins; ++i) {
+      if (bins[i]) last = Math.max(last, i);
+      peak = Math.max(peak, bins[i]);
+    }
+    hist.fLineColor = rawColors[layer];
+    hist.fLineWidth = 2;
+    hist.fFillStyle = 0;
+    series.push({layer, hist});
+  }
+  // Keep a shared positive log range even when every TF has zero hits.
+  for (const {hist} of series) {
+    hist.fXaxis.fFirst = 1;
+    hist.fXaxis.fLast = Math.min(hist.fXaxis.fNbins, Math.max(8, last + 1));
+    hist.fXaxis.fBits |= (1 << 11);
+    hist.fMinimum = .5;
+    hist.fMaximum = peak * 1.3;
+  }
+  return series;
+}
+
+async function drawRawLayers(node, series, first) {
+  const legend = element('div', undefined, 'raw-legend');
+  node.before(legend);
+  for (const [i, {layer, hist}] of series.entries()) {
+    const painter = i ? await JSROOT.draw(node, JSROOT.clone(hist), 'L SAME NOSTAT') : first;
+    const button = element('button', layerLabel(layer));
+    button.dataset.layer = layer;
+    button.style.setProperty('--color', layerColors[layer]);
+    button.append(element('span', format(hist.fArray[0]) + ' TF with 0 hits'));
+    function update() {
+      const show = !hiddenRawLayers.has(layer);
+      button.setAttribute('aria-pressed', String(show));
+      painter.getG()?.style('display', show ? null : 'none');
+    }
+    button.addEventListener('layerchange', update);
+    button.onclick = () => {
+      if (hiddenRawLayers.has(layer)) hiddenRawLayers.delete(layer);
+      else hiddenRawLayers.add(layer);
+      // Keep the expanded view and the underlying plot in sync.
+      for (const key of document.querySelectorAll('.raw-legend button[data-layer="' + layer + '"]'))
+        key.dispatchEvent(new Event('layerchange'));
+    };
+    update();
+    legend.append(button);
+  }
+}
+
 async function draw(node, hist, spec) {
   JSROOT.settings.ToolBar = node.id === 'detail' ? 'popup' : false;
   const quality = spec.name === 'pixel_mask_counts';
@@ -682,7 +732,7 @@ async function draw(node, hist, spec) {
     frame.fMaximum = Math.max(1, hist.fY.reduce((a, b) => Math.max(a, b), 0) * 1.1);
     frame.fMinimum = -.04 * frame.fMaximum;
   }
-  const compactTrack = (spec.points || spec.option === 'HIST' || spec.rawDistribution) && node.id !== 'detail';
+  const compactTrack = (spec.points || spec.option === 'HIST') && node.id !== 'detail';
   if (compactTrack) Object.assign(JSROOT.gStyle, {
     fPadBottomMargin: .24, fPadLeftMargin: .19, fPadRightMargin: .07
   });
@@ -697,7 +747,11 @@ async function draw(node, hist, spec) {
       axis.fNdivisions = 505;
     }
   }
+  if (spec.rawDistribution) Object.assign(JSROOT.gStyle, {
+    fPadLeftMargin: Math.min(.2, 74 / node.clientWidth), fPadRightMargin: .04
+  });
   const painter = await JSROOT.draw(node, hist, spec.points ? spec.option : spec.option + ' NOSTAT');
+  if (spec.rawDistribution) await drawRawLayers(node, spec.series, painter);
   if (spec.zoom) await painter.getFramePainter().zoom(...spec.zoom);
 }
 
@@ -743,7 +797,11 @@ async function refresh(action) {
 }
 
 $('#close').onclick = () => dialog.close();
-dialog.onclose = () => { JSROOT.cleanup($('#detail')); schedule(); };
+dialog.onclose = () => {
+  JSROOT.cleanup($('#detail'));
+  dialog.querySelector('.raw-legend')?.remove();
+  schedule();
+};
 $('#interval').onchange = schedule;
 $('#map-fit').onchange = () => refresh('fit');
 function selectRadius() {

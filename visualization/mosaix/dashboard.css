@@ -54,7 +54,14 @@ strong {font-size:14px;font-weight:630}
 .plot {height:clamp(206px,min(19vw,calc(50vh - 211px)),400px);margin:6px}
 .hits .plot {height:clamp(218px,calc(50vh - 211px),470px)}
 .quality .plot {height:clamp(260px,33vh,420px)}
-.tf-quality-summary {grid-column:1/-1}
+.tf-quality-summary,.raw-overlay {grid-column:1/-1}
+.raw-overlay .plot {height:clamp(300px,43vh,520px)}
+.raw-legend {display:flex;flex-wrap:wrap;gap:7px;padding:10px 14px 0}
+.raw-legend button {font-size:13px;border:1px solid var(--border);padding:6px 9px;border-radius:6px}
+.raw-legend button::before {content:"";width:20px;border-top:3px solid var(--color)}
+.raw-legend button:hover {border-color:var(--color)}
+.raw-legend button[aria-pressed=false] {opacity:.45;text-decoration:line-through}
+.raw-legend span {color:var(--muted);font-size:12px;font-weight:400;font-variant-numeric:tabular-nums}
 .tf-quality-counts {display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:12px;padding:14px}
 .tf-quality-count {display:flex;flex-direction:column;gap:5px;font-variant-numeric:tabular-nums}
 .tf-quality-count span {color:var(--muted);font-size:12px}
