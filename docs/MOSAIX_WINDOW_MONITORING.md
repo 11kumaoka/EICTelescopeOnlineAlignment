@@ -3,8 +3,11 @@
 ## 操作と定義
 
 [通常の起動手順](MOSAIX_HIT_MONITORING.md)で Snapshot を有効にする。
-**Correlations** の Window 選択で ±2（初期値）、±1、±0、従来の Overlap を切り替える。
-**ΔWindow** の上段は符号付き差、下段は経過秒との二次元分布。選択幅はこのタブに影響しない。
+**Correlations** 内の Window で ±0（初期値）、±1、±2、Overlap を切り替える。
+Pairs では Adjacent（隣接層、初期値）と Reference（基準層との比較）を選ぶ。
+対応するヒストグラムがない旧 Snapshot では利用できない選択欄を隠す。
+**Data quality** の **ΔWindow vs elapsed time** は基準層との符号付き差と経過秒の二次元分布だけを表示する。
+Window と Pairs の設定はこの分布に影響しない。一次元分布は引き続き ROOT に保存する。
 基準は起動時の `-PMosaixMonitoring:referenceLayer=0` で指定し、使用しない層は Inactive と表示する。
 
 - JANA の処理順では Unfold と Fold の後、子がない場合も親 Timeslice で集計する。

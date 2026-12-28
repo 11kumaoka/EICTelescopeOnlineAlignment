@@ -19,7 +19,11 @@ select {background:#1c354c;padding:0 7px;color:white}
 label {color:#dce8f3;margin-right:5px}
 i {border-radius:100%;width:8px;height:8px;background:#45dec2;box-shadow:0 0 0 4px #2ba49225}
 .paused i {background:#ffbe59}
-#refresh {color:#082f38;background:#52e0cc;border-color:#52e0cc}
+.view-tools {display:none;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+:is([data-view=hits],[data-view=correlations],[data-view=tracks]) .view-tools {display:flex}
+.view-tools label {color:var(--muted)}
+#plots:not([data-view=correlations]) .view-tools label,.view-tools [hidden] {display:none}
+#refresh {margin-left:auto;padding:8px 14px;border-radius:6px;color:#082f38;background:#52e0cc}
 #refresh:hover {background:#86eddb}
 #map-range:not([hidden]) {display:flex;flex-wrap:wrap;align-items:center;gap:10px;justify-content:space-between;background:#def6f1;color:#105650;border-left:4px solid var(--teal);padding:9px 14px;margin:12px 0;font-variant-numeric:tabular-nums}
 #cumulative {color:white;background:#086962;border-radius:6px;padding:7px 12px}
@@ -39,10 +43,11 @@ nav button:hover,nav [aria-pressed=true] {color:var(--teal);border-color:var(--t
 .sheet {display:grid;gap:14px;grid-template-columns:repeat(5,minmax(0,1fr))}
 .hits {grid-template-columns:repeat(3,minmax(0,1fr))}
 .quality {grid-template-columns:repeat(2,minmax(0,1fr))}
+.windows h2 {grid-column:1/-1;font-size:17px;margin:20px 0 0}
 .staging,.sheet {position:absolute;inset:0 0 auto;visibility:hidden;pointer-events:none}
-[data-view=windows] .windows,[data-view=correlations] .correlations,[data-view=hits] .hits,[data-view=quality] .quality {position:relative;visibility:visible;pointer-events:auto}
+[data-view=quality] .windows,[data-view=correlations] .correlations,[data-view=hits] .hits,[data-view=quality] .quality {position:relative;visibility:visible;pointer-events:auto}
 .staging {height:0;overflow:hidden}
-#plots:not([data-view=windows]) .windows,#plots:not([data-view=hits]) .hits,#plots:not([data-view=quality]) .quality,#plots:not([data-view=correlations]) .correlations {height:0;overflow:hidden}
+#plots:not([data-view=quality]) .windows,#plots:not([data-view=hits]) .hits,#plots:not([data-view=quality]) .quality,#plots:not([data-view=correlations]) .correlations {height:0;overflow:hidden}
 article,dialog {min-width:0;background:white;border:1px solid var(--border);border-radius:9px;box-shadow:0 2px 3px #25415e06}
 .card-head {padding:9px 11px 9px 14px;gap:7px;min-height:45px;border-bottom:1px solid #edf1f6}
 strong {font-size:14px;font-weight:630}

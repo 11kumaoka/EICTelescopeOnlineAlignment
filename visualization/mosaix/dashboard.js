@@ -19,16 +19,15 @@ const views = {
       return {name: `corr_${axis}${tag}_${adjacent ? 'adj' : 'ref'}${left}_l${i}`,
               title: `${layerLabel(left)} × ${layerLabel(i)}`, left, layer: i, axis, option: 'COLZ'};
     })),
-  windows: ref => ['window', 'time'].flatMap(kind => layers.filter(i => i !== ref).map(i => ({
-    name: `delta_${kind}_ref${ref}_l${i}`, title: `${layerLabel(i)} − ${layerLabel(ref)}`, layer: i,
-    option: kind === 'time' ? 'COLZ' : 'HIST'
-  }))),
   quality: (hasLayerRawHits, hasMaskCounts) => [
     {name: 'timeframes', title: 'Timeframe counts'},
     ...(hasLayerRawHits ? [{name: 'raw_hits_by_layer', title: 'Raw hits per TF',
       rawDistribution: true, option: 'L LOGX LOGY'}] : []),
     ...(hasMaskCounts ? [{name: 'pixel_mask_counts', title: 'Pixel mask · Accepted TFs', option: 'COLZ TEXT'}] : [])
   ],
+  windows: ref => layers.filter(i => i !== ref).map(i => ({
+    name: `delta_time_ref${ref}_l${i}`, title: `${layerLabel(i)} − ${layerLabel(ref)}`, layer: i, option: 'COLZ'
+  })),
   tracks: () => [
     ...['x', 'y'].flatMap(axis => layers.map(layer => ({
       name: `residual_${axis}_l${layer}`, title: layerLabel(layer, true), layer, residual: axis, option: 'HIST'
@@ -398,7 +397,34 @@ async function fetchData(path, json = false) {
   return json ? response.json() : response.arrayBuffer();
 }
 
-async function load(action, retry = true) {
+// Manual refresh leaves the shared snapshot and the other sheets intact.
+const localSnapshots = new Map();
+let sharedSnapshot;
+function showSnapshot() {
+  const view = plots.dataset.view;
+  const snapshot = localSnapshots.get(view) ?? sharedSnapshot;
+  const banner = $('#map-range');
+  banner.hidden = !snapshot?.range || !['hits', 'correlations'].includes(view);
+  if (!banner.hidden) {
+    const {meta, range} = snapshot;
+    const start = range.meta;
+    const hits = layers.reduce((n,i) => n + meta.entries['hit_xy_l'+i] - start.entries['hit_xy_l'+i], 0);
+    banner.querySelector('span').textContent = 'Hit maps & correlations since #' + start.snapshot_id +
+      ' (' + new Date(start.captured_unix_ms).toLocaleTimeString('en-GB') + ') · ' +
+      format(meta.timeframes - start.timeframes) + ' TF · ' + format(hits) +
+      ' hits · Run totals unchanged';
+  }
+  $('#summary').replaceChildren();
+  $('#timestamp').textContent = $('#timestamp').title = $('#file').textContent = '';
+  if (!snapshot) return;
+  const {meta, acquired} = snapshot;
+  $('#summary').append(summary(meta));
+  $('#timestamp').textContent = 'Retrieved ' + acquired.toLocaleTimeString('en-GB');
+  $('#timestamp').title = acquired.toLocaleString();
+  $('#file').textContent = meta.file + '  ·  Captured ' + new Date(meta.captured_unix_ms).toLocaleString('en-GB');
+}
+
+async function load(action, target, retry = true) {
   const meta = await fetchData('latest.json', true);
   if (!meta) return null;
   if (!Number.isSafeInteger(meta.snapshot_id) || meta.snapshot_id < 1 ||
@@ -408,13 +434,13 @@ async function load(action, retry = true) {
   const mask = meta.active_layer_mask ?? 63;
   if (!Number.isInteger(mask) || mask < 1 || mask > 63 || !(mask & (1 << meta.reference_layer)))
     throw new Error('Invalid active layer mask or inactive reference');
-  if (!action && current && meta.run_id === current.run_id && meta.snapshot_id === current.snapshot_id &&
+  if (!action && !target && !localSnapshots.size && current && meta.run_id === current.run_id && meta.snapshot_id === current.snapshot_id &&
       meta.captured_unix_ms === current.captured_unix_ms) return current;
   let bytes;
   try {
     bytes = await fetchData(meta.file);
   } catch (error) {
-    if (retry && error.expired) return load(action, false);
+    if (retry && error.expired) return load(action, target, false);
     throw error;
   }
   if (new DataView(bytes).getUint32(0) !== 0x726f6f74) throw new Error('Invalid ROOT file');
@@ -426,7 +452,6 @@ async function load(action, retry = true) {
   plots.append(stage);
   try {
     const range = mapRange(meta, action);
-    const fields = summary(meta);
     if (Object.values(meta.entries).some(value => !Number.isSafeInteger(value) || value < 0))
       throw new Error('Invalid histogram entries');
     const enabled = Object.hasOwn(meta, 'track_summary') || Object.hasOwn(meta.entries, 'track_chi2');
@@ -449,6 +474,7 @@ async function load(action, retry = true) {
       throw new Error('Incomplete histogram set');
     const sheets = [];
     for (const [view, makeSpecs] of Object.entries(views)) {
+      if (target && view !== target) continue;
       if (view === 'windows' && !hasWindows) continue;
       if (view === 'correlations') {
         for (const pairs of adjacent ? ['adjacent', 'reference'] : ['reference']) {
@@ -464,6 +490,8 @@ async function load(action, retry = true) {
     }
     for (const [view, specs, radius, pairs] of sheets) {
       const sheet = element('section', undefined, 'sheet ' + view);
+      sheet.dataset.snapshot = meta.snapshot_id;
+      if (view === 'windows') sheet.append(element('h2', 'ΔWindow vs elapsed time'));
       if (pairs) sheet.dataset.pairs = pairs;
       if (radius !== undefined) sheet.dataset.radius = radius;
       stage.append(sheet);
@@ -607,37 +635,35 @@ async function load(action, retry = true) {
         await draw(plot, hist, spec);
       }
     }
-    stage.append(alignmentView(meta, enabled));
-    const acquired = new Date();
-    const time = new Date(meta.captured_unix_ms);
-    const timestamp = 'Retrieved ' + acquired.toLocaleTimeString('en-GB');
-    const caption = meta.file + '  ·  Captured ' + time.toLocaleString('en-GB');
-    const old = $('#active');
-    // Commit the new baseline only after every histogram was validated and drawn.
-    const banner = $('#map-range');
-    if (range) {
-      const start = range.meta;
-      const hits = layers.reduce((n,i) => n + meta.entries['hit_xy_l'+i] - start.entries['hit_xy_l'+i], 0);
-      banner.querySelector('span').textContent = 'Hit maps & correlations since #' + start.snapshot_id +
-        ' (' + new Date(start.captured_unix_ms).toLocaleTimeString('en-GB') + ') · ' +
-        format(meta.timeframes - start.timeframes) + ' TF · ' + format(hits) +
-        ' hits · Run totals unchanged';
+    // Publish only after all requested histograms have been drawn successfully.
+    const snapshot = {meta, acquired: new Date(), range};
+    let active = $('#active');
+    if (target) {
+      if (!active) {
+        active = element('div');
+        active.id = 'active';
+        plots.append(active);
+      }
+      active.querySelectorAll('.sheet.' + target).forEach(dispose);
+      active.append(...stage.children);
+      stage.remove();
+      localSnapshots.set(target, snapshot);
+    } else {
+      stage.append(alignmentView(meta, enabled));
+      if (active) dispose(active);
+      stage.className = '';
+      stage.id = 'active';
+      stage.dataset.snapshot = meta.snapshot_id;
+      sharedSnapshot = snapshot;
+      localSnapshots.clear();
+      baseline = range;
     }
-    banner.hidden = !range;
-    baseline = range;
-    stage.className = '';
-    stage.id = 'active';
-    stage.dataset.snapshot = meta.snapshot_id;
-    $('#summary').replaceChildren(fields);
-    $('#timestamp').textContent = timestamp;
-    $('#timestamp').title = acquired.toLocaleString();
-    $('#file').textContent = caption;
-    if (old) dispose(old);
-    $('#pair-control').hidden = !adjacent;
-    $('#window-control').hidden = !hasWindows;
-    $('[data-tab=windows]').hidden = !hasWindows;
-    if (!hasWindows && plots.dataset.view === 'windows') $('[data-tab=correlations]').click();
-    selectRadius();
+    if (!target || target === 'correlations') {
+      $('#pair-control').hidden = !adjacent;
+      $('#window-control').hidden = !hasWindows;
+      selectRadius();
+    }
+    showSnapshot();
     return meta;
   } catch (error) {
     dispose(stage);
@@ -769,24 +795,26 @@ function schedule() {
     timer = setTimeout(refresh, Number($('#interval').value) * 1000);
 }
 
-async function refresh(action) {
+async function refresh(action, target) {
   if (busy || dialog.open) return;
   busy = true;
   clearTimeout(timer);
   $('#refresh').disabled = $('#map-fit').disabled = true;
   $('#reset-maps').disabled = $('#cumulative').disabled = true;
   try {
-    current = await load(action);
-    showHotChannels(current?.hot_channels);
-    await updateSubTF(current);
-    notice.hidden = !!current;
+    const result = await load(action, target);
+    if (!target) {
+      current = result;
+      showHotChannels(current?.hot_channels);
+      await updateSubTF(current);
+    }
+    notice.hidden = !!result;
     notice.className = '';
-    notice.textContent = current ? '' : 'Waiting for the first snapshot…';
+    notice.textContent = result ? '' : 'Waiting for the first snapshot…';
   } catch (error) {
     notice.hidden = false;
     notice.className = 'error';
-    notice.textContent = 'Snapshot update failed · ' + error.message +
-      (current ? ' · Showing snapshot #' + current.snapshot_id : '');
+    notice.textContent = 'Snapshot update failed · ' + error.message;
   } finally {
     busy = false;
     $('#refresh').disabled = $('#map-fit').disabled = false;
@@ -812,7 +840,10 @@ function selectRadius() {
   });
 }
 $('#radius').onchange = $('#pairs').onchange = selectRadius;
-$('#refresh').onclick = () => refresh();
+$('#refresh').onclick = () => {
+  const view = plots.dataset.view;
+  if (['hits', 'correlations', 'tracks'].includes(view)) refresh(undefined, view);
+};
 $('#reset-maps').onclick = () => refresh('reset');
 $('#cumulative').onclick = () => refresh('cumulative');
 $('#toggle').onclick = () => {
@@ -827,6 +858,7 @@ $('#toggle').onclick = () => {
 document.querySelectorAll('[data-tab]').forEach(button => {
   button.onclick = () => {
     plots.dataset.view = button.dataset.tab;
+    showSnapshot();
     document.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-pressed', b === button));
   };
 });
