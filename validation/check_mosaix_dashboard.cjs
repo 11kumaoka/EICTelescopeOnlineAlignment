@@ -126,9 +126,11 @@ async function checkExisting(browser) {
       const bins = new Float64Array(12 * 12);
       bins[0] = bins[2 * 12 + 3] = bins[5 * 12 + 7] = 1;
       const hist = {fXaxis: axis, fYaxis: axis, fArray: bins, fEntries: 3};
-      return [mapZoom(hist, {layer: 0}), mapZoom(hist, {axis: 'y', left: 0, layer: 1})];
+      return [mapZoom(hist, {layer: 0}),
+              mapZoom(hist, {axis: 'x', left: 0, layer: 1}),
+              mapZoom(hist, {axis: 'y', left: 0, layer: 1})];
     });
-    for (const bounds of limits) assert.deepEqual(bounds, [-3.1, 2.1, -4.08, 0.08]);
+    for (const bounds of limits) assert.deepEqual(bounds, [-3.5, 2.5, -4.4, 0.4]);
     await verify(page, meta, 'existing');
     const active = await page.locator('#active').elementHandle();
     const bad = {...meta, file: 'snapshot_999998.root', snapshot_id: 999998};
@@ -209,8 +211,12 @@ async function checkLive(browser) {
       assert.equal(receiver.exitCode, null);
       seen(480);
       assert.equal((await ended)[0], 0);
+      // EOS may publish another snapshot with the same TF count.
+      const final = read(path.join(directory, 'latest.json'));
+      assert.equal(final.timeframes, last.timeframes);
+      assert(final.snapshot_id >= last.snapshot_id);
       await page.reload();
-      await verify(page, last);
+      await verify(page, final);
       console.log('Live automatic, pause, manual, resume, detail and cold reload after EOS passed');
     } finally {
       if (receiver.exitCode === null) receiver.kill();

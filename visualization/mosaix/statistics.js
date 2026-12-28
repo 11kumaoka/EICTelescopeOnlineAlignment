@@ -7,7 +7,7 @@ function startStatistics() {
   const label = element('label', 'Run');
   label.append(select);
   const status = element('strong');
-  controls.append(label, status, element('span', 'RawHit windows count occupied intervals, not particles.', 'track-note'));
+  controls.append(label, status, element('span', 'Per-layer hit windows count occupied intervals.', 'track-note'));
   const content = element('div', undefined, 'align-charts');
   const summary = element('dl');
   let runs;
@@ -31,8 +31,6 @@ function startStatistics() {
     }
     metric('Received TF', value(last.received));
     metric('Processed TF', value(last.processed));
-    metric('Beam-hit windows', value(last.beam));
-    metric('Coincident windows', value(last.coincident));
     metric('Alignment accepted', last.tracks && last.alignment != null ?
       (100 * last.alignment / last.tracks).toFixed(2) + '%' : 'N/A');
     metric('Remaining tracks', value(last.remaining));
@@ -98,9 +96,8 @@ function startStatistics() {
       });
     }
     chart('Timeframes', [['Received',r=>r.received],['Processed',r=>r.processed]]);
-    chart('Throughput · TF/s', ['Received','Processed'].map((name,k) =>
+    chart('Received and processed TFs per second', ['Received','Processed'].map((name,k) =>
       [name, (_,i)=>rates[i][k] == null ? null : Number(rates[i][k].toFixed(1))]));
-    chart('RawHit windows', [['Beam-hit',r=>r.beam],['Coincident',r=>r.coincident]]);
     chart('Per-layer hit windows', layers.map(i=>[layerLabel(i),r=>r.layers[i]]));
     chart('Physics event candidates & tracks', [['Candidates',r=>r.candidates],
       ['Reconstructed',r=>r.tracks],['Alignment',r=>r.alignment]]);
