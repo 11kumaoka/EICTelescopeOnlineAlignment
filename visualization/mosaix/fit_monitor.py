@@ -83,6 +83,22 @@ def online_state(root, run_id, number):
     return dict(closed=state.get('closed', False), **{k: state[k] for k in keys})
 
 
+def failed_reconstruction(root, run_id, number):
+    """Only a matching terminal supervisor record can identify an interrupted run."""
+    path = root/'state.json'
+    if not path.exists():
+        return False
+    state = read(path)
+    return (isinstance(state, dict) and state.get('run_id') == run_id and
+            state.get('run_number') == number and state.get('state') == 'failed' and
+            state.get('reason') == 'eicrecon_failed' and bool(state.get('ended_at')) and
+            type(state.get('exit_code')) is int and state['exit_code'] != 0)
+
+
+class UnaccountedTracks(ValueError):
+    """Resolved tracks with neither a committed record nor a rejection."""
+
+
 def selection_counts(stats):
     rejected = stats.get('rejected')
     if rejected is None:
@@ -90,7 +106,10 @@ def selection_counts(stats):
     accepted, total = stats['accepted_tracks'], stats['resolved_tracks']
     require(isinstance(rejected, dict) and
             all(type(n) is int and n >= 0 for n in (accepted, total, *rejected.values())))
-    require(total == accepted + sum(rejected.values()))
+    missing = total - accepted - sum(rejected.values())
+    if missing > 0:
+        raise UnaccountedTracks(missing)
+    require(missing == 0)
     return dict(accepted=accepted, resolved=total, rejected=rejected)
 
 
@@ -192,18 +211,28 @@ def run_data(root):
     if not identity:
         return None
     run_id, number, _ = identity
+    failed = failed_reconstruction(root, run_id, number)
     for s in stats:
         v, n = s['version'], s['batch_sequence']
         require(s['run_number'] == number and type(v) is int and v >= 0)
         snapshot = read(directory/f'v{v}.surfaces.json')['snapshot_sha256']
         rows = group(v, s['batch_size'], snapshot)
-        groups[v]['selection'] = selection_counts(s)
         require(type(n) is int and n >= 0 and 0 <= s['batch_tracks'] < s['batch_size'])
+        try:
+            groups[v]['selection'] = selection_counts(s)
+        except UnaccountedTracks as error:
+            # MosaixMille counts resolved tracks before writing their records. A
+            # fatal exception can interrupt this step. Never infer a rejection.
+            require(failed and s['eos'] is False and n not in rows and
+                    s['accepted_tracks'] == n * s['batch_size'] + s['batch_tracks'])
+            groups[v].update(selection=None, selection_warning=dict(
+                code='interrupted_selection', unaccounted_tracks=error.args[0]))
         if n not in rows and not s['eos'] and (s['batch_tracks'] or not rows):
             # Same compact JSON array as MosaixMille::seal, before the receipt exists.
             raw = json.dumps([run_id, number, snapshot, n], ensure_ascii=False, separators=(',', ':'))
             rows[n] = dict(id=hashlib.sha256(raw.encode()).hexdigest(), sequence=n,
-                           count=s['batch_tracks'], status='collecting', estimates=[], output=None)
+                           count=s['batch_tracks'], status='incomplete' if failed else 'collecting',
+                           estimates=[], output=None)
     if not groups:
         return None
     if batches:

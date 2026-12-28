@@ -52,6 +52,62 @@ class OnlineMonitorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             selection_counts(dict(rejected={'outlier': 5}, accepted_tracks=2, resolved_tracks=3))
 
+    def test_interrupted_selection_keeps_verified_fit_and_marks_partial_batch(self):
+        self.write_version(0, 3)
+        path = self.mille/'v0.stats.json'
+        stats = dict(json.loads(path.read_text()), batch_sequence=1, accepted_tracks=53,
+                     resolved_tracks=62)
+        path.write_text(json.dumps(stats))
+        (self.root/'state.json').write_text(json.dumps(dict(
+            state='failed', reason='eicrecon_failed', exit_code=1, run_id='measured-93',
+            run_number=93, ended_at='2026-12-28T09:51:37+00:00')))
+        receipt = dict(fit_id='first', run_id='measured-93', identity={}, run_number=93,
+                       parent_version=0, version=0, batch_size=50, accepted_tracks=50,
+                       batch_sequence=0, pede_eligible=True, snapshot_sha256='snapshot0',
+                       binary_sha256='binary')
+        events = [dict(version=0, run_number=93, record=i) for i in range(50)]
+        raw = json.dumps(dict(receipt, events=events)).encode()
+        (self.mille/'v0-batch-0.complete.json').write_bytes(raw)
+        job = self.root/'jobs/v0-batch-0'
+        job.mkdir(parents=True)
+        result = dict(receipt, receipt_sha256=hashlib.sha256(raw).hexdigest(),
+                      status='fitted_with_warnings', estimates=[
+                          dict(layer=0, axis='X', unit='mm', value=.001, error=.0001)])
+        (job/'result.json').write_text(json.dumps(result))
+        group, = run_data(self.root)['versions']
+        self.assertIsNone(group['selection'])
+        self.assertEqual(group['selection_warning'],
+                         dict(code='interrupted_selection', unaccounted_tracks=1))
+        self.assertEqual([(r['status'], r['count']) for r in group['rows']],
+                         [('fitted_with_warnings', 50), ('incomplete', 3)])
+        self.assertEqual(group['rows'][0]['estimates'][0]['value'], 1)
+        self.assertEqual(json.loads(path.read_text()), stats)
+        (job/'result.json').write_text(json.dumps(dict(result, receipt_sha256='wrong')))
+        with self.assertRaises(ValueError):
+            run_data(self.root)
+
+    def test_only_unaccounted_tracks_from_matching_failed_runs_are_tolerated(self):
+        self.write_version(0, 3)
+        path = self.mille/'v0.stats.json'
+        stats = dict(json.loads(path.read_text()), resolved_tracks=12)
+        path.write_text(json.dumps(stats))
+        state = dict(state='failed', reason='eicrecon_failed', exit_code=1, run_id='measured-93',
+                     run_number=93, ended_at='2026-12-28T09:51:37+00:00')
+        with self.assertRaises(ValueError):
+            run_data(self.root)
+        for change in [dict(state='running'), dict(state='completed'), dict(run_number=94),
+                       dict(run_id='other'), dict(ended_at=None), dict(reason='other'),
+                       dict(exit_code=0), dict(exit_code=True)]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                (self.root/'state.json').write_text(json.dumps(dict(state, **change)))
+                run_data(self.root)
+        (self.root/'state.json').write_text(json.dumps(state))
+        for change in [dict(eos=True), dict(accepted_tracks=2), dict(resolved_tracks=10),
+                       dict(rejected=dict(outlier=-1)), dict(resolved_tracks=True)]:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                path.write_text(json.dumps(dict(stats, **change)))
+                run_data(self.root)
+
     def test_quality_and_publication_are_distinct(self):
         job = self.root/'mailbox'/'jobs'/'v0-batch-0'
         (job/'quality').mkdir(parents=True)

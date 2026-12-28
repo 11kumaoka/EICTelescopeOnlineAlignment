@@ -245,33 +245,89 @@ function versionChart(title, lines, last, inspect, {counts, batchSize, rollback,
   return card;
 }
 
+// Separate transport failures from unavailable or invalid monitoring data.
+async function monitorRead(url, binary = false, timeout = 15000) {
+  try {
+    const response = await fetch(url, {cache:'no-store', signal:AbortSignal.timeout(timeout)});
+    if (!response.ok) {
+      const error = new Error(url + ' (HTTP ' + response.status + ')');
+      error.status = response.status;
+      throw error;
+    }
+    const body = binary ? await response.arrayBuffer() : await response.text();
+    return {body, headers:response.headers};
+  } catch (error) {
+    if (error.status) throw error;
+    const reason = error.name === 'TimeoutError' ? 'Monitor request timed out' :
+      'Offline · Cannot reach the monitor server';
+    throw Object.assign(new Error(reason + ' · ' + url), {offline:true});
+  }
+}
+
+// Keep the status outside the panel so using its controls cannot erase a warning.
+function monitorStatus(label, view) {
+  const warning = element('div', undefined, 'monitor-warning');
+  warning.dataset.feed = view;
+  warning.setAttribute('role', 'status');
+  plots.prepend(warning);
+  let received;
+  return (error, available = true) => {
+    if (!error) {
+      received = available ? new Date() : undefined;
+      warning.textContent = '';
+      return;
+    }
+    const reason = error.offline || error.status ? error.message : 'Invalid or inconsistent data';
+    const stale = received ? ' · Last successful update ' + received.toLocaleTimeString('en-GB') + ' · Stale data' : '';
+    const retry = window.mosaixArchive ? ' · Reload to retry' : paused ? ' · Resume to retry' : ' · Retrying…';
+    warning.textContent = label + ' · ' + reason + stale + retry;
+  };
+}
+
 // Worker results and applied geometry can each change after the last ROOT snapshot.
 function pollAlignment(url, panel, label, render, view = 'alignment', loadOnPause = false) {
   let last, timer, updating = false;
+  const status = monitorStatus(label, view);
+  const visible = () => plots.dataset.view === view;
+  function schedule() {
+    clearTimeout(timer);
+    if (paused || window.mosaixArchive || updating) return;
+    // Keep one usable result even for tabs the operator has not opened yet.
+    timer = setTimeout(poll, visible() ? Number($('#interval').value) * 1000 : 30000);
+  }
   async function poll() {
     clearTimeout(timer);
-    if (plots.dataset.view !== view || updating) return;
+    if (updating || (window.mosaixArchive && last !== undefined)) return;
     if (paused && !(loadOnPause && last === undefined)) return;
     updating = true;
     try {
-      const response = await fetch(url, {cache:'no-store'});
-      if (!response.ok) throw Error();
-      const raw = await response.text();
+      const {body:raw} = await monitorRead(url);
       if (raw !== last) {
-        render(JSON.parse(raw));
+        const data = JSON.parse(raw);
+        if (view === 'alignment' && (typeof data?.enabled !== 'boolean' || !Array.isArray(data.runs)) ||
+            view === 'statistics' && !Array.isArray(data) ||
+            view === 'events' && data !== null && !Array.isArray(data.events)) throw Error();
+        try {
+          render(data);
+        } catch (error) {
+          // Some renderers update selectors before drawing the chart.
+          if (last !== undefined) render(JSON.parse(last));
+          throw error;
+        }
         last = raw;
       }
-    } catch {
-      last = undefined;
-      panel.hidden = false;
-      panel.replaceChildren(element('div', label + ' data unavailable or inconsistent · Retrying…', 'track-note'));
+      status();
+    } catch (error) {
+      if (last === undefined) panel.replaceChildren();
+      status(error);
     } finally {
       updating = false;
-      if (!paused && plots.dataset.view === view)
-        timer = setTimeout(poll, Number($('#interval').value) * 1000);
+      schedule();
     }
   }
+  const select = () => visible() ? poll() : schedule();
   for (const button of document.querySelectorAll('[data-tab], #toggle'))
-    button.addEventListener('click', poll);
-  $('#interval').addEventListener('change', poll);
+    button.addEventListener('click', select);
+  $('#interval').addEventListener('change', select);
+  if (!window.mosaixArchive) poll();
 }

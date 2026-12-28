@@ -4,6 +4,8 @@
 Launch from the checkout that contains result/run000093 with the verified
 baseline and local dependencies. The host uses the pinned Linux container.
 Use --check for a host-only configuration and raw-input check.
+If replay fails, the monitor stays open on interactive terminals. A read-only
+monitor.html is also saved next to web.log if a closed snapshot is available.
 """
 import argparse
 from contextlib import ExitStack
@@ -278,6 +280,32 @@ def monitor(folder,run):
     return server
 
 
+def finish_replay(folder, run, server, returncode):
+    if returncode:
+        message = "Run failed. Check the console and " + str(folder.resolve())
+        print(message, file=sys.stderr, flush=True)
+        if run is not None and (run/"snapshots/latest.json").is_file():
+            try:
+                from visualization.mosaix.archive import export
+                target = (folder/"monitor.html").resolve()
+                export(run, target)
+                print("Read-only monitoring snapshot:", target, flush=True)
+            except Exception as error:
+                # An optional export must never mask the replay failure.
+                print("Monitor export failed:", error, file=sys.stderr, flush=True)
+    else:
+        print("Run complete. Results:", (folder/"summary.json").resolve(), flush=True)
+    if server and server.poll() is None and (not returncode or sys.stdin.isatty()):
+        print("The monitor remains available. Press Ctrl+C to close it.", flush=True)
+        try:
+            server.wait()
+        except KeyboardInterrupt:
+            if not returncode:
+                raise
+    if returncode:
+        raise RuntimeError(message)
+
+
 def host(args):
     os.chdir(args.repo.resolve())
     sys.path.insert(0,str(Path.cwd()))
@@ -318,18 +346,15 @@ def host(args):
     proc = sp.Popen(["bash","environment/run.sh","python3","-Bu","-m","validation.replay_mosaix_run93","--inside",str(folder)],
                     env=env, start_new_session=True)
     server=None
+    run=None
     try:
         while proc.poll() is None:
             ready=list((folder/"runs").glob("run-93-*/builder/ready.json"))
             if server is None and len(ready)==1:
-                server=monitor(folder,ready[0].parents[1])
+                run=ready[0].parents[1]
+                server=monitor(folder,run)
             time.sleep(1)
-        if proc.returncode:
-            raise RuntimeError("Run failed. Check the console and "+str(folder.resolve()))
-        print("Run complete. Results:",(folder/"summary.json").resolve(),flush=True)
-        if server and server.poll() is None:
-            print("The monitor remains available. Press Ctrl+C to close it.",flush=True)
-            server.wait()
+        finish_replay(folder,run,server,proc.returncode)
     except KeyboardInterrupt:
         if proc.poll() is None:
             print("Requesting stop of this run. Waiting for the receiver to drain.",flush=True)

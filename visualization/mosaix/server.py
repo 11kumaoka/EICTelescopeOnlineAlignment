@@ -80,6 +80,40 @@ def run_planes(root):
 
 
 MASK_LOCK = threading.Lock()
+FEEDS = ("/events.json", "/subtf.json", "/fits.json", "/geometry.json", "/statistics.json")
+
+
+def terminal_state(root):
+    """Only expose the terminal state for this run, never the process metadata."""
+    path = root / "state.json"
+    try:
+        if path.is_file() and not path.is_symlink():
+            data = json.loads(path.read_bytes())
+            if (isinstance(data, dict) and data.get("run_id") == root.name and data.get("ended_at")
+                    and data.get("state") in ("failed", "completed", "stopped")):
+                return data["state"]
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def feed(route, directory, runs, windows):
+    if route == "/events.json":
+        return event_monitor(directory.parent)
+    if route == "/subtf.json":
+        return windows.snapshot() if windows else None
+    if route == "/statistics.json":
+        return statistics_monitor([directory, *(p / "snapshots" for p in runs)])
+    if route == "/fits.json":
+        return monitor(runs)
+    if route == "/geometry.json":
+        return geometry_monitor(runs)
+    raise ValueError("Unknown monitoring feed")
+
+
+def planes_script(planes, bounds):
+    return (f"const daqPlanes = {json.dumps(planes)};\n"
+            f"const sensorBounds = {json.dumps(bounds)};")
 
 
 def validate_mask(command):
@@ -109,6 +143,8 @@ def queue_mask(directory, command):
         target = directory / "monitoring_pixel_mask.json"
         if index.is_symlink() or target.is_symlink() or directory.is_symlink():
             return 403
+        if terminal_state(directory.parent):
+            return 409
         current = json.loads(index.read_bytes()).get("monitoring_mask")
         if not current or not current["live"] or command["session"] != current["session"] or (
                 command["revision"] != current["revision"] + 1):
@@ -183,8 +219,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         route = self.path.partition("?")[0]
         if route == "/planes.js":
-            payload = (f"const daqPlanes = {json.dumps(self.planes)};\n"
-                       f"const sensorBounds = {json.dumps(self.bounds)};").encode()
+            payload = planes_script(self.planes, self.bounds).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/javascript")
             self.send_header("Content-Length", str(len(payload)))
@@ -192,17 +227,9 @@ class Handler(BaseHTTPRequestHandler):
             if body:
                 self.wfile.write(payload)
             return
-        if route in ("/events.json", "/subtf.json", "/fits.json", "/geometry.json", "/statistics.json"):
+        if route in FEEDS:
             try:
-                if route == "/events.json":
-                    data = event_monitor(self.directory.parent)
-                elif route == "/subtf.json":
-                    data = self.windows.snapshot() if self.windows else None
-                elif route == "/statistics.json":
-                    data = statistics_monitor([self.directory, *(p / "snapshots" for p in self.runs)])
-                else:
-                    project = monitor if route == "/fits.json" else geometry_monitor
-                    data = project(self.runs)
+                data = feed(route, self.directory, self.runs, self.windows)
                 payload = json.dumps(data, allow_nan=False).encode()
             except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError):
                 return self.send_error(503, "Monitoring metadata unavailable or inconsistent")
@@ -243,6 +270,10 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(info.st_size))
+            if route == "/latest.json":
+                state = terminal_state(self.directory.parent)
+                if state:
+                    self.send_header("X-Mosaix-Run-State", state)
             self.end_headers()
             if body:
                 try:

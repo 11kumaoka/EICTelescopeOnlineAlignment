@@ -1,0 +1,153 @@
+// Run with node --test. Exercise the actual monitoring scripts without starting ROOT or a server.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const test = require('node:test');
+const vm = require('node:vm');
+
+class Node {
+  children = [];
+  dataset = {};
+  style = {setProperty() {}};
+  listeners = [];
+  parts = {};
+  selectedIndex = 0;
+  textContent = '';
+  get childElementCount() { return this.children.length; }
+  get options() { return this.children; }
+  querySelector(name) { return this.parts[name] ??= new Node(); }
+  closest(name) { return this.querySelector(name); }
+  replaceChildren(...items) { this.children = items; }
+  prepend(...items) { this.children.unshift(...items); }
+  append(...items) { this.children.push(...items); }
+  add(item) { this.append(item); }
+  setAttribute() {}
+  addEventListener(_, fn) { this.listeners.push(fn); }
+}
+
+async function dashboard(archive = false) {
+  const root = new Node();
+  const get = name => root.querySelector('#' + name);
+  const plots = get('plots'), tab = new Node(), timers = new Map(), calls = [];
+  plots.dataset.view = 'hits';
+  get('interval').value = '2';
+  const data = {
+    '/latest.json':404,
+    '/fits.json':{enabled:true, runs:[]},
+    '/geometry.json':{enabled:true, runs:[]},
+    '/statistics.json':[{session:'statistics-sample', samples:[{run_id:'run93',run_number:93,
+      elapsed:1,received:100,processed:100,version:0,layers:[1,2,3,4,5,6]}]}],
+    '/events.json':{planes:{0:[0,1].map(x=>({x,spans:[[-1,1]],ySpans:[[-1,1]]}))},
+      events:[1,2].map(event=>({run:93,tf:1,event,version:0,tracks:[],clusters:0,raw:[],otherClusters:[]}))}
+  };
+  const context = vm.createContext({
+    window:{mosaixArchive:archive,addEventListener(){}}, AbortSignal, daqPlanes:null, Option:Node,
+    JSROOT:{ObjectPainter:class {addColor(){}}},
+    document:{getElementById:get,querySelector:name=>root.querySelector(name),
+      querySelectorAll:()=>[tab],createElement:()=>new Node(),createElementNS:()=>new Node()},
+    clearTimeout:fn=>timers.delete(fn),setTimeout(fn,ms){timers.set(fn,ms);return fn;},
+    async fetch(url) {
+      calls.push(url);
+      const value = data[url];
+      if (value instanceof Error) throw value;
+      if (typeof value === 'number') return {ok:false,status:value};
+      return {ok:true,headers:{get:()=>data.state},
+        text:async()=>typeof value === 'string' ? value : JSON.stringify(value)};
+    }
+  });
+  const run = src => vm.runInContext(src,context);
+  for (const file of ['alignment','fits','geometry','statistics','events','subtf','dashboard'])
+    run(fs.readFileSync(path.join(__dirname,'../visualization/mosaix',file+'.js'),'utf8'));
+  await new Promise(setImmediate);
+  const select = async view => {
+    plots.dataset.view = view;
+    await Promise.all(tab.listeners.map(fn=>fn()));
+  };
+  const warnings = view => plots.children.filter(node=>node.dataset.feed === view && node.textContent)
+    .map(node=>node.textContent).join(' ');
+  return {get,data,run,select,warnings,timers,calls};
+}
+
+test('unseen tabs retain results during disconnect and clear stale warnings on identical recovery',async()=>{
+  const {get,data,select,warnings,timers} = await dashboard();
+  assert.equal([...timers.values()].filter(t=>t===30000).length,4);
+  for (const [view,feeds] of [['events',['events']],['alignment',['fits','geometry']],['statistics',['statistics']]]) {
+    const previous = feeds.map(feed=>get(feed).children[0]);
+    assert.ok(previous.every(Boolean));
+    const original = {...data};
+    for (const feed of feeds) data['/'+feed+'.json'] = new TypeError('Failed to fetch');
+    await select(view);
+    assert.equal(warnings(view).match(/Offline/g)?.length,feeds.length);
+    assert.match(warnings(view),/Stale data/);
+    for (const [i,feed] of feeds.entries()) assert.equal(get(feed).children[0],previous[i]);
+    Object.assign(data,original);
+    await select(view);
+    assert.equal(warnings(view),'');
+    for (const [i,feed] of feeds.entries()) assert.equal(get(feed).children[0],previous[i]);
+  }
+});
+
+test('HTTP and invalid payloads differ from an offline server and never erase the last event',async()=>{
+  const {get,data,select,warnings} = await dashboard();
+  const events = data['/events.json'], card = get('events').children[0];
+  card.querySelector('#event-back').onclick();
+  for (const [value,re] of [[503,/HTTP 503/],['{',/Invalid/],[{},/Invalid/],[{events:[{}]},/Invalid/]]) {
+    data['/events.json'] = value;
+    await select('events');
+    assert.match(warnings('events'),re);
+    assert.doesNotMatch(warnings('events'),/Offline/);
+    assert.equal(get('events').children[0],card);
+  }
+  data['/events.json'] = {...events,events:[...events.events,{...events.events[1],event:3}]};
+  await select('events');
+  assert.equal(warnings('events'),'');
+  assert.equal(card.querySelector('select').options.length,3);
+  assert.equal(card.querySelector('select').selectedIndex,0);
+});
+
+test('SubTF retains only matching run and mask data, even as run counts increase',async()=>{
+  const {get,data,run,warnings} = await dashboard();
+  const update = count=>run('updateSubTF({run_id:"a",run_numbers:{93:'+count+'}})');
+  const sidecar = {run_id:'a',run_number:93,active_layer_mask:63,timeframes:1,
+    history:[[1,[1,1,1,1,1,1]]],distribution:Array(6).fill([[1,1]]),unknown:Array(6).fill(0)};
+  data['/subtf.json'] = sidecar;
+  await update(1);
+  const panel = get('subtf'), chart = panel.children[2];
+  assert.ok(chart);
+  data['/subtf.json'] = new TypeError();
+  await update(2);
+  assert.equal(panel.children[2],chart);
+  assert.match(warnings('quality'),/Stale data/);
+  data['/subtf.json'] = sidecar;
+  await update(3);
+  assert.equal(warnings('quality'),'');
+  data['/subtf.json'] = 503;
+  await run('updateSubTF({run_id:"b",run_numbers:{94:1}})');
+  assert.match(panel.children[0].children[1].textContent,/Unknown/);
+  assert.doesNotMatch(warnings('quality'),/Stale data/);
+});
+
+test('failed-run state and interrupted selection are explicit, masks are protected',async()=>{
+  const {get,run,data} = await dashboard();
+  data['/latest.json'] = {};
+  data.state = 'failed';
+  await run("fetchData('latest.json',true)");
+  assert.match(get('run-state').textContent,/Replay failed/);
+  assert.equal(run('canApplyMask({live:true})'),false);
+  const warning = run("fitSummary({}, {version:0,selection_warning:{code:'interrupted_selection',unaccounted_tracks:3}})");
+  assert.match(warning.children[0].textContent,/3 unaccounted tracks/);
+  data.state = 'running';
+  await run("fetchData('latest.json',true)");
+  assert.equal(get('run-state').hidden,true);
+  assert.equal(run('canApplyMask({live:true})'),true);
+});
+
+test('archive loads each feed on demand once, with no live polling or mask changes',async()=>{
+  const {get,run,select,calls,timers} = await dashboard(true);
+  assert.equal(get('toggle').hidden,true);
+  assert.equal(run('canApplyMask({live:true})'),false);
+  assert.deepEqual(calls,['/latest.json']);
+  for (const view of ['events','alignment','statistics','events','alignment']) await select(view);
+  assert.deepEqual(calls,['/latest.json','/events.json','/fits.json','/geometry.json','/statistics.json']);
+  assert.equal(timers.size,0);
+});

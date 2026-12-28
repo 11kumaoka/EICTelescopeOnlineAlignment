@@ -5,7 +5,7 @@ const updateSubTF = (() => {
   const panel = document.getElementById('subtf');
   const colors = ['#1260bd','#dc6020','#088368','#8b49b7','#c23364','#537619'];
   const hidden = new Set();
-  let previous;
+  let previous, status;
   const dom = (tag, text) => {
     const el = document.createElement(tag);
     el.textContent = text;
@@ -117,29 +117,38 @@ const updateSubTF = (() => {
       };
       legend.append(button);
     }
-    panel.replaceChildren(head,legend);
-    if (data) panel.append(chart(data,active,false),chart(data,active,true));
+    const cards = [];
+    if (data) cards.push(chart(data,active,false),chart(data,active,true));
     else for (const name of ['Window Count Distribution','Window Count History']) {
       const card = dom('article','');
       card.append(dom('h3',name),dom('p','Unknown'));
-      panel.append(card);
+      cards.push(card);
     }
+    panel.replaceChildren(head,legend,...cards);
   }
-  return async meta => {
-    if (!meta) { panel.replaceChildren(); return; }
-    const key = JSON.stringify([meta.run_id,meta.run_numbers,meta.active_layer_mask]);
+  return async (meta, offline) => {
+    status ??= monitorStatus('Integration windows', 'quality');
+    if (offline) return status(offline);
+    const runs = Object.keys(meta?.run_numbers ?? {}).sort();
+    const key = JSON.stringify([meta?.run_id,runs,meta?.active_layer_mask]);
     if (key !== previous) {
       hidden.clear();
       previous = key;
+      status(null, false);
+      panel.replaceChildren();
     }
-    let data;
+    if (!meta) return;
     try {
-      const response = await fetch('/subtf.json',{cache:'no-store',signal:AbortSignal.timeout(5000)});
-      if (response.ok) data = await response.json();
-    } catch { /* a missing sidecar must not hide the ROOT plots */ }
-    if (!data || !meta.run_id || data.run_id !== meta.run_id ||
-        data.active_layer_mask !== (meta.active_layer_mask ?? 63) ||
-        Object.keys(meta.run_numbers).length !== 1 || !Object.hasOwn(meta.run_numbers,data.run_number)) data = null;
-    display(meta,data);
+      const {body} = await monitorRead('/subtf.json', false, 5000);
+      const data = JSON.parse(body);
+      const match = data && meta.run_id && data.run_id === meta.run_id &&
+        data.active_layer_mask === (meta.active_layer_mask ?? 63) &&
+        runs.length === 1 && Object.hasOwn(meta.run_numbers,data.run_number);
+      display(meta,match ? data : null);
+      status(null, !!match);
+    } catch (error) {
+      if (!panel.childElementCount) display(meta,null);
+      status(error);
+    }
   };
 })();

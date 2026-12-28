@@ -131,6 +131,24 @@ const maskKey = p => [p.layer, p.tile, p.column, p.row].join('/');
 const pixelOf = ({layer, tile, column, row}) => ({layer, tile, column, row});
 let maskVersion, pendingMask, maskError = '';
 let selectedPixels = new Map();
+let replayFailed = false;
+
+function updateRunState(state) {
+  if (window.mosaixArchive) return;
+  const failed = state === 'failed';
+  if (failed === replayFailed) return;
+  replayFailed = failed;
+  const banner = $('#run-state');
+  if (banner) {
+    banner.hidden = !failed;
+    banner.textContent = failed ? 'Replay failed · Partial results · Last saved data only' : '';
+  }
+  showHotChannels(current?.hot_channels);
+}
+
+function canApplyMask(mask) {
+  return mask?.live && !window.mosaixArchive && !replayFailed;
+}
 
 function restoreSelection(mask) {
   selectedPixels = new Map((mask?.pixels ?? []).map(p => [maskKey(p), p]));
@@ -139,7 +157,7 @@ function restoreSelection(mask) {
 
 async function submitMask(pixels) {
   const mask = current.monitoring_mask;
-  if (!mask?.live || pendingMask) return;
+  if (!canApplyMask(mask) || pendingMask) return;
   const command = {session: mask.session, revision: mask.revision + 1, pixels};
   pendingMask = command;
   maskError = '';
@@ -166,7 +184,7 @@ function maskControls(rows) {
     restoreSelection(mask);
     pendingMask = null;
   }
-  if (pendingMask && !mask?.live) {
+  if (pendingMask && !canApplyMask(mask)) {
     pendingMask = null;
     maskError = 'Run ended before the mask was applied.';
   }
@@ -181,9 +199,9 @@ function maskControls(rows) {
   };
   $('#mask-undo').disabled = busy || !changed;
   $('#mask-undo').onclick = () => { restoreSelection(mask); redraw(); };
-  $('#mask-apply').disabled = busy || !mask?.live || !changed || selectedPixels.size > 2048;
+  $('#mask-apply').disabled = busy || !canApplyMask(mask) || !changed || selectedPixels.size > 2048;
   $('#mask-apply').onclick = () => submitMask([...selectedPixels.values()]);
-  $('#mask-clear').disabled = busy || !mask?.live || !active.size;
+  $('#mask-clear').disabled = busy || !canApplyMask(mask) || !active.size;
   $('#mask-clear').onclick = () => { selectedPixels.clear(); submitMask([]); };
   $('#mask-export').disabled = !selectedPixels.size;
   $('#mask-export').onclick = () => {
@@ -196,7 +214,7 @@ function maskControls(rows) {
   };
   $('#mask-state').textContent = maskError || (busy ? 'Waiting for the next snapshot to confirm the mask. If paused, click Refresh.' :
     selectedPixels.size > 2048 ? 'Select at most 2048 pixels for online use.' :
-    mask?.live ? 'Apply or clear resets hit maps and correlations for all viewers. Tracking is unchanged.' :
+    canApplyMask(mask) ? 'Apply or clear resets hit maps and correlations for all viewers. Tracking is unchanged.' :
     'Offline snapshot · Select pixels to export a run mask.');
   $('#mask-summary').textContent = active.size + ' active · ' + selectedPixels.size + ' selected' +
     (changed ? ' · Unapplied edits' : '');
@@ -389,14 +407,15 @@ function decimal(value) {
 }
 
 async function fetchData(path, json = false) {
-  const response = await fetch('/' + path, {cache: 'no-store', signal: AbortSignal.timeout(15000)});
-  if (!response.ok) {
-    if (response.status === 404 && json && !current) return null;
-    const error = new Error(path + ' (HTTP ' + response.status + ')');
-    error.expired = response.status === 404 && !json;
+  try {
+    const {body, headers} = await monitorRead('/' + path, !json);
+    if (path === 'latest.json') updateRunState(headers?.get?.('X-Mosaix-Run-State'));
+    return json ? JSON.parse(body) : body;
+  } catch (error) {
+    if (error.status === 404 && json && !current) return null;
+    error.expired = error.status === 404 && !json;
     throw error;
   }
-  return json ? response.json() : response.arrayBuffer();
 }
 
 // Manual refresh leaves the shared snapshot and the other sheets intact.
@@ -843,7 +862,7 @@ async function expand(hist, spec, meta) {
 
 function schedule() {
   clearTimeout(timer);
-  if (!paused && !busy && !dialog.open)
+  if (!window.mosaixArchive && !paused && !busy && !dialog.open)
     timer = setTimeout(refresh, Number($('#interval').value) * 1000);
 }
 
@@ -866,7 +885,9 @@ async function refresh(action, target) {
   } catch (error) {
     notice.hidden = false;
     notice.className = 'error';
-    notice.textContent = 'Snapshot update failed · ' + error.message;
+    notice.textContent = 'Snapshot update failed · ' + error.message +
+      (current ? ' · Showing the last successful snapshot' : '');
+    if (!target && current && error.offline) await updateSubTF(current, error);
   } finally {
     busy = false;
     const displayed = localSnapshots.get('correlations') ?? sharedSnapshot;
@@ -886,6 +907,10 @@ dialog.onclose = () => {
   schedule();
 };
 $('#interval').onchange = schedule;
+if (window.mosaixArchive) {
+  $('#toggle').hidden = $('#reset-maps').hidden = $('#refresh').hidden = true;
+  $('#interval').closest('label').hidden = true;
+}
 $('#map-fit').onchange = () => refresh('fit');
 function selectRadius() {
   const mode = $('#pair-control').hidden ? 'reference' : $('#pairs').value;

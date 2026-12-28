@@ -76,7 +76,14 @@ strong {font-size:14px;font-weight:630}
 .tf-quality-count strong {font-size:clamp(17px,2vw,25px)}
 @media(max-width:600px){.tf-quality-counts{grid-template-columns:repeat(2,minmax(0,1fr))}}
 #notice {padding:14px;background:#e2edf7;border-radius:6px;color:#244d70;margin-bottom:14px}
-#notice.error {color:#8f3908;background:#ffefd8}
+#notice.error,.monitor-warning {color:#8f3908;background:#ffefd8}
+#toggle[hidden],#reset-maps[hidden],#refresh[hidden],.controls label[hidden],.monitor-warning {display:none}
+#plots[data-view=quality] [data-feed=quality]:not(:empty),
+#plots[data-view=events] [data-feed=events]:not(:empty),
+#plots[data-view=alignment] [data-feed=alignment]:not(:empty),
+#plots[data-view=statistics] [data-feed=statistics]:not(:empty),
+#run-state:not([hidden]),
+.fit-summary .monitor-warning {display:block;padding:12px 14px;border-radius:6px;margin-bottom:12px}
 footer {justify-content:space-between;color:var(--muted);font-size:12px;margin-top:14px}
 dialog {width:min(90vw,960px);padding:0;color:inherit}
 dialog::backdrop {background:#0c2039a6}

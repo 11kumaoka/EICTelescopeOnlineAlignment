@@ -72,7 +72,12 @@ function fitSummary(run, group) {
     summary.append(line);
   }
   const stats = group.selection;
-  if (stats) {
+  if (group.selection_warning?.code === 'interrupted_selection') {
+    const n = group.selection_warning.unaccounted_tracks;
+    summary.append(element('div', 'v' + group.version + ' · Selection totals unavailable · Run stopped with ' +
+      format(n) + ' unaccounted ' + (n === 1 ? 'track' : 'tracks') +
+      '. Only sealed batches are fit results.', 'monitor-warning'));
+  } else if (stats) {
     const reasons = {outlier:'Outlier', measurementCount:'Measurement count', missingEndpoint:'Missing endpoint',
       duplicateLayer:'Duplicate layer', invalidState:'Invalid state', nonFiniteDerivative:'Non-finite derivative'};
     const line = element('div', undefined, 'align-heading fit-selection');
