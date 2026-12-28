@@ -132,9 +132,10 @@ Nominal inputs add 40 plots to the original 18 (35 with tracks).
   maps and correlations before clustering. The default of 0 accepts all.
   `layer_quality` distinguishes no raw hits
   from reported layer coverage issues, and counts late, incomplete-window
-  and unknown-time hits. Categories can overlap. These legacy diagnostics remain
-  in ROOT for compatibility but are not displayed in Data Quality: zero suppression
-  means no raw hits is not evidence of missing data.
+  and unknown-time hits. Categories can overlap. In Data quality, select
+  **Layer quality** or **Raw hits per TF · All layers** below the timeframe
+  counters to open the original ROOT histograms. A zero-hit TF can arise from
+  zero suppression, so use coverage information to assess missing data.
 - Data Quality displays numeric Total/Empty/Accepted/Rejected counts and
   `raw_hits_per_tf_l0` through `raw_hits_per_tf_l5` for active layers. Every
   parent contributes, including rejected and zero-hit TFs. A single log-log
@@ -143,7 +144,10 @@ Nominal inputs add 40 plots to the original 18 (35 with tracks).
   (ROOT underflow) separately. Positive
   bins are integer-width through 128 hits and progressively wider thereafter;
   Y is the number of TFs per bin, not a density. Inactive layers have no entries.
-  Window Count Distribution remains; Window Count History is hidden.
+  Window Count Distribution covers the full Builder log. Window Count History
+  shows the most recent 512 parent TFs, using window bounds including empty
+  windows. Unknown values break a line rather than contributing zeros.
+  The same legend toggles each layer in both plots.
 - Each rejected parent emits one `MosaixRejectedTF` JSON line to the EICrecon
   log, containing run/TF IDs, UTC processing Unix milliseconds, selection reason,
   total and per-layer raw hits, time basis and distinct observed window IDs and
@@ -388,8 +392,15 @@ uploads or remote resources are enabled.
   counts are unchanged.
 - **Correlations** compares layer pairs. The top row compares X and the bottom
   row compares Y. Choose **Pairs** (Adjacent by default, or Reference) and
-  **Window** (±0 by default, ±1, ±2 or Overlap) within this view. Older
-  snapshots show only the available comparisons.
+  **Window** (±0 by default, ±1, ±2 or Overlap) within this view.
+  Under **Reference**, select any active layer in **Reference layer**.
+  The chosen layer is always horizontal. New ROOT snapshots retain the existing
+  reference and adjacent maps and add missing unordered pairs as
+  `corr_{axis}{tag}_pair{lower}_l{upper}`. When needed the display transposes both
+  axes, all bins including overflow, and their moments. The choice stays local
+  to the browser, uses the same snapshot while paused and honors **Reset maps**.
+  Older snapshots only allow the configured reference. The signed ΔWindow
+  plots and reconstruction settings keep their original reference.
 - **Data quality** shows timeframe counts, per-layer raw hits per TF and
   the 2D ΔWindow distributions versus elapsed time for the reference layer.
   The 1D ΔWindow histograms remain available in ROOT.
@@ -940,6 +951,18 @@ Snapshot と共通。ROOT ファイルの更新や EOS に依存しないため�
 `mailbox/v*.json` の fit_id と結果ハッシュが一致したときに適用先を表示する。
 Run、版、snapshot、receipt、結果の識別情報に矛盾があれば Fit 表示を停止して
 再取得する。ポーリング間隔より短い中間状態は見えない場合がある。
+
+### 実測用オンライン補正の表示
+
+Alignment の Fit run で選んだ Run に `online_alignment.json` があれば、
+現在の状態・理由、適用中の版、更新数、Rollback 数を表示する。表示中の
+Geometry で採用した Track 数と、測定数・外れ値・端点欠損などの理由別除外数は
+各版の `mille/v*.stats.json` から読み取る。旧記録に内訳がなければ表示を省く。
+
+**Fit candidate** は推定量。固定層のない設定では、全6層について X/Y/Z を µm、
+Rx/Ry/Rz を mrad で表示できる。選択した候補の検証記録があれば別の組を使った
+判定結果と理由を表示する。品質判定を通過しても、受信側が新しい版の適用を記録する
+までは **Not applied** を保つ。実際の移動量は Geometry history で確認する。
 
 ### Chrome 検証
 

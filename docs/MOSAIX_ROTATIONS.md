@@ -14,7 +14,7 @@ Milleとソースで同じ設定を読み、バッチのidentityに設定ファ�
 | mosaix_full.json | Y, Z, Rx, Ry, Rz | 対象外 |
 | mosaix_Rx.json, mosaix_Ry.json, mosaix_Rz.json | 指定した1軸 | 対象外 |
 
-L0/L5を固定し、L1–4のラベルは800000 + 100 × Layer + 軸番号。番号2,3をY,Z（mm）、4,5,6をRx,Ry,Rz（rad）とする。X並進は常に固定する。現行の対称6×2配置では12面の中心の平均がLayer中心に一致する。重心が原点からずれた任意のtile_posesは未対応。
+L0/L5を固定し、L1–4のラベルは800000 + 100 × Layer + 軸番号。番号2,3をY,Z（mm）、4,5,6をRx,Ry,Rz（rad）とする。この従来のモデルではX並進を固定する。[実測の全軸モデル](MOSAIX_MEASURED_ONLINE.md) は番号1をX並進に使い、固定層なしでも計算できる。現行の対称6×2配置では12面の中心の平均がLayer中心に一致する。重心が原点からずれた任意のtile_posesは未対応。
 
 現在の中心をp、Tile位置をc、姿勢をR、Global回転ベクトルの指数写像をQ、並進をtとすると、補正後は
 `c' = p + Q(c − p) + t`、`R' = QR`。MilleではTile中心まわりの回転微分に、並進微分と `axis × (c − p)` の積を加える。Holdoutは基準compactからrotation_history_radを順に適用し、最後に累積Global並進を反映する。Rollbackは保存した絶対変換と履歴を復元する。

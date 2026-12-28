@@ -39,7 +39,7 @@ async function main() {
       const counts = await page.locator('#active article[data-hist]').evaluateAll(nodes =>
         Object.fromEntries(nodes.map(node => [node.dataset.hist,node.querySelector('.count')?.textContent])));
       for (const [name,value] of Object.entries(index.entries)) {
-        if (!/^(hit_xy_|corr_)/.test(name) || counts[name] === 'Inactive') continue;
+        if (!/^(hit_xy_|corr_)/.test(name) || name.includes('_pair') || counts[name] === 'Inactive') continue;
         const delta = start && /^(hit_xy_|corr_)/.test(name) ? start.entries[name] : 0;
         assert.equal(Number(counts[name]?.split(' ')[0].replaceAll(',','')),value-delta,name);
       }
@@ -63,6 +63,25 @@ async function main() {
     await verify(first);
     if (screenshot) await page.screenshot({path:screenshot});
     await click('#reset-maps');
+    if (Object.keys(last.entries).some(key => key.includes('_pair'))) {
+      await page.click('[data-tab=correlations]');
+      await page.selectOption('#pairs','reference');
+      for (const layer of [0,1,2,3,4,5]) {
+        if (!(last.active_layer_mask & (1 << layer))) continue;
+        await page.selectOption('#reference',String(layer));
+        await page.waitForSelector('#refresh:enabled');
+        assert(await page.isHidden('#notice'), await page.textContent('#notice'));
+        const sheet = page.locator('#active .correlations:not([hidden])');
+        assert.equal(await sheet.getAttribute('data-snapshot'),String(last.snapshot_id));
+        assert.equal(await sheet.locator('.count').count(),10);
+        for (const value of await sheet.locator('.count').allTextContents())
+          assert(['Inactive','0 entries'].includes(value), value);
+      }
+      await page.selectOption('#reference',String(last.reference_layer));
+      await page.waitForSelector('#refresh:enabled');
+      await page.selectOption('#pairs','adjacent');
+      await page.click('[data-tab=hits]');
+    }
     await verify(last);
     await click('#cumulative');
     await verify();

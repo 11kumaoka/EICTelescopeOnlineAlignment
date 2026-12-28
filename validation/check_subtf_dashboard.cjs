@@ -28,7 +28,7 @@ async function main() {
         const meta = JSON.parse(fs.readFileSync(path.join(root,run,'snapshots/latest.json')));
         assert.equal(await page.locator('#active .quality article').count(),1 +
           Number('raw_hits_per_tf_l0' in meta.entries) + Number('pixel_mask_counts' in meta.entries));
-        assert.deepEqual(await page.locator('#subtf h3').allTextContents(),['Window Count Distribution']);
+        assert.deepEqual(await page.locator('#subtf h3').allTextContents(),['Window Count Distribution','Window Count History']);
         const labels = await page.locator('#subtf button').allTextContents();
         if (run==='hit5') assert.equal(labels[5],'L5 · Inactive');
         if (name==='missing' || name==='mismatch') {

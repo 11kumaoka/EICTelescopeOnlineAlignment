@@ -216,9 +216,9 @@ def main():
     parser.add_argument('--profile-stream', action='store_true', help='Journal MXTF projections and ACK times')
     parser.add_argument('--sync-mode', choices=('periodic-trigger', 'hit-correlation'),
                         default='periodic-trigger')
-    parser.add_argument('--skip-reversed-stf', action='store_true',
+    parser.add_argument('--skip-reversed-stf', action=argparse.BooleanOptionalAction, default=None,
                         help='In periodic-trigger mode, skip the STF for all active layers if any layer '
-                             'has a reversed or ambiguous per-GTA Window16 transition')
+                             'has a reversed or ambiguous per-GTA Window16 transition (default on for periodic MXTF)')
     parser.add_argument('--reference-layer', type=int, default=0)
     parser.add_argument('--calibration-min-pairs', type=int, default=20)
     parser.add_argument('--calibration-buffer-ms', type=int, default=100)
@@ -229,6 +229,8 @@ def main():
     parser.add_argument('--hit-lag-windows', type=int, default=4)
     parser.add_argument('--tf-width-us', type=int, default=600)
     args = parser.parse_args()
+    if args.skip_reversed_stf is None:
+        args.skip_reversed_stf = bool(args.mxtf_sender) and args.sync_mode == 'periodic-trigger'
     if args.skip_reversed_stf and args.sync_mode != 'periodic-trigger':
         parser.error('--skip-reversed-stf requires --sync-mode periodic-trigger')
     if args.profile_stream and not args.mxtf_sender:

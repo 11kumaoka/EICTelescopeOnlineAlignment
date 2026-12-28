@@ -63,6 +63,7 @@ struct Batch {
 #ifdef TELESCOPE_MILLE_ZMQ
   versioned::VersionBatch current;
   std::string snapshotHash;
+  std::array<double,6> layerXmm{};
   uint64_t resolved = 0;
   std::map<std::string, uint64_t> rejected{{"outlier",0}, {"invalidState",0},
                                            {"measurementCount",0}, {"duplicateLayer",0}};
@@ -83,18 +84,21 @@ class MosaixMilleProcessor final : public JEventProcessor {
   bool diagnostics, auditFailures;
   size_t batchSize;
   std::optional<uint64_t> run;
-#ifdef TELESCOPE_MILLE_ZMQ
   Json identity;
+#ifdef TELESCOPE_MILLE_ZMQ
   std::string runId;
 
   void seal(Alignment::Version version, Batch& state) {
     auto& current = state.current;
     bool full = current.events.size() == batchSize;
-    versioned::publish(current, batchSize, {{"schema","mosaix-versioned-mille-batch-v1"},
+    Json receipt = {{"schema","mosaix-versioned-mille-batch-v1"},
         {"identity",identity},{"snapshot_sha256",state.snapshotHash},{"run_id",runId},
         {"fit_id",::telescope::mosaixDigest(Json::array({runId,*run,state.snapshotHash,current.ordinal}))},
         {"parent_version",version},{"version",version},{"run_number",*run},{"batch_size",batchSize},
-        {"status",full ? "pending" : "incomplete"},{"applied",false},{"sealed_unix_ns",nowNs()}});
+        {"status",full ? "pending" : "incomplete"},{"applied",false},{"sealed_unix_ns",nowNs()}};
+    // Anchor the no-fixed-plane constraints to the ACTS snapshot of THIS fit.
+    if (::telescope::mosaixFixedLayers(identity).empty()) receipt["layer_x_mm"] = state.layerXmm;
+    versioned::publish(current, batchSize, std::move(receipt));
     if (full) {
       current.events.clear();
       ++current.ordinal;
@@ -125,10 +129,13 @@ class MosaixMilleProcessor final : public JEventProcessor {
   void initializeSensors(const ActsGeometryProvider& geometry) {
     requireDeterministicGeometry(geometry);
     auto manager = GetApplication()->GetJParameterManager();
+#ifdef TELESCOPE_MILLE_ZMQ
     if (batchSize) {
       identity = ::telescope::mosaixIdentity(*GetApplication(), false);
       runId = manager->GetParameterValue<std::string>("telescope_zmq_source:run_id");
-    } else {
+    } else
+#endif
+    {
       identity = ::telescope::mosaixSettings(manager->GetParameterValue<std::string>("MosaixSplitting:alignmentConfig"));
     }
     if (auditFailures) identity["derivative_failure_audit"] = true;
@@ -356,6 +363,7 @@ public:
       Json positions = Json::array();
       for (const auto& [volume, sensor] : sensors) {
         const auto center = sensor.surface->center(context->geometry);
+        state.layerXmm.at(sensor.layer) += center.x() / 12.;
         positions.push_back({{"volume",volume},{"layer",sensor.layer},{"tile",sensor.tile},
                              {"transform",matrix(sensor.surface->localToGlobalTransform(context->geometry).matrix())},
                              {"center_mm",{center.x(),center.y(),center.z()}}});

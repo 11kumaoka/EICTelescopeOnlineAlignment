@@ -142,10 +142,10 @@ def _validate(c):
     if type(cut) not in (int, float) or not 0 < cut < math.inf:
         raise ValueError("Expected positive finite CKF cut")
     alignment = c["alignment"]
-    optional = ("min_layers", "require_endpoints", "fit_only")
+    optional = ("min_layers", "require_endpoints", "fit_only", "online", "mode", "fixed_layers")
     _fields(alignment, "accepted_tracks_per_batch diagnostics" +
             "".join(" " + key for key in optional if isinstance(alignment, dict) and key in alignment))
-    if any(type(alignment.get(key, False)) is not bool for key in ("require_endpoints", "fit_only")):
+    if any(type(alignment.get(key, False)) is not bool for key in ("require_endpoints", "fit_only", "online")):
         raise ValueError("Expected boolean alignment switches")
     if alignment.get("require_endpoints") and alignment.get("min_layers") != 5:
         raise ValueError("require_endpoints requires min_layers=5")
@@ -154,6 +154,21 @@ def _validate(c):
         if len(tracking.get("layers", layers)) != 6:
             raise ValueError("min_layers requires six tracking layers")
     _integer(c["alignment"]["accepted_tracks_per_batch"])
+    if alignment.get("online") or "fixed_layers" in alignment or "mode" in alignment:
+        if len(tracking.get("layers", layers)) != 6:
+            raise ValueError("Measured rigid alignment requires all six tracking layers")
+        if alignment.get("fit_only"):
+            raise ValueError("Online alignment and post-run Fit only are mutually exclusive")
+        if alignment.get("mode", "yz") not in ("yz", "yzrx", "xyzrxyz"):
+            raise ValueError("Expected yz, yzrx or xyzrxyz")
+        refs = alignment.get("fixed_layers", [0, 5])
+        if (not isinstance(refs, list) or len(refs) not in (0, 2)
+                or any(type(i) is not int or i not in layers for i in refs)
+                or refs != sorted(set(refs))
+                or (alignment.get("require_endpoints") and refs not in ([], [0, 5]))):
+            raise ValueError("Choose no fixed layers or two ordered references compatible with selection")
+        if alignment.get("online") and alignment["accepted_tracks_per_batch"] < 15:
+            raise ValueError("Online approval requires at least 15 independent validation TFs")
     monitoring = c["monitoring"]
     if isinstance(monitoring, dict) and "builder_acquisition" in monitoring:
         _fields(monitoring, "reference_layer snapshots builder_acquisition")
@@ -191,6 +206,16 @@ def _parameters(c, run):
     elif _five_planes(c):
         selection = {"MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask": 31,
                      "MosaixSplitting:alignmentConfig": str(run / "alignment.json")}
+    if c["alignment"].get("online") or {"mode", "fixed_layers"} & c["alignment"].keys():
+        selection["MosaixSplitting:alignmentConfig"] = str(run / "alignment.json")
+    if c["alignment"].get("online"):
+        alignment_source = {source + "alignment_mailbox": str(run / "mailbox"),
+                            source + "mosaix_measured": 1,
+                            source + "mosaix_quality_policy": str(run / "measured_policy.json")}
+    else:
+        alignment_source = {source + "alignment_volume": encode(4, 0, 0, 0),
+                            source + "alignment_first_sequence": str(2**64 - 1),
+                            source + "alignment_global_y_mm": 0}
     if "max_raw_hits_per_tf" in c:
         selection["MosaixTimeframeSelection:max_raw_hits_per_tf"] = c["max_raw_hits_per_tf"]
     if "pixel_mask_file" in c:
@@ -217,11 +242,8 @@ def _parameters(c, run):
         "MosaixTracking:MosaixCKF:Chi2CutOff": c["tracking"]["chi2_cut_off"],
         "mosaix_child_audit:output": files["children"],
         "mosaix_tracking_audit:output": files["tracks"],
-        # Initialize the existing alignment context without scheduling a physical shift.
         "MosaixSplitting:eventAlignment": 1,
-        source + "alignment_volume": encode(4, 0, 0, 0),
-        source + "alignment_first_sequence": str(2**64 - 1),
-        source + "alignment_global_y_mm": 0,
+        **alignment_source,
         "MosaixMille:output": files["alignment"],
         "MosaixMille:versioned": 1,
         "MosaixMille:diagnostics": int(c["alignment"]["diagnostics"]),
@@ -309,6 +331,8 @@ def _inspect(run):
         names.append("pixel_mask.json")
     if "alignment.json" in frozen["sha256"]:
         names.append("alignment.json")
+    if frozen["config"]["alignment"].get("online"):
+        names.append("measured_policy.json")
     for name in names:
         path = run / name
         if path.is_symlink() or not path.is_file() or _digest(path) != frozen["sha256"][name]:
@@ -405,6 +429,17 @@ def configure(config_file, *, reprocess_of=None):
             if "layers" in c["tracking"] or c["alignment"].get("min_layers") == 5:
                 used = sorted(c["tracking"].get("layers", c["active_layers"]))
                 model.update(active_layers=used, fixed_layers=[used[0], used[-1]], target_layers=used[1:-1])
+            a = c["alignment"]
+            if a.get("online") or "mode" in a or "fixed_layers" in a:
+                refs = a.get("fixed_layers", [0, 5])
+                model.update(active_layers=list(range(6)), fixed_layers=refs,
+                             target_layers=[i for i in range(6) if i not in refs],
+                             mode=a.get("mode", "yz"))
+            if a.get("online"):
+                from calibration.alignment.measured_online import policy_document
+                policy_file = run / "measured_policy.json"
+                _save(policy_file, policy_document())
+                manifest["sha256"][policy_file.name] = _digest(policy_file)
             if c["alignment"].get("min_layers") == 5:
                 model["min_layers"] = 5
                 if c["alignment"].get("require_endpoints"):
@@ -494,6 +529,12 @@ def _preflight(run, saved):
     _validate_frozen(run, saved)
     if {p.name for p in run.iterdir()} != {"manifest.json", "state.json", *saved["manifest"]["sha256"]}:
         raise FileExistsError("Run contains existing outputs or an earlier start attempt")
+    if saved["manifest"]["config"]["alignment"].get("online"):
+        from calibration.alignment.measured_online import policy_document
+        from research_common import prefix
+        prefix()
+        if _read(run / "measured_policy.json") != policy_document():
+            raise ValueError("Unexpected measured quality policy")
     original = _read(run / "environment.json")
     if (os.getenv("TESTBENCH_IMAGE") != IMAGE or original["image"] != IMAGE
             or not Path("/.dockerenv").exists() or platform.machine() != "x86_64"):
@@ -717,7 +758,13 @@ def _supervise(run, state, manifest, log):
                             raise ProcessLookupError(child.pid)
                         state.update(state="running", receiver=receiver, ready_at=_now())
                         _save(run / "state.json", state)
-                        _watch_drain(run, state, child)
+                        if manifest["config"]["alignment"].get("online"):
+                            from calibration.alignment.measured_online import supervise
+                            with supervise(run, manifest, log) as worker:
+                                _watch_drain(run, state, child)
+                            state["alignment_fit"] = worker.summary()
+                        else:
+                            _watch_drain(run, state, child)
                         break
                     time.sleep(.05)
             finally:

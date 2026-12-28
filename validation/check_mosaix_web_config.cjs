@@ -45,6 +45,16 @@ assert.equal(endpoints.alignment.fit_only,true);
 assert.equal(endpoints.monitoring.builder_acquisition,true);
 assert.ok(!("layers" in endpoints.tracking));
 fields.fit_only.checked = fields.builder_acquisition.checked = false;
+fields.batch.value = "50";
+fields.online.checked = true;
+fields.alignment_mode.value = "xyzrxyz";
+assert.deepEqual(configure("run93","endpoints").alignment, {
+  accepted_tracks_per_batch:50,diagnostics:false,min_layers:5,require_endpoints:true,
+  online:true,mode:"xyzrxyz",fixed_layers:[]
+});
+fields.fixed_layers.value = "1,4";
+assert.deepEqual(configure("run93","any5").alignment.fixed_layers,[1,4]);
+fields.online.checked = false;
 for (const [name,used] of [["run93",[0,1,2,4,5]],["moved",[0,1,3,4,5]]]) {
   const excluded = configure(name,"exclude");
   assert.deepEqual(excluded.tracking.layers,used);

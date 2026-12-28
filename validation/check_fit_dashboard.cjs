@@ -133,7 +133,7 @@ async function replay(browser) {
     fs.renameSync(file+'.tmp',file);
   };
   for (const file of ['mailbox/v0.json','mille/surfaces.json','mille/v0.surfaces.json']) copy(file);
-  copy('mille/v0.stats.json',{batch_sequence:0,batch_tracks:432,accepted_tracks:432,eos:false});
+  copy('mille/v0.stats.json',{batch_sequence:0,batch_tracks:432,accepted_tracks:432,resolved_tracks:436,rejected:{outlier:4},eos:false});
   await visit(browser,[root],async page=>{
     await page.selectOption('#interval','1');
     const snapshot = await page.getAttribute('#active','data-snapshot');
@@ -143,9 +143,11 @@ async function replay(browser) {
       console.log(status, 'at snapshot',snapshot);
     };
     await state('collecting');
+    assert.match(await page.textContent('.fit-selection'), /432 \/ 436 tracks accepted/);
+    assert.match(await page.textContent('.fit-selection'), /Outlier 4/);
     const id = await page.textContent('.fit-detail code');
     copy('mille/v0-batch-0.complete.json');
-    copy('mille/v0.stats.json',{batch_sequence:1,batch_tracks:0,accepted_tracks:1000,eos:true});
+    copy('mille/v0.stats.json',{batch_sequence:1,batch_tracks:0,accepted_tracks:1000,resolved_tracks:1004,rejected:{outlier:4},eos:true});
     await state('pending');
     assert.equal(await page.textContent('.fit-detail code'),id);
     const result = 'mailbox/jobs/v0-batch-0/result.json';

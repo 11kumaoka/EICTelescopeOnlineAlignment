@@ -80,6 +80,8 @@ function render(d) {
   list("details",{...(order ? {"DAQ → Layer": order.map((p,i)=>planeLabel(p,i)).join(" / ")} : {}),"開始":time(s.started_at),"終了":time(s.ended_at),"終了理由":s.reason ?? p.reason,
     "受付終了理由":s.termination_reason ?? p.reason,"Drain":s.drain_timed_out ? "タイムアウト" : p.drained ? "完了" : s.phase ?? "—",
     "外部 EOS 受信":yes(s.external_eos_received),"終了コード":s.exit_code,
+    ...(d.online ? {"Geometry":"v" + d.online.version,"Online alignment":d.online.state,
+      "判定":d.online.reason,"更新 / 復元":d.online.updates + " / " + d.online.rollbacks} : {}),
     "Physics Events":r.events,"Resolved Tracks":r.tracks,"Alignment 採用 Track":r.selected,
     "完成 Batch":r.complete_batches,"未完成 Batch の Track":r.partial_tracks,"保存先":d.directory});
   list("results",{"総合判定":r.passed,"TF 完全性":r.accepted_tf_complete,"Receiver ACK":r.ack_identity_verified,
@@ -188,7 +190,9 @@ function config() {
     alignment:{accepted_tracks_per_batch:num("batch"),diagnostics:flag("diagnostics"),
       ...(mode === "any5" || mode === "endpoints" ? {min_layers:5} : {}),
       ...(mode === "endpoints" ? {require_endpoints:true} : {}),
-      ...(flag("fit_only") ? {fit_only:true} : {})},
+      ...(flag("online") ? {online:true,mode:val("alignment_mode"),
+          fixed_layers:val("fixed_layers") ? val("fixed_layers").split(",").map(Number) : []} :
+          flag("fit_only") ? {fit_only:true} : {})},
     monitoring:{reference_layer:num("reference"),snapshots:flag("snapshots"),
       ...(flag("builder_acquisition") ? {builder_acquisition:true} : {})},output_directory:val("output")};
 }
@@ -234,6 +238,25 @@ async function init() {
   fields.clustering.checked = c.clustering;
   fields.diagnostics.checked = c.alignment.diagnostics;
   fields.fit_only.checked = c.alignment.fit_only ?? false;
+  for (let a=0;a<6;a++) for (let b=a+1;b<6;b++)
+    fields.fixed_layers.add(new Option("L"+a+" / L"+b,[a,b].join(",")));
+  fields.online.onchange = () => {
+    const online = fields.online.checked;
+    fields.fit_only.disabled = online;
+    fields.alignment_mode.disabled = fields.fixed_layers.disabled = !online;
+    if (online) {
+      fields.fit_only.checked = false;
+      fields.batch.value = 50;
+      if (planeOrder()) fields.plane06Mode.value = "endpoints";
+      detector();
+    }
+  };
+  fields.fixed_layers.onchange = () => {
+    if (plane06Mode()==="endpoints" && fields.fixed_layers.value && fields.fixed_layers.value!=="0,5") {
+      fields.plane06Mode.value = "any5";
+      detector();
+    }
+  };
   fields.snapshots.checked = c.monitoring.snapshots;
   fields.builder_acquisition.checked = c.monitoring.builder_acquisition ?? false;
   for (let i=0;i<6;i++) {

@@ -13,16 +13,18 @@ struct MosaixParameter {
   const char* name;
   int label(int layer) const { return 800001 + 100 * layer + column; }
 };
-inline constexpr std::array<MosaixParameter,5> mosaixParameters{{
-    {1,"Y","global_y"}, {2,"Z","global_z"}, {3,"Rx","global_rx"},
+inline constexpr std::array<MosaixParameter,6> mosaixParameters{{
+    {0,"X","global_x"}, {1,"Y","global_y"}, {2,"Z","global_z"}, {3,"Rx","global_rx"},
     {4,"Ry","global_ry"}, {5,"Rz","global_rz"}}};
 
 inline std::vector<MosaixParameter> mosaixModel(const std::string& mode) {
   const auto& p = mosaixParameters;
-  if (mode == "yz") return {p[0],p[1]};
-  if (mode == "yzrx") return {p[0],p[1],p[2]};
-  if (mode == "full") return {p.begin(),p.end()};
-  for (int i=2; i<5; ++i)
+  if (mode == "yz") return {p[1],p[2]};
+  if (mode == "yzrx") return {p[1],p[2],p[3]};
+  // Keep old diagnostic receipts decodable. Only xyzrxyz includes the beam axis.
+  if (mode == "full") return {p.begin()+1,p.end()};
+  if (mode == "xyzrxyz") return {p.begin(),p.end()};
+  for (int i=3; i<6; ++i)
     if (mode == p[i].axis) return {p[i]};
   throw std::invalid_argument("Unknown MOSAIX alignment mode");
 }
@@ -51,9 +53,24 @@ inline std::vector<int> mosaixActiveLayers(const nlohmann::json& config) {
   return active;
 }
 
+inline std::vector<int> mosaixFixedLayers(const nlohmann::json& config) {
+  const auto fixed = config.value("fixed_layers", nlohmann::json::array({0,5}));
+  if (fixed.is_array() && fixed.empty()) {
+    const auto mode = config.value("mode", "");
+    if (mode == "yz" || mode == "yzrx" || mode == "xyzrxyz") return {};
+    throw std::invalid_argument("All-layer alignment requires an explicit supported mode");
+  }
+  return mosaixLayers(fixed);
+}
+
 inline std::vector<int> mosaixTargets(const nlohmann::json& config) {
-  auto fixed = mosaixLayers(config.value("fixed_layers", nlohmann::json::array({0,5})));
+  const auto fixed = mosaixFixedLayers(config);
   const auto active = mosaixActiveLayers(config);
+  if (fixed.empty()) {
+    if (config.contains("target_layers") && mosaixLayers(config.at("target_layers")) != active)
+      throw std::invalid_argument("All-layer alignment requires all active targets");
+    return active;
+  }
   if (fixed.size()!=2 || !std::includes(active.begin(),active.end(),fixed.begin(),fixed.end()))
     throw std::invalid_argument("Expected two active MOSAIX reference layers");
   std::vector<int> available;
@@ -64,6 +81,16 @@ inline std::vector<int> mosaixTargets(const nlohmann::json& config) {
   if (!std::includes(available.begin(),available.end(),targets.begin(),targets.end()))
     throw std::invalid_argument("Cannot move a reference layer");
   return targets;
+}
+
+inline std::size_t mosaixFitRank(const nlohmann::json& config) {
+  const auto model = mosaixModel(config.value("mode","yz"));
+  auto n = mosaixTargets(config).size() * model.size();
+  // The worker removes a constant and linear trend from each translation,
+  // and a common rotation from each rotation axis, with no fixed plane.
+  if (mosaixFixedLayers(config).empty())
+    for (const auto& p : model) n -= (p.column < 3 ? 2 : 1);
+  return n;
 }
 
 inline nlohmann::json mosaixSettings(const std::string& path) {
@@ -78,7 +105,7 @@ inline nlohmann::json mosaixSettings(const std::string& path) {
                      config.contains("min_layers")+config.contains("require_endpoints"))
     throw std::invalid_argument("Invalid MOSAIX alignment configuration");
   auto targets = mosaixTargets(config);
-  auto fixed = mosaixLayers(config.at("fixed_layers"));
+  auto fixed = mosaixFixedLayers(config);
   Json fields = Json::object();
   if (config.contains("min_layers")) {
     if (!config.at("min_layers").is_number_integer() || config.at("min_layers") != 5 ||
@@ -90,12 +117,12 @@ inline nlohmann::json mosaixSettings(const std::string& path) {
     if (!config.at("require_endpoints").is_boolean())
       throw std::invalid_argument("require_endpoints must be boolean");
     if (config.at("require_endpoints").get<bool>()) {
-      if (!fields.contains("min_layers") || fixed != std::vector<int>{0,5})
-        throw std::invalid_argument("require_endpoints requires min_layers=5 with fixed layers 0 and 5");
+      if (!fields.contains("min_layers") || (!fixed.empty() && fixed != std::vector<int>{0,5}))
+        throw std::invalid_argument("require_endpoints requires min_layers=5 and both endpoints as references or no fixed layer");
       fields["require_endpoints"] = true;
     }
   }
-  if (mode!="yz") fields["mode"]=mode;
+  if (mode!="yz" || fixed.empty()) fields["mode"]=mode;
   // Keep the historical identity byte-for-byte for existing runs.
   if (config.contains("active_layers")) fields["active_layers"] = mosaixActiveLayers(config);
   if (fixed!=std::vector<int>{0,5} || config.contains("target_layers") || config.contains("active_layers")) {

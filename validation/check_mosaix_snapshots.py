@@ -42,7 +42,9 @@ def read_snapshot(directory, meta, aligned=True, run_id="mxtf-monitor"):
         require(versions == {"0": 2, "1": 3}, versions)
     require(source.Get("timeframes").GetBinContent(1) == count, meta)
     names = {key.GetName() for key in source.GetListOfKeys()} - {"snapshot_metadata"}
-    require(len(names) == 106 and names == meta["entries"].keys(), names)
+    selectable = {f"corr_{a}{tag}_pair{i}_l{j}" for a in "xy" for tag in ("", "_w0", "_w1", "_w2")
+                  for i in range(1, 6) for j in range(i+2, 6)}
+    require(selectable <= names and len(names) == 106 + len(selectable) and names == meta["entries"].keys(), names)
     for i in range(6):
         require(meta["entries"][f"raw_hits_per_tf_l{i}"] == count, meta)
     for key in names:

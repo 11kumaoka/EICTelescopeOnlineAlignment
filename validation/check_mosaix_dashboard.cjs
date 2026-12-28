@@ -73,7 +73,7 @@ async function verify(page, meta, screenshot = '') {
     delete counts.pixel_mask_counts;
   }
   for (const name of Object.keys(entries)) {
-    if (name.startsWith('delta_window_')) delete entries[name];
+    if (name.startsWith('delta_window_') || name.includes('_pair')) delete entries[name];
   }
   assert.deepEqual(counts, entries);
   const adjacent = Object.hasOwn(counts, 'corr_x_adj0_l1');
@@ -92,6 +92,15 @@ async function verify(page, meta, screenshot = '') {
       return Math.round(n.getBoundingClientRect().top);
     }));
     if (view !== 'quality') assert.equal(new Set(positions).size, 2);
+    if (view === 'quality') {
+      for (const name of ['layer_quality', 'raw_hits_per_tf']) {
+        if (!Object.hasOwn(meta.entries, name)) continue;
+        await page.click('[data-diagnostic=' + name + ']');
+        await page.waitForSelector('#detail svg.root_canvas');
+        assert((await page.textContent('dialog strong')).includes(name));
+        await page.click('#close');
+      }
+    }
     if (screenshot) {
       await page.mouse.move(0, 0);
       await page.screenshot({path: path.join(output, screenshot + '-' + view + '.png')});

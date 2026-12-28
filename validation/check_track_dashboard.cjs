@@ -43,7 +43,7 @@ async function verify(page, directory, name) {
   const extra = meta.mean_tracks_window ? 3 : 0;
   const hidden = ['layer_quality', 'raw_hits_per_tf'].filter(k => k in meta.entries);
   const raw = Object.keys(meta.entries).filter(k => k.startsWith('raw_hits_per_tf_l'));
-  hidden.push(...raw);
+  hidden.push(...raw, ...Object.keys(meta.entries).filter(k => k.includes('_pair') || k.startsWith('delta_window_')));
   assert.equal(await page.locator('#active .raw-overlay .plot svg.root_canvas').count(), Number(raw.length > 0));
   assert.equal(await page.locator('#active article').count(),
     Object.keys(meta.entries).length - hidden.length + Number(raw.length > 0) + (extra ? 2 : 0));

@@ -10,6 +10,13 @@ def compare_snapshot(final, snap, meta):
         if not pairs <= meta["entries"].keys():
             raise ValueError("Incomplete adjacent correlations")
         expected += len(pairs)
+        # Older snapshots contain only a run reference and adjacent pairs.
+        if any("_pair" in key for key in meta["entries"]):
+            other = {f"corr_{axis}{tag}_pair{i}_l{j}" for axis in "xy" for tag in tags
+                     for i in range(6) for j in range(i+2, 6) if meta["reference_layer"] not in (i, j)}
+            if not other <= meta["entries"].keys():
+                raise ValueError("Incomplete selectable reference correlations")
+            expected += len(other)
     if "raw_hits_per_tf" in meta["entries"]:
         expected += 1
         if meta["entries"]["raw_hits_per_tf"] != meta["timeframes"]:

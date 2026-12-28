@@ -60,6 +60,9 @@ strong {font-size:14px;font-weight:630}
 .hits .plot {height:clamp(218px,calc(50vh - 211px),470px)}
 .quality .plot {height:clamp(260px,33vh,420px)}
 .tf-quality-summary,.raw-overlay {grid-column:1/-1}
+.quality-diagnostics {display:flex;flex-wrap:wrap;align-items:center;gap:10px;padding:0 14px 14px}
+.quality-diagnostics button {padding:6px 10px;border:1px solid var(--border);border-radius:6px;color:var(--teal)}
+.quality-diagnostics button:hover {background:#e4f6f3}
 .raw-overlay .plot {height:clamp(300px,43vh,520px)}
 .raw-legend {display:flex;flex-wrap:wrap;gap:7px;padding:10px 14px 0}
 .raw-legend button {font-size:13px;border:1px solid var(--border);padding:6px 9px;border-radius:6px}
@@ -168,7 +171,12 @@ dialog::backdrop {background:#0c2039a6}
 #fits h2:last-child {margin-top:8px;padding-top:16px;border-top:1px solid var(--border)}
 #fits select {max-width:50vw}
 .fit-charts {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));gap:12px}
-.fit-charts strong {display:flex;align-items:center;gap:12px}
+.fit-charts strong {display:flex;align-items:center;flex-wrap:wrap;gap:6px 12px}
+.fit-summary {background:white;border:1px solid var(--border);border-radius:9px;font-variant-numeric:tabular-nums}
+.fit-summary .align-heading + .align-heading {border-top:1px solid var(--border)}
+.fit-summary .fit-selection {gap:6px 16px}
+.fit-summary .fit-selection span {color:var(--muted)}
+.fit-warning,.online-state:is([data-state=rejected],[data-state=rollback],[data-state=failed]) strong {color:#9d441a}
 .fit-charts .layer-key:first-child {margin-left:auto}
 .fit-bottom {display:grid;grid-template-columns:minmax(425px,2fr) minmax(0,3fr);gap:12px}
 .fit-bottom :is(th,td) {padding:6px 10px}

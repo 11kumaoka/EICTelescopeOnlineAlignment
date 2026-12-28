@@ -107,6 +107,8 @@ def read_root(root, reference, hit_counts, correlation_counts, *, windows=False)
              for prefix in ("delta_window", "delta_time", *(f"corr_{a}_w{r}" for a in "xy" for r in range(3)))} if windows else set()
     tags = ("", "_w0", "_w1", "_w2") if windows else ("",)
     extra.update(f"corr_{a}{tag}_adj{i}_l{i+1}" for a in "xy" for tag in tags for i in range(5))
+    extra.update(f"corr_{a}{tag}_pair{i}_l{j}" for a in "xy" for tag in tags
+                 for i in range(6) for j in range(i+2, 6) if reference not in (i, j))
     if {key.GetName() for key in source.GetListOfKeys()} != expected.keys() | extra | {"timeframes", "layer_quality", "raw_hits_per_tf", "pixel_mask_counts", "hot_channels"} | {f"raw_hits_per_tf_l{i}" for i in range(6)}:
         raise ValueError("Unexpected ROOT histogram inventory")
     for name, count in expected.items():
@@ -127,6 +129,10 @@ def verify_board(source, geometry, output):
     assert {child["tfID"] for child in children} == {1}
     for coord, axis in ((1, "x"), (2, "y")):
         hist = source.Get(f"corr_{axis}_ref0_l1")
+        pair = source.Get(f"corr_{axis}_pair1_l4")
+        assert pair.GetEntries() == 1
+        assert pair.GetBinContent(pair.FindBin(geometry.pixel_global(1, 0, 120, 30)[coord],
+                                               geometry.pixel_global(4, 0, 120, 30)[coord])) == 1
         reference = geometry.pixel_global(0, 0, 120, 30)[coord]
         shifted = geometry.pixel_global(1, 0, 120, 30)[coord]
         nominal = Geometry().pixel_global(1, 0, 120, 30)[coord]

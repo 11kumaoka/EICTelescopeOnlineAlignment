@@ -6,7 +6,7 @@ from pathlib import Path
 import tempfile
 import time
 
-from calibration.alignment.mosaix import model, estimates, layer_moves, parse_result
+from calibration.alignment.mosaix import model, estimates, layer_moves, parse_result, fit_rank
 from geometry.mosaix import encode
 from research_common import digest
 
@@ -56,7 +56,7 @@ def build_candidate(mailbox, batches, parent, batch):
     if any(m[key] != fit[key] for key in keys):
         raise ValueError('Pede lineage mismatch')
     mapping = model(active['identity'])
-    if (fit['status'] not in ('fitted', 'fitted_with_warnings') or fit['rank'] != len(mapping)
+    if (fit['status'] not in ('fitted', 'fitted_with_warnings') or fit['rank'] != fit_rank(active['identity'])
             or fit['exit_code'] != 0 or fit['applied'] is not False
             or fit['holdout_validated'] is not False):
         raise ValueError('Ineligible fit')

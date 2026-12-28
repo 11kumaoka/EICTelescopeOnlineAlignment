@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import re
 import shutil
 from pathlib import Path
 import subprocess
@@ -14,6 +15,7 @@ import numpy as np
 from calibration.alignment.mille import profile, records
 from calibration.alignment.pede import read_pede
 from calibration.alignment.mosaix import LABELS as LABELS, parse_result, model, estimates
+from calibration.alignment import mosaix_gauge
 from calibration.reconstruction.operations import environment
 from research_common import digest, prefix, write_json
 
@@ -26,16 +28,55 @@ def publish_json(path, data):
     temporary.replace(path)
 
 
+def _check_rigid_rows(block, identity, mapping):
+    """Check each ordered layer pair, including a missing layer or zero derivatives.
+
+    Mille omits zero coefficients. An individual track parallel to the beam
+    can carry no X derivative even when other tracks determine that axis.
+    """
+    active = sorted(identity.get("active_layers", range(6)))
+    n = len(block)//2
+    if len(block) != 2*n or n not in (len(active), identity.get("min_layers")):
+        raise ValueError("Invalid MOSAIX measurement count")
+    targets = {layer for layer, _ in mapping.values()}
+    pairs = []
+    for i in range(0, len(block), 2):
+        keys = block[i][3].keys() | block[i+1][3].keys()
+        if not keys <= mapping.keys():
+            raise ValueError("Unexpected MOSAIX label")
+        pair = {mapping[key][0] for key in keys}
+        if len(pair) > 1:
+            raise ValueError("Mixed MOSAIX layers in one measurement")
+        pairs.append(next(iter(pair), None))
+    # For a fixed reference both rows have only local derivatives. A movable
+    # layer has at least the transverse translation derivatives.
+    missing = [None] if n == len(active) else active
+    for skipped in missing:
+        if identity.get("require_endpoints") and skipped in (0, 5):
+            continue
+        if pairs == [i if i in targets else None for i in active if i != skipped]:
+            return
+    raise ValueError("MOSAIX measurement order or required endpoint mismatch")
+
+
 def independent_solution(binary, labels, count, mosaix, layer_count=6, min_layers=None,
-                         require_endpoints=False):
+                         require_endpoints=False, *, identity=None, projection=None):
+    """Return physical parameters and the normal matrix in *independent* coordinates."""
     normal = np.zeros((len(labels), len(labels)))
     rhs = np.zeros(len(labels))
     observed = set()
     decoded = 0
+    rigid = identity is not None and (projection is not None or identity.get("mode") == "xyzrxyz")
+    if rigid:
+        mapping = model(identity)
+        if list(mapping) != labels or (not identity.get("fixed_layers", [0, 5]) and projection is None):
+            raise ValueError("MOSAIX rigid model or gauge mismatch")
     for block in records(binary):
         decoded += 1
         keys = {key for row in block for key in row[3]}
-        if mosaix:
+        if rigid:
+            _check_rigid_rows(block, identity, mapping)
+        elif mosaix:
             expected = set(labels)
             # The writer sorts by layer. The two measurements at each fixed
             # endpoint have local derivatives only, even in five-layer tracks.
@@ -58,11 +99,20 @@ def independent_solution(binary, labels, count, mosaix, layer_count=6, min_layer
         info, values, _ = profile(block, labels, require_global_rank=False)
         normal += info
         rhs += values
-    if decoded != count or observed != set(labels) or np.linalg.matrix_rank(normal) != len(labels):
+    if projection is not None:
+        normal = projection.T @ normal @ projection
+        rhs = projection.T @ rhs
+    if rigid:
+        normal = (normal + normal.T) / 2
+    if decoded != count or observed != set(labels) or np.linalg.matrix_rank(normal) != len(normal):
         raise ValueError("Versioned Mille record count, label map or rank mismatch")
     if not all(math.isfinite(x) for x in (*rhs, *normal.flat)):
         raise ValueError("Non-finite Mille fit")
+    if rigid:
+        np.linalg.cholesky(normal)  # no priors or pseudoinverse to mask a weak direction
     expected = np.linalg.solve(normal, rhs)
+    if projection is not None:
+        expected = projection @ expected
     return expected, normal
 
 
@@ -77,10 +127,15 @@ def normalized_spectrum(normal):
     return dict(eigenvalues=eigenvalues.tolist(), condition_number=float(eigenvalues[-1]/eigenvalues[0]))
 
 
-def pede_errors(normal, identity):
+def _covariance(normal, projection):
+    cov = np.linalg.inv(normal)
+    return cov if projection is None else projection @ cov @ projection.T
+
+
+def pede_errors(normal, identity, projection=None):
     # Keep the original translation-only cross-check and its fixture contract.
-    if identity.get("mode", "yz") == "yz":
-        return np.sqrt(np.linalg.inv(normal).diagonal())
+    if projection is not None or identity.get("mode", "yz") in ("yz", "xyzrxyz"):
+        return np.sqrt(_covariance(normal, projection).diagonal())
     # run_pede gives every free parameter a unit pre-sigma. Pede reports
     # errors from the stabilized inversion, even without regularization.
     return np.sqrt(np.linalg.inv(normal + np.eye(len(normal))).diagonal())
@@ -123,14 +178,27 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
     if mosaix and "fit_id" in metadata and (metadata["binary_sha256"] != before
                                              or metadata["parent_version"] != version):
         raise ValueError("MOSAIX binary or parent changed since sealing")
+    identity = metadata.get("identity", {})
+    free = mosaix and identity.get("fixed_layers") == []
+    projection = None
+    options = {}
+    if free:
+        x = metadata["layer_x_mm"]
+        if not isinstance(x, list) or len(x) != 6 or any(type(v) not in (int, float)
+                                                       or not math.isfinite(v) for v in x):
+            raise ValueError("Invalid MOSAIX layer centers")
+        projection = mosaix_gauge.basis(identity, x)
+        options["constraints"] = mosaix_gauge.steering(identity, x)
+    if free or (mosaix and identity.get("mode") == "xyzrxyz"):
+        options["presigma"] = 0.0
     expected, normal = independent_solution(
         binary, labels, count, mosaix, len(metadata.get("identity", {}).get("active_layers", range(6))),
-        metadata.get("identity", {}).get("min_layers"),
-        metadata.get("identity", {}).get("require_endpoints", False))
+        identity.get("min_layers"), identity.get("require_endpoints", False),
+        identity=identity if mosaix else None, projection=projection)
 
     try:
         fitted, status, pede_seconds = run_pede(binary, before, job, labels, build, timeout,
-                                                {"receipt": str(receipt)})
+                                                {"receipt": str(receipt)}, **options)
     finally:
         if digest(binary) != before:
             raise ValueError("Published Mille binary changed during Pede")
@@ -141,14 +209,19 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
     state = "fitted"
     if mosaix:
         _, errors = parse_result(job / "millepede.res", mapping)
-        if "No rank defect of the symmetric matrix" not in (job / "millepede.log").read_text():
+        log = (job / "millepede.log").read_text()
+        if "No rank defect of the symmetric matrix" not in log:
             raise ValueError("Pede rank check failed")
-        if not np.allclose([errors[k] for k in labels], pede_errors(normal, metadata.get("identity", {})),
+        if free and ("Constraints handled by elimination" not in log
+                     or not re.search(rf"\bnFitPar\s*=\s*{len(normal)}\s*=", log)
+                     or not re.search(rf"\bnConstra\s*=\s*{len(labels)-len(normal)}\s*=", log)):
+            raise ValueError("Pede did not use the required all-layer gauge")
+        if not np.allclose([errors[k] for k in labels], pede_errors(normal, identity, projection),
                            rtol=1e-4, atol=0):
             raise ValueError("Unexpected MOSAIX parameter errors")
         if status[0] == "1":
             state = "fitted_with_warnings"
-        covariance = np.linalg.inv(normal)
+        covariance = _covariance(normal, projection)
         sigma = np.sqrt(covariance.diagonal())
         eigenvalues = np.linalg.eigvalsh(normal)
         extra = dict(rank=int(np.linalg.matrix_rank(normal)), binary_sha256=before,
@@ -158,6 +231,9 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
                      correlation=(covariance/np.outer(sigma, sigma)).tolist(),
                      warning=" ".join(status[1:]) if status[0] == "1" else None,
                      estimates=estimates(mapping, fitted, errors))
+        if free:
+            extra["gauge"] = dict(frame="zero_means_and_translation_trends", layer_x_mm=x,
+                                  constraints=len(labels)-len(normal), free_parameters=len(normal))
     return {**extra, "status": state, "parent_version": version, "batch_sequence": ordinal,
             "parameters": fitted, "pede_status": status[0],
             "holdout_validated": False, "applied": False,
@@ -165,16 +241,21 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
             "pede_seconds": pede_seconds}
 
 
-def run_pede(binary, before, job, labels, build, timeout, provenance):
+def run_pede(binary, before, job, labels, build, timeout, provenance, *,
+             constraints="", presigma=1.0):
     """Fit a checked Mille file in a fresh directory without applying any corrections."""
     # Pede's steering parser reads unquoted filenames, so use a job-local name.
     local = job / "mille.dat"
     shutil.copyfile(binary, local)
     if digest(local) != before:
         raise ValueError("Mille file changed before Pede")
-    (job / "pede.txt").write_text(
-        "Cfiles\nmille.dat\n\nentries 5\nmethod inversion 3 0.001\n\nParameter\n"
-        + "".join(f"{label} 0.0 1.0\n" for label in labels) + "\nprintcounts\nend\n")
+    steering = "Cfiles\nmille.dat\n\nentries 5\nmethod inversion 3 0.001\n"
+    if constraints:
+        steering += "withElimination\n"
+    steering += "\nParameter\n" + "".join(f"{label} 0.0 {presigma}\n" for label in labels)
+    if constraints:
+        steering += "\n" + constraints + "\n"
+    (job / "pede.txt").write_text(steering + "\nprintcounts\nend\n")
     command = [str(prefix() / "bin/pede"), "pede.txt"]
     write_json(job / "command.json", {"argv": command, **provenance, "mille_sha256": before})
     env = environment(build)

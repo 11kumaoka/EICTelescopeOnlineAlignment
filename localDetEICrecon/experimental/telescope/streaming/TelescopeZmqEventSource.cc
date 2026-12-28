@@ -712,6 +712,11 @@ void TelescopeZmqEventSource::restoreMosaix(const nlohmann::json& request,
   const auto& saved = m_history.at(target);
   const auto report = m_mailboxPath/("post-v"+std::to_string(m_alignmentVersion)+".json");
   const auto evidence = Json::parse(std::ifstream(report));
+  if (*m_measured && (evidence.at("policy_sha256") != m_policyHash ||
+                      evidence.at("snapshot_sha256") != m_active.at("snapshot_sha256") ||
+                      evidence.at("decision").at("status") != "rollback" ||
+                      evidence.at("decision").at("holdout_validated") != true))
+    throw std::invalid_argument("Missing measured rollback validation");
   auto original = request;
   original.erase("post_sha256");
   if (target >= m_alignmentVersion || request.at("restore_snapshot_sha256") != saved.hash ||
@@ -737,6 +742,8 @@ void TelescopeZmqEventSource::restoreMosaix(const nlohmann::json& request,
 
 void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
   if (m_mailboxPath.empty()) return;
+  if (*m_measured && std::filesystem::exists(std::filesystem::path(*m_controlDir)/"stop.json"))
+    return;
 #ifdef MOSAIX_ROLLBACK_TEST_ONLY
   // Only the separately built test plugin can simulate a displaced layer.
   if (m_managed && m_alignmentVersion == 1 && std::filesystem::exists(m_mailboxPath/"test-displacement")) {
@@ -771,7 +778,7 @@ void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
             throw std::invalid_argument("Parent not confirmed after application");
         }
         m_approved = telescope::verifyMosaixApproval(candidate, m_active, m_mailboxPath,
-                                                    m_batchesPath, *m_allowWarnings, m_policyHash);
+                                                    m_batchesPath, *m_allowWarnings, m_policyHash, *m_measured);
       } else if (candidate.at("schema") != "telescope-validated-alignment-v1" ||
           candidate.at("run_id") != *m_runId || candidate.at("validated") != true ||
           candidate.at("identity") != m_alignmentIdentity ||
@@ -851,6 +858,9 @@ void TelescopeZmqEventSource::pollValidatedAlignment(std::uint64_t sequence) {
 }
 
 void TelescopeZmqEventSource::Open() {
+  if (*m_measured && (!m_mxtf || *m_simulation || *m_allowWarnings || (*m_controlDir).empty() ||
+                      (*m_qualityPolicy).empty() || (*m_alignmentMailbox).empty()))
+    throw JException("Measured alignment requires MXTF Run Control, a policy and a dedicated mailbox");
   if (*m_alignmentVolume || !(*m_alignmentPlan).empty() || !(*m_alignmentMailbox).empty()) {
     const bool mosaix = GetLevel() == JEventLevel::Timeslice;
     const auto alignmentParameter = mosaix ? "MosaixSplitting:eventAlignment"
@@ -870,13 +880,16 @@ void TelescopeZmqEventSource::Open() {
         throw JException("Alignment mailbox requires a run ID and no startup correction plan");
       if (mosaix) {
         auto& params = *GetApplication()->GetJParameterManager();
-        if (!*m_simulation || !params.GetParameterValue<bool>("MosaixMille:versioned"))
-          throw JException("MOSAIX mailbox requires explicit simulation mode and versioned Mille");
+        if ((!*m_simulation && !*m_measured) || !params.GetParameterValue<bool>("MosaixMille:versioned"))
+          throw JException("MOSAIX mailbox requires explicit measured or simulation mode and versioned Mille");
         m_batchesPath = std::filesystem::absolute(params.GetParameterValue<std::string>("MosaixMille:output"));
         m_alignmentIdentity = telescope::mosaixIdentity(*GetApplication(), true);
         if (!(*m_qualityPolicy).empty()) {
           m_policyHash = telescope::alignmentFileDigest(*m_qualityPolicy);
-          m_managed = nlohmann::json::parse(std::ifstream(*m_qualityPolicy)).contains("lifecycle");
+          const auto policy = nlohmann::json::parse(std::ifstream(*m_qualityPolicy));
+          m_managed = policy.contains("lifecycle");
+          if (*m_measured && (!m_managed || policy.at("schema") != "mosaix-measured-quality-v1"))
+            throw JException("Measured alignment requires a measured lifecycle policy");
         }
       } else {
         m_alignmentIdentity = telescope::runAlignmentIdentity(*GetApplication());
@@ -1073,7 +1086,7 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
           std::to_string(item->message.sequence) + ", emitted=" +
           std::to_string(m_dataMessagesEmitted));
     }
-    if (!operatorEnd && !m_mailboxPath.empty() && !m_active.is_null()) {
+    if ((!operatorEnd || *m_measured) && !m_mailboxPath.empty() && !m_active.is_null()) {
       m_active["eos"] = true;
       replaceJson(m_mailboxPath/"active.json", m_active);
     }

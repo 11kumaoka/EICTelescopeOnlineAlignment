@@ -73,6 +73,9 @@
       <label>Monitoring · Ref. layer<select name="reference"></select></label>
       <label class="switch"><input name="snapshots" type="checkbox">Snapshots</label>
       <label class="switch wide"><input name="builder_acquisition" type="checkbox">Builder の取得時刻を使用（同じ Run の builder/acquisition.jsonl が必要）</label>
+      <label class="switch wide"><input name="online" type="checkbox">Online alignment · 独立検証後に次のTFから適用（6層）</label>
+      <label>補正軸<select name="alignment_mode" disabled><option value="xyzrxyz">X Y Z Rx Ry Rz</option><option value="yzrx">Y Z Rx</option><option value="yz">Y Z</option></select></label>
+      <label>固定層<select name="fixed_layers" disabled><option value="">なし（全層に制約）</option></select></label>
       <label class="switch wide"><input name="fit_only" type="checkbox">Fit only（Run終了・検証成功後にPedeで完全バッチの補正量を計算。Geometry v0固定）</label>
     </div>
   </section>

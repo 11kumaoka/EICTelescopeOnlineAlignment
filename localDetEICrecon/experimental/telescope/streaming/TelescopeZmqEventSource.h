@@ -80,10 +80,11 @@ private:
       this, "alignment_plan", "", "JSON array of ordered rigid sensor corrections"};
   Parameter<std::string> m_alignmentMailbox{
       this, "alignment_mailbox", "", "New run-specific directory for validated alignment candidates"};
+  Parameter<bool> m_measured{this, "mosaix_measured", false, "Require measured MOSAIX quality decisions on MXTF"};
   Parameter<bool> m_simulation{this, "mosaix_simulation", false, "Enable manually approved MOSAIX simulation updates"};
   Parameter<bool> m_allowWarnings{this, "allow_simulation_warning", false, "Permit explicitly approved Pede status 1 in simulation"};
   Parameter<std::string> m_qualityPolicy{this, "mosaix_quality_policy", "",
-      "Opt in to simulation quality approval with this pinned JSON policy"};
+      "Opt in to MOSAIX quality approval with this pinned JSON policy"};
   std::string m_policyHash;
   bool m_managed = false;
   struct SavedGeometry {

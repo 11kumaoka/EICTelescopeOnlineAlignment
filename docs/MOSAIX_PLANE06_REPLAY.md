@@ -3,7 +3,8 @@
 対象は同じ Run の 50 µs/window のファイル 6 本。P05 は非読出しのまま設置する。
 Geometry の `daq_planes` の順に L0〜5、mask 63。標準の P00 → P01 → P02 → P06 → P03 → P04 と、
 先頭 2 枚を入れ替えた P01 → P00 → P02 → P06 → P03 → P04 のどちらでも配線表で確認する。
-以下は P06 が L3 にある場合。全モードで 6 層の Hit を監視し、L0・L5 を固定する。
+以下は P06 が L3 にある場合。静的な構成では 6 層の Hit を監視し、L0・L5 を固定する。
+[実測オンライン補正](MOSAIX_MEASURED_ONLINE.md) は `plane06_config` の `--online` で全層の 3 軸並進・3 軸回転と 50 本単位の Fit を選択できる。
 
 | plane06_config オプション | Tracking | Alignment の必要測定層 | 補正対象 |
 |---|---|---|---|
@@ -161,8 +162,8 @@ for i in {1..120}; do test ! -s "$run/builder/ready.json" || break; sleep 1; don
 test -s "$run/builder/ready.json" || { tail "$d/builder.log"; control06 stop "$out" "$id"; exit 1; }
 ~~~
 
-Periodic Trigger で逆転した Window ID の区間を全層とも除く場合は Builder に
-`--skip-reversed-stf` を指定する。除外区間は `builder/audit.jsonl` に記録する。
+Periodic Trigger の MXTF 出力は既定で逆転した Window ID の区間を全層とも除く。
+比較用に無効化する場合だけ `--no-skip-reversed-stf` を指定する。除外区間は `builder/audit.jsonl` に記録する。
 Trigger ごとの送信を使う場合は下の Replayer に `--trigger-synchronized` を指定する。
 [各オプションの条件](../mosaixReplayer/docs/direct-mxcr-tf.md) も確認する。
 

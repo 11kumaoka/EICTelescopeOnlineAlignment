@@ -9,9 +9,9 @@ from calibration.alignment.pede import read_pede
 from geometry.mosaix import Geometry
 from research_common import digest
 
-AXES = ('Y', 'Z', 'Rx', 'Ry', 'Rz')
-MODES = {'yz': AXES[:2], 'yzrx': AXES[:3], 'full': AXES,
-         **{axis: (axis,) for axis in AXES[2:]}}
+AXES = ('X', 'Y', 'Z', 'Rx', 'Ry', 'Rz')
+MODES = {'yz': AXES[1:3], 'yzrx': AXES[1:4], 'full': AXES[1:], 'xyzrxyz': AXES,
+         **{axis: (axis,) for axis in AXES[3:]}}
 
 
 def layer_sets(identity):
@@ -24,16 +24,19 @@ def layer_sets(identity):
         return tuple(sorted(items))
 
     active = checked(identity.get('active_layers', list(range(6))))
-    fixed = checked(identity.get('fixed_layers', [0, 5]))
+    free = identity.get('fixed_layers') == [] and identity.get('mode') in ('yz', 'yzrx', 'xyzrxyz')
+    fixed = () if free else checked(identity.get('fixed_layers', [0, 5]))
     targets = checked(identity.get('target_layers', [i for i in active if i not in fixed]))
-    if (len(active) < 4 or len(fixed) != 2 or set(fixed).intersection(targets)
+    if free and targets != active:
+        raise ValueError('All-layer alignment requires all active targets')
+    if (len(active) < 4 or (not free and len(fixed) != 2) or set(fixed).intersection(targets)
             or not set(fixed + targets).issubset(active)):
         raise ValueError('Need two active reference layers disjoint from active targets')
     if type(identity.get('require_endpoints', False)) is not bool:
         raise ValueError('require_endpoints must be boolean')
     if identity.get('require_endpoints') and (type(identity.get('min_layers')) is not int
-            or identity['min_layers'] != 5 or len(active) != 6 or fixed != (0, 5)):
-        raise ValueError('require_endpoints requires min_layers=5 with fixed layers 0 and 5')
+            or identity['min_layers'] != 5 or len(active) != 6 or fixed not in ((), (0, 5))):
+        raise ValueError('require_endpoints requires min_layers=5 and both endpoints as references or no fixed layer')
     return fixed, targets
 
 
@@ -47,7 +50,7 @@ def settings(path):
                 'schema','mode','fixed_layers','target_layers','active_layers','min_layers','require_endpoints'}):
         raise ValueError('Invalid MOSAIX configuration')
     fixed, targets = layer_sets(config)
-    fields = {} if config['mode'] == 'yz' else dict(mode=config['mode'])
+    fields = {} if config['mode'] == 'yz' and fixed else dict(mode=config['mode'])
     if 'min_layers' in config:
         if (type(config['min_layers']) is not int or config['min_layers'] != 5
                 or len(config.get('active_layers', range(6))) != 6):
@@ -64,8 +67,16 @@ def settings(path):
 
 def model(identity):
     axes = MODES[identity.get('mode', 'yz')]
-    return {800002 + 100*layer + AXES.index(axis): (layer, axis)
+    return {800001 + 100*layer + AXES.index(axis): (layer, axis)
             for layer in layer_sets(identity)[1] for axis in axes}
+
+
+def fit_rank(identity):
+    """Number of independent fit coordinates, excluding any gauge constraints."""
+    n = len(model(identity))
+    if not layer_sets(identity)[0]:
+        n -= sum(1 if axis.startswith('R') else 2 for axis in MODES[identity['mode']])
+    return n
 
 
 LABELS = model({})

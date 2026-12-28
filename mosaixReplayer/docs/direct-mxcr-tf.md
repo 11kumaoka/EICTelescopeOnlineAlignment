@@ -104,10 +104,11 @@ tile and the grace conditions are met.
 
 ## Timeslice output contract
 
-### Optional replay filter for reversed WindowID
+### Replay filter for reversed WindowID
 
-Add `--skip-reversed-stf` to `mosaixReplayer.direct_mxcr_zmq` in
-`--sync-mode periodic-trigger`. The default behavior is unchanged.
+The `mosaixReplayer.direct_mxcr_zmq` CLI defaults to `--skip-reversed-stf` for
+periodic-trigger MXTF output. Use `--no-skip-reversed-stf` to reproduce unfiltered streams.
+Periodic ETFB requires explicit opt-in. Hit correlation does not support the filter.
 The filter applies to each layer, GTA and packet type (DATA or
 READOUT_STATUS) independently in the original byte-stream order, using
 the existing MXCR audit rule: `(current - previous) % 65536 >= 32768`.

@@ -13,10 +13,11 @@ const notice = $('#notice');
 const dialog = $('dialog');
 const views = {
   hits: () => layers.map(i => ({name: `hit_xy_l${i}`, title: layerLabel(i, true), layer: i, option: 'COLZ'})),
-  correlations: (ref, tag = '', adjacent = false) => ['x', 'y'].flatMap(axis =>
+  correlations: (ref, tag = '', adjacent = false, acquisition = ref) => ['x', 'y'].flatMap(axis =>
     layers.filter(i => adjacent ? i > 0 : i !== ref).map(i => {
       const left = adjacent ? i - 1 : ref;
-      return {name: `corr_${axis}${tag}_${adjacent ? 'adj' : 'ref'}${left}_l${i}`,
+      const pair = adjacent ? {suffix: `_adj${left}_l${i}`} : spatialPairs.source(acquisition, left, i);
+      return {name: `corr_${axis}${tag}${pair.suffix}`, reverse: pair.reverse,
               title: `${layerLabel(left)} × ${layerLabel(i)}`, left, layer: i, axis, option: 'COLZ'};
     })),
   quality: (hasLayerRawHits, hasMaskCounts) => [
@@ -280,7 +281,7 @@ for (const control of [hotLayer, $('#hot-min'), $('#hot-hide')]) {
   };
 }
 
-function summary(meta) {
+function summary(meta, reference) {
   const dl = element('dl');
   function item(label, value) {
     const field = element('div');
@@ -298,7 +299,8 @@ function summary(meta) {
     item('Map TFs', format(meta.timeframes - meta.monitoring_mask.since_tf));
   }
   item(meta.monitoring_mask?.revision ? 'Map hits' : 'Total hits', format(layers.reduce((sum, i) => sum + meta.entries['hit_xy_l' + i], 0)));
-  item('Reference', layerLabel(meta.reference_layer, true));
+  item('ΔWindow reference', layerLabel(meta.reference_layer, true));
+  if (reference !== undefined) item('Spatial reference', layerLabel(reference, true));
   const versions = item('Alignment · TF');
   for (const [key, count] of Object.entries(meta.alignment_versions)) {
     const label = key === 'unassigned' ? 'Unassigned' : 'v' + key;
@@ -418,14 +420,16 @@ function showSnapshot() {
   $('#timestamp').textContent = $('#timestamp').title = $('#file').textContent = '';
   if (!snapshot) return;
   const {meta, acquired} = snapshot;
-  $('#summary').append(summary(meta));
+  $('#summary').append(summary(meta, view === 'correlations' && $('#pairs').value === 'reference' ? snapshot.reference : undefined));
   $('#timestamp').textContent = 'Retrieved ' + acquired.toLocaleTimeString('en-GB');
   $('#timestamp').title = acquired.toLocaleString();
   $('#file').textContent = meta.file + '  ·  Captured ' + new Date(meta.captured_unix_ms).toLocaleString('en-GB');
 }
 
 async function load(action, target, retry = true) {
-  const meta = await fetchData('latest.json', true);
+  // A reference change must not fetch a newer TF when the operator has paused.
+  const pinned = action === 'reference' ? localSnapshots.get('correlations') ?? sharedSnapshot : null;
+  const meta = pinned?.meta ?? await fetchData('latest.json', true);
   if (!meta) return null;
   if (!Number.isSafeInteger(meta.snapshot_id) || meta.snapshot_id < 1 ||
       meta.file !== 'snapshot_' + String(meta.snapshot_id).padStart(6, '0') + '.root' ||
@@ -438,7 +442,7 @@ async function load(action, target, retry = true) {
       meta.captured_unix_ms === current.captured_unix_ms) return current;
   let bytes;
   try {
-    bytes = await fetchData(meta.file);
+    bytes = pinned?.bytes ?? await fetchData(meta.file);
   } catch (error) {
     if (retry && error.expired) return load(action, target, false);
     throw error;
@@ -451,12 +455,18 @@ async function load(action, target, retry = true) {
   const stage = element('div', undefined, 'staging');
   plots.append(stage);
   try {
-    const range = mapRange(meta, action);
+    const range = pinned ? pinned.range : mapRange(meta, action);
     if (Object.values(meta.entries).some(value => !Number.isSafeInteger(value) || value < 0))
       throw new Error('Invalid histogram entries');
     const enabled = Object.hasOwn(meta, 'track_summary') || Object.hasOwn(meta.entries, 'track_chi2');
     const hasWindows = views.windows(meta.reference_layer).some(spec => Object.hasOwn(meta.entries, spec.name));
     const adjacent = Object.hasOwn(meta.entries, 'corr_x_adj0_l1');
+    const extraPairs = spatialPairs.inventory(meta, hasWindows, adjacent);
+    const chosen = Number($('#reference').value);
+    const previous = localSnapshots.get('correlations') ?? sharedSnapshot;
+    const reference = extraPairs && previous?.meta.run_id === meta.run_id &&
+        previous?.meta.reference_layer === meta.reference_layer && (mask & (1 << chosen))
+      ? chosen : meta.reference_layer;
     const hasMaskCounts = Object.hasOwn(meta.entries, 'pixel_mask_counts');
     const hasSelection = Object.hasOwn(meta.entries, 'raw_hits_per_tf');
     if (hasSelection && meta.entries.raw_hits_per_tf !== meta.timeframes)
@@ -469,9 +479,19 @@ async function load(action, target, retry = true) {
       throw new Error('Inconsistent per-layer raw hit distribution');
     const timeframePlots = Object.hasOwn(meta, 'mean_tracks_window');
     const expected = (enabled ? (timeframePlots ? 36 : 35) : 18) + Number(hasSelection) + Number(hasMaskCounts)
-      + (hasLayerRawHits ? layers.length : 0) + (hasWindows ? 40 : 0) + (adjacent ? (hasWindows ? 40 : 10) : 0);
+      + extraPairs + (hasLayerRawHits ? layers.length : 0) + (hasWindows ? 40 : 0) + (adjacent ? (hasWindows ? 40 : 10) : 0);
     if (Object.keys(meta.entries).length !== expected)
       throw new Error('Incomplete histogram set');
+    // A future change of reference must share this reset, including unseen pairs.
+    if (action === 'reset') {
+      for (const [name, count] of Object.entries(meta.entries)) {
+        if (!name.startsWith('corr_')) continue;
+        const hist = await file.readObject(name);
+        if (!hist || hist.fName !== name || hist.fEntries !== count)
+          throw new Error('Inconsistent histogram ' + name);
+        subtractMap(hist, range, true);
+      }
+    }
     const sheets = [];
     for (const [view, makeSpecs] of Object.entries(views)) {
       if (target && view !== target) continue;
@@ -480,7 +500,7 @@ async function load(action, target, retry = true) {
         for (const pairs of adjacent ? ['adjacent', 'reference'] : ['reference']) {
           for (const radius of hasWindows ? ['overlap', 0, 1, 2] : ['overlap']) {
             const tag = radius === 'overlap' ? '' : '_w' + radius;
-            sheets.push([view, makeSpecs(meta.reference_layer, tag, pairs === 'adjacent'),
+            sheets.push([view, makeSpecs(reference, tag, pairs === 'adjacent', meta.reference_layer),
                          hasWindows ? radius : undefined, pairs]);
           }
         }
@@ -530,7 +550,8 @@ async function load(action, target, retry = true) {
             throw new Error('Inconsistent histogram ' + spec.name);
         }
         if (range && (view === 'hits' || view === 'correlations'))
-          subtractMap(hist, range, action === 'reset');
+          subtractMap(hist, range, action === 'reset' && view === 'hits');
+        if (spec.reverse) spatialPairs.transpose(hist);
         const card = element('article');
         card.dataset.hist = spec.name;
         const head = element('div', undefined, 'card-head');
@@ -606,6 +627,22 @@ async function load(action, target, retry = true) {
           }
           card.classList.add('tf-quality-summary');
           card.append(head, numbers);
+          const diagnostics = element('div', undefined, 'quality-diagnostics');
+          for (const [name, title, option] of [
+            ['layer_quality', 'Layer quality', 'COLZ TEXT'],
+            ['raw_hits_per_tf', 'Raw hits per TF · All layers', 'HIST']
+          ]) {
+            if (!Object.hasOwn(meta.entries, name)) continue;
+            const data = await file.readObject(name);
+            if (!data || data.fName !== name || data.fEntries !== meta.entries[name])
+              throw new Error('Inconsistent histogram ' + name);
+            const open = element('button', title);
+            open.dataset.diagnostic = name;
+            open.onclick = () => expand(data, {name, option}, meta);
+            diagnostics.append(open);
+          }
+          diagnostics.append(element('span', 'A zero-hit TF can occur under zero suppression.', 'track-note'));
+          card.append(diagnostics);
           if (!hasLayerRawHits)
             card.append(element('p', 'Per-layer raw hit distributions require new monitoring snapshots.', 'scale'));
           grid.append(card);
@@ -636,7 +673,8 @@ async function load(action, target, retry = true) {
       }
     }
     // Publish only after all requested histograms have been drawn successfully.
-    const snapshot = {meta, acquired: new Date(), range};
+    const snapshot = {meta, acquired: pinned?.acquired ?? new Date(), range, reference};
+    if (extraPairs && (!target || target === 'correlations')) snapshot.bytes = bytes;
     let active = $('#active');
     if (target) {
       if (!active) {
@@ -659,6 +697,16 @@ async function load(action, target, retry = true) {
       baseline = range;
     }
     if (!target || target === 'correlations') {
+      const input = $('#reference');
+      input.replaceChildren(...layers.map(i => {
+        const active = mask & (1 << i);
+        const supported = extraPairs || i === meta.reference_layer;
+        const option = new Option(layerLabel(i) + (!active ? ' · Inactive' : supported ? '' : ' · Unavailable'), i);
+        option.disabled = !active || !supported;
+        return option;
+      }));
+      input.value = String(reference);
+      input.title = extraPairs ? 'Spatial correlations only' : 'This snapshot only stores the configured reference';
       $('#pair-control').hidden = !adjacent;
       $('#window-control').hidden = !hasWindows;
       selectRadius();
@@ -741,10 +789,10 @@ async function drawRawLayers(node, series, first) {
 
 async function draw(node, hist, spec) {
   JSROOT.settings.ToolBar = node.id === 'detail' ? 'popup' : false;
-  const quality = spec.name === 'pixel_mask_counts';
+  const quality = spec.name === 'pixel_mask_counts' || spec.name === 'layer_quality';
   Object.assign(JSROOT.gStyle, {
     fOptTitle: 0, fOptStat: 0, fPadTopMargin: quality ? .10 : .06, fPadBottomMargin: quality ? .14 : .17,
-    fPadLeftMargin: .17, fPadRightMargin: .16
+    fPadLeftMargin: spec.name === 'layer_quality' ? .32 : .17, fPadRightMargin: .16
   });
   if (spec.points) {
     // Give JSROOT an explicit frame, including for a singleton or all-zero run.
@@ -773,6 +821,10 @@ async function draw(node, hist, spec) {
       axis.fNdivisions = 505;
     }
   }
+  if (spec.name === 'layer_quality') {
+    hist.fYaxis.fTitle = '';
+    hist.fXaxis.fTitleOffset = 1.55;
+  }
   if (spec.rawDistribution) Object.assign(JSROOT.gStyle, {
     fPadLeftMargin: Math.min(.2, 74 / node.clientWidth), fPadRightMargin: .04
   });
@@ -799,7 +851,7 @@ async function refresh(action, target) {
   if (busy || dialog.open) return;
   busy = true;
   clearTimeout(timer);
-  $('#refresh').disabled = $('#map-fit').disabled = true;
+  $('#reference').disabled = $('#refresh').disabled = $('#map-fit').disabled = true;
   $('#reset-maps').disabled = $('#cumulative').disabled = true;
   try {
     const result = await load(action, target);
@@ -817,6 +869,9 @@ async function refresh(action, target) {
     notice.textContent = 'Snapshot update failed · ' + error.message;
   } finally {
     busy = false;
+    const displayed = localSnapshots.get('correlations') ?? sharedSnapshot;
+    if (displayed) $('#reference').value = String(displayed.reference);
+    $('#reference').disabled = !displayed?.bytes;
     $('#refresh').disabled = $('#map-fit').disabled = false;
     $('#reset-maps').disabled = !current;
     $('#cumulative').disabled = false;
@@ -834,12 +889,15 @@ $('#interval').onchange = schedule;
 $('#map-fit').onchange = () => refresh('fit');
 function selectRadius() {
   const mode = $('#pair-control').hidden ? 'reference' : $('#pairs').value;
+  $('#reference-control').hidden = mode !== 'reference';
   plots.querySelectorAll('#active [data-pairs]').forEach(sheet => {
     sheet.hidden = sheet.dataset.pairs !== mode ||
       (sheet.dataset.radius !== undefined && sheet.dataset.radius !== $('#radius').value);
   });
 }
-$('#radius').onchange = $('#pairs').onchange = selectRadius;
+$('#radius').onchange = selectRadius;
+$('#pairs').onchange = () => { selectRadius(); showSnapshot(); };
+$('#reference').onchange = () => refresh('reference', 'correlations');
 $('#refresh').onclick = () => {
   const view = plots.dataset.view;
   if (['hits', 'correlations', 'tracks'].includes(view)) refresh(undefined, view);

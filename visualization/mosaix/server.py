@@ -40,6 +40,7 @@ ASSETS = {
     "/geometry.js": (HERE / "geometry.js", "text/javascript"),
     "/fits.js": (HERE / "fits.js", "text/javascript"),
     "/alignment.js": (HERE / "alignment.js", "text/javascript"),
+    "/correlations.js": (HERE / "correlations.js", "text/javascript"),
     "/dashboard.js": (HERE / "dashboard.js", "text/javascript"),
     "/jsroot-7.10.1.js": (BUNDLE, "text/javascript"),
 }

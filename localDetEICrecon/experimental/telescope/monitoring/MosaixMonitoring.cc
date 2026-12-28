@@ -46,11 +46,25 @@ namespace {
 using Info = eic::telescope::streaming::MosaixTimeframeInfo;
 using Time = boost::multiprecision::cpp_rational;
 constexpr unsigned layers = 6;
-// First bank: fixed reference vs target. Second bank: consecutive physical layers.
-constexpr unsigned pairSlots = layers + layers - 1;
-std::string pairSuffix(unsigned slot, unsigned reference) {
-  if (slot < layers) return "_ref" + std::to_string(reference) + "_l" + std::to_string(slot);
-  return "_adj" + std::to_string(slot - layers) + "_l" + std::to_string(slot - layers + 1);
+// Keep the existing reference and adjacent names for archived viewers. Extra
+// unordered pairs allow changing the spatial reference without another replay.
+struct CorrelationPair {
+  unsigned left, right;
+  std::string suffix;
+  bool timing; // Signed ΔWindow uses the acquisition reference only.
+};
+std::vector<CorrelationPair> correlationPairs(unsigned reference) {
+  std::vector<CorrelationPair> result;
+  for (unsigned i = 0; i < layers; ++i)
+    if (i != reference)
+      result.push_back({reference, i, "_ref" + std::to_string(reference) + "_l" + std::to_string(i), true});
+  for (unsigned i = 0; i + 1 < layers; ++i)
+    result.push_back({i, i + 1, "_adj" + std::to_string(i) + "_l" + std::to_string(i + 1), false});
+  for (unsigned i = 0; i < layers; ++i)
+    for (unsigned j = i + 2; j < layers; ++j)
+      if (i != reference && j != reference)
+        result.push_back({i, j, "_pair" + std::to_string(i) + "_l" + std::to_string(j), false});
+  return result;
 }
 
 struct Configuration {
@@ -108,7 +122,8 @@ auto histogram(Args&&... args) {
 class MosaixMonitoring final : public JEventProcessor {
 public:
   MosaixMonitoring(Configuration config, std::shared_ptr<mosaix::monitoring::MonitoringState> state)
-      : cfg(std::move(config)), data(std::move(state)) {
+      : cfg(std::move(config)), pairs(correlationPairs(cfg.reference)), windowsByLayer(pairs.size()),
+        data(std::move(state)), xx(pairs.size()), yy(pairs.size()) {
     SetLevel(JEventLevel::Timeslice);
     SetTypeName("MosaixMonitoring");
     if (cfg.reference >= layers || cfg.output.empty() || cfg.xBins < 1 || cfg.yBins < 1 ||
@@ -156,9 +171,8 @@ public:
           ";Monitoring X [mm];Monitoring Y [mm]").c_str(),
           cfg.xBins, cfg.xMin, cfg.xMax, cfg.yBins, cfg.yMin, cfg.yMax);
     }
-    for (unsigned layer = 0; layer < pairSlots; ++layer) {
-      if (layer == cfg.reference) continue;
-      const auto suffix = pairSuffix(layer, cfg.reference);
+    for (unsigned layer = 0; layer < pairs.size(); ++layer) {
+      const auto& suffix = pairs[layer].suffix;
       xx[layer] = histogram<TH2D>(("corr_x" + suffix).c_str(),
           "Overlapping windows;Reference X [mm];Layer X [mm]",
           cfg.xBins, cfg.xMin, cfg.xMax, cfg.xBins, cfg.xMin, cfg.xMax);
@@ -337,10 +351,8 @@ public:
       }
     }
     // Pair hits directly within this TF, with identical timing cuts for both views.
-    for (unsigned layer = 0; layer < pairSlots; ++layer) {
-      if (layer == cfg.reference) continue;
-      const unsigned left = layer < layers ? cfg.reference : layer - layers;
-      const unsigned right = layer < layers ? layer : left + 1;
+    for (unsigned layer = 0; layer < pairs.size(); ++layer) {
+      const unsigned left = pairs[layer].left, right = pairs[layer].right;
       correlate(layer, hits[left], hits[right]);
       if (tf->timeBasis != Info::TimeBasis::BoardTicks)
         correlateWindows(layer, hits[left], hits[right], offset);
@@ -406,8 +418,9 @@ private:
     for (unsigned layer = 0; layer < layers; ++layer) {
       visit(*maps[layer]);
     }
-    for (unsigned layer = 0; layer < pairSlots; ++layer) {
-      if (layer != cfg.reference) { visit(*xx[layer]); visit(*yy[layer]); }
+    for (unsigned layer = 0; layer < pairs.size(); ++layer) {
+      visit(*xx[layer]);
+      visit(*yy[layer]);
       const auto& plots = windowsByLayer[layer];
       if (!plots.x[0]) continue;
       if (plots.delta) {
@@ -428,8 +441,7 @@ private:
     const auto& totals = data->totals;
     if (!finished && displayMask.update(cfg.snapshots.directory, totals.timeframes)) {
       for (auto& map : maps) map->Reset();
-      for (unsigned i = 0; i < pairSlots; ++i) {
-        if (i == cfg.reference) continue;
+      for (unsigned i = 0; i < pairs.size(); ++i) {
         xx[i]->Reset();
         yy[i]->Reset();
         auto& plots = windowsByLayer[i];
@@ -525,7 +537,9 @@ private:
     std::unique_ptr<TH1D> delta;
     std::unique_ptr<TH2D> trend;
   };
-  std::array<WindowPlots, pairSlots> windowsByLayer;
+  Configuration cfg;
+  const std::vector<CorrelationPair> pairs;
+  std::vector<WindowPlots> windowsByLayer;
   // MXTF carries only TF-local IDs. Read a monotonic log once, retaining only
   // entries for earlier parents still in flight on other JANA workers.
   std::ifstream acquisition;
@@ -569,8 +583,8 @@ private:
                         const std::vector<Hit>& other, std::optional<std::uint64_t> offset) {
     auto& plots = windowsByLayer[layer];
     if (!plots.x[0]) {
-      const auto suffix = pairSuffix(layer, cfg.reference);
-      if (layer < layers) {
+      const auto& suffix = pairs[layer].suffix;
+      if (pairs[layer].timing) {
         plots.delta = histogram<TH1D>(("delta_window" + suffix).c_str(),
             "All TF pairs;Target - reference [windows];Hit pairs", 65, -32.5, 32.5);
         plots.trend = histogram<TH2D>(("delta_time" + suffix).c_str(),
@@ -632,7 +646,6 @@ private:
     }
   }
 
-  Configuration cfg;
   mosaix::monitoring::HotChannels hotChannels;
   mosaix::monitoring::MonitoringMask displayMask;
   bool finished = false;
@@ -641,7 +654,7 @@ private:
   std::array<std::unique_ptr<TH1D>, layers> rawHitsByLayer;
   std::unique_ptr<TH2D> layerQuality, maskCounts;
   std::array<std::unique_ptr<TH2D>, layers> maps;
-  std::array<std::unique_ptr<TH2D>, pairSlots> xx, yy;
+  std::vector<std::unique_ptr<TH2D>> xx, yy;
   // Destroy first, so the capture callback cannot outlive any of its inputs.
   std::shared_ptr<mosaix::monitoring::RunStatistics> statistics;
   std::jthread writer, sampler;

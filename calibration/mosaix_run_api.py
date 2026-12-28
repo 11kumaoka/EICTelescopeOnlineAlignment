@@ -146,7 +146,10 @@ class Controller:
         if report.get("accepted_tf_complete") is True:
             progress.update(accepted=report["tf_audit"]["accepted"], finished=report["tf_audit"]["completed"],
                             queue=0, buffered=False)
-        return dict(state=state, display=display, directory=str(run), progress=progress,
+        online = optional(run / "online_alignment.json")
+        if online and online["run_id"] != rid:
+            raise ValueError("Online alignment owner mismatch")
+        return dict(state=state, display=display, directory=str(run), progress=progress, online=online or None,
                     verification=report, rechecks=checks, rechecking=busy,
                     actions=dict(start=display == "configured",
                                  stop=display == "running" and state.get("identity_verified") is True,

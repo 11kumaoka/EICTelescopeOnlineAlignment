@@ -1,4 +1,6 @@
 """Post-drain MXTF audit. v3 pins one stream and enforces tfID == sequence."""
+from bisect import bisect_right
+from collections import defaultdict
 import json
 import sqlite3
 
@@ -25,6 +27,8 @@ class Audit:
         stream = boundary["stream_id"]
         self.stream = None if stream is None and not self.count else unsigned(stream)
         self.number = number
+        self.starts = [0]
+        self.by_version = defaultdict(lambda: [0, 0, 0])  # children, resolved, selected
         self.reacks = self.reordered = 0
         self.previous = -1
         self.errors = []
@@ -108,9 +112,19 @@ class Audit:
         if unsigned(number) != self.number:
             raise ValueError("Wrong run number in audit")
 
-    def check_version(self, version):
-        if unsigned(version) != 0:
-            raise ValueError(f"Unexpected Geometry version {version}")
+    def set_versions(self, starts):
+        if (not starts or starts[0] != 0 or starts != sorted(set(starts))
+                or any(unsigned(start) >= self.count for start in starts[1:])):
+            raise ValueError("Invalid Geometry boundaries")
+        self.starts = starts
+
+    def check_version(self, version, sequence=0):
+        if unsigned(version) != bisect_right(self.starts, unsigned(sequence)) - 1:
+            raise ValueError(f"Unexpected Geometry version {version} at TF {sequence}")
+
+    def parent_counts(self):
+        ends = self.starts[1:] + [self.count]
+        return {str(i): end - start for i, (start, end) in enumerate(zip(self.starts, ends))}
 
     def load(self, run):
         with (run / "transport.log").open() as lines:
@@ -119,14 +133,14 @@ class Audit:
             with (run / "parents.jsonl").open() as lines:
                 for row in map(json.loads, lines):
                     self.check_run(row["run"])
-                    self.check_version(row["alignmentVersion"])
+                    self.check_version(row["alignmentVersion"], row["inputSequence"])
                     self.parent("unfolded", row["inputSequence"], row["tfID"], row["children"])
         if self.count or (run / "monitored.txt").exists():
             with (run / "monitored.txt").open() as lines:
                 for line in lines:
                     number, tf, version = map(int, line.split())
                     self.check_run(number)
-                    self.check_version(version)
+                    self.check_version(version, tf)
                     self.parent("monitored", tf, tf)
         # Keep offsets instead of retaining all fitted states in memory.
         with (run / "children.jsonl").open("rb") as lines:
@@ -137,7 +151,7 @@ class Audit:
                     break
                 row = json.loads(line)
                 self.check_run(row["run"])
-                self.check_version(row["alignmentVersion"])
+                self.check_version(row["alignmentVersion"], row["inputSequence"])
                 self.child("children", row["inputSequence"], row["tfID"], row["eventID"])
                 self.db.execute("INSERT INTO physics VALUES(?,?,?,?,NULL)",
                                 (row["tfID"], row["eventID"], unsigned(row["physicsEventNumber"]), pos))
@@ -155,6 +169,10 @@ class Audit:
                             row["alignmentDecisions"], strict=True) if decision == "accepted"]
                 if selected != row["alignmentTracks"]:
                     raise ValueError("Resolved and selected tracks disagree")
+                totals = self.by_version[bisect_right(self.starts, unsigned(row["tfID"])) - 1]
+                totals[0] += 1
+                totals[1] += len(row["resolvedTracks"])
+                totals[2] += len(selected)
                 self.child("tracking", row["tfID"], row["tfID"], row["eventID"],
                            len(row["resolvedTracks"]), len(selected))
                 self.db.execute("UPDATE physics SET track_pos=? WHERE seq=? AND idx=?",
@@ -162,7 +180,7 @@ class Audit:
 
     def references(self, meta, children, tracks):
         self.check_run(meta["run"])
-        self.check_version(meta["alignmentVersion"])
+        self.check_version(meta["alignmentVersion"], meta["inputSequence"])
         self.identity(meta["inputSequence"], meta["tfID"])
         key = (meta["tfID"], unsigned(meta["eventID"]), unsigned(meta["physicsEventNumber"]))
         offsets = self.db.execute("SELECT child_pos, track_pos FROM physics WHERE seq=? AND idx=? AND event=?",

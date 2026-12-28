@@ -69,6 +69,31 @@ def parameters(estimates):
     return values
 
 
+def online_state(root, run_id, number):
+    """Read only the status fields published by the measured alignment worker."""
+    path = root/'online_alignment.json'
+    if not path.exists():
+        return None
+    state = read(path)
+    require(state.get('run_id', run_id) == run_id and state.get('run_number', number) == number)
+    keys = ('state', 'reason', 'version', 'updates', 'rollbacks')
+    require(isinstance(state.get('reason'), str) and isinstance(state.get('state'), str))
+    require(all(type(state[k]) is int and state[k] >= 0 for k in keys[2:]))
+    require(type(state.get('closed', False)) is bool)
+    return dict(closed=state.get('closed', False), **{k: state[k] for k in keys})
+
+
+def selection_counts(stats):
+    rejected = stats.get('rejected')
+    if rejected is None:
+        return None  # Legacy statistics omitted the breakdown.
+    accepted, total = stats['accepted_tracks'], stats['resolved_tracks']
+    require(isinstance(rejected, dict) and
+            all(type(n) is int and n >= 0 for n in (accepted, total, *rejected.values())))
+    require(total == accepted + sum(rejected.values()))
+    return dict(accepted=accepted, resolved=total, rejected=rejected)
+
+
 def batch(m, job, applied):
     v, n, size = m['version'], m['batch_sequence'], m['batch_size']
     full = m['pede_eligible']
@@ -87,6 +112,21 @@ def batch(m, job, applied):
         row['status'] = 'fitting' if r['status'] == 'running' else r['status']
         if r['status'] in ('fitted', 'fitted_with_warnings'):
             row['estimates'] = parameters(r['estimates'])
+            if isinstance(r.get('warning'), str):
+                row['warning'] = r['warning']
+        quality = job/'quality'/'decision.json'
+        require(not quality.parent.is_symlink())
+        if quality.exists():
+            evidence = read(quality)
+            # Older simulation approvals have a different schema.
+            if 'training_sha256' in evidence:
+                decision = evidence['decision']
+                require(evidence['training_sha256'] == m['receipt_sha256']
+                        and evidence['training_version'] == v and evidence['training_batch'] == n
+                        and evidence['run_id'] == m['run_id'] and evidence['snapshot_sha256'] == m['snapshot_sha256']
+                        and decision['status'] == evidence['status'] and isinstance(decision['reason'], str))
+                row['quality'] = dict(status=decision['status'], reason=decision['reason'],
+                                      holdout=evidence['holdout_batch'])
         if applied:
             require(row['estimates'] and applied['parent_version'] == v and
                     applied['parent_snapshot_sha256'] == m['snapshot_sha256'] and
@@ -157,6 +197,7 @@ def run_data(root):
         require(s['run_number'] == number and type(v) is int and v >= 0)
         snapshot = read(directory/f'v{v}.surfaces.json')['snapshot_sha256']
         rows = group(v, s['batch_size'], snapshot)
+        groups[v]['selection'] = selection_counts(s)
         require(type(n) is int and n >= 0 and 0 <= s['batch_tracks'] < s['batch_size'])
         if n not in rows and not s['eos'] and (s['batch_tracks'] or not rows):
             # Same compact JSON array as MosaixMille::seal, before the receipt exists.
@@ -182,7 +223,8 @@ def run_data(root):
             for e in row['estimates']:
                 require(e['layer'] not in fixed and units.setdefault(e['parameter'], e['unit']) == e['unit'])
         g['rows'] = [g['rows'][n] for n in sorted(g['rows'])]
-    return dict(id=run_id, number=number, fixed=fixed, versions=[groups[v] for v in sorted(groups)])
+    return dict(id=run_id, number=number, fixed=fixed, online=online_state(root, run_id, number),
+                versions=[groups[v] for v in sorted(groups)])
 
 
 def monitor(roots):

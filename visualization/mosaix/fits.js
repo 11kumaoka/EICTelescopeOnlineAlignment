@@ -59,6 +59,33 @@ function chi2History(run, choose) {
   return section;
 }
 
+function fitSummary(run, group) {
+  const summary = element('div', undefined, 'fit-summary');
+  const online = run.online;
+  if (online) {
+    const line = element('div', undefined, 'align-heading online-state');
+    line.dataset.state = online.state;
+    line.append(element('strong', 'Online alignment · ' + (online.closed ? 'closed · ' : '') + online.state.replaceAll('_', ' ')),
+      element('span', 'Active geometry v' + online.version),
+      element('span', format(online.updates) + ' updates · ' + format(online.rollbacks) + ' rollbacks'),
+      element('span', online.reason));
+    summary.append(line);
+  }
+  const stats = group.selection;
+  if (stats) {
+    const reasons = {outlier:'Outlier', measurementCount:'Measurement count', missingEndpoint:'Missing endpoint',
+      duplicateLayer:'Duplicate layer', invalidState:'Invalid state', nonFiniteDerivative:'Non-finite derivative'};
+    const line = element('div', undefined, 'align-heading fit-selection');
+    line.append(element('strong', 'v' + group.version + ' · ' + format(stats.accepted) +
+      ' / ' + format(stats.resolved) + ' tracks accepted'), element('b', 'Rejected'));
+    for (const [key, n] of Object.entries(stats.rejected))
+      line.append(element('span', (reasons[key] ?? key) + ' ' + format(n)));
+    summary.append(line);
+  }
+  summary.hidden = !summary.childElementCount;
+  return summary;
+}
+
 function startFits() {
   const panel = $('#fits');
   let data;
@@ -109,7 +136,7 @@ function startFits() {
       const chosen = panel.querySelector('tr[aria-selected=true]');
       if (chosen) chosen.closest('.fit-list').scrollTop = Math.max(0, chosen.offsetTop - 40);
     });
-    panel.replaceChildren(controls, history, charts, bottom);
+    panel.replaceChildren(controls, fitSummary(run, group), history, charts, bottom);
     if (!selected) {
       list.append(element('p', 'No batches in this geometry version.', 'track-note'));
       return;
@@ -155,11 +182,17 @@ function startFits() {
     const active = layers.filter(i => !run.fixed.includes(i));
     const find = (row, i, name) => row.estimates.find(e => e.layer === i && e.parameter === name);
     const heading = element('div', undefined, 'align-heading');
-    heading.append(element('strong', 'v' + group.version + ' · ' + format(end(selected)) + ' tracks'),
+    heading.append(element('strong', (selected.estimates.length ? 'Fit candidate · v' : 'v') + group.version + ' · ' + format(end(selected)) + ' tracks'),
       element('code', selected.id));
     if (selected.estimates.length && Number.isFinite(selected.chi2_sum))
       heading.append(element('span', 'Σχ² ' + decimal(selected.chi2_sum) +
         ' · Mean χ² ' + decimal(selected.chi2_sum / selected.count)));
+    if (selected.quality) {
+      const q = selected.quality;
+      heading.append(element('span', 'Quality · ' + q.status.replaceAll('_', ' ') +
+        ' · Holdout set ' + format(q.holdout + 1) + ' · ' + q.reason, 'fit-quality'));
+    }
+    if (selected.warning) heading.append(element('span', selected.warning, 'fit-warning'));
     detail.append(heading);
     const params = table(detail, ['Layer', ...Array.from(columns, ([p, unit]) => p + ' (' + unit + ')')]);
     for (const i of layers) {

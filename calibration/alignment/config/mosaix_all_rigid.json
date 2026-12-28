@@ -1,0 +1,9 @@
+{
+  "schema": "mosaix-layer-rigid-v1",
+  "mode": "xyzrxyz",
+  "active_layers": [0, 1, 2, 3, 4, 5],
+  "fixed_layers": [],
+  "target_layers": [0, 1, 2, 3, 4, 5],
+  "min_layers": 5,
+  "require_endpoints": true
+}

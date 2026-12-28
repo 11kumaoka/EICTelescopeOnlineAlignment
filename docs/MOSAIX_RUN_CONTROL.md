@@ -3,7 +3,7 @@
 対象は MXTF ACK v3 入力の EICrecon の Configure、Start、状態参照、外部 EOS または Operator Stop による終了と出力検証。既存 SVT の
 [Run Control](RUN_CONTROL.md) と API、設定、保存領域を分離する。
 [Web GUI の起動と運転手順](#web-gui) からも同じ CLI の Run を操作できる。
-通常は EICrecon を管理する。Fit only を有効にした Run では出力検証後に Pede も一度起動する。
+[実測オンライン補正](MOSAIX_MEASURED_ONLINE.md) を選ぶと Run 中に Pede と独立標本による検証を行う。Fit only を有効にした Run では出力検証後に Pede も一度起動する。
 Sender、Builder、NestDAQ、Monitoring Dashboard は独立して運用する。
 
 ## 操作
@@ -44,7 +44,7 @@ BlockingIOError、書き込み失敗は OSError として扱う。競合後は�
 | pixel_mask_file | マスクする論理 Pixel の JSON ファイル。省略時は無効 |
 | unfolder | mosaix_split_timeframes=1。MosaixTimeframeSplitter:min_track_hits は 3〜有効層数、search_window_range は非負 |
 | tracking | mosaix_seed_tracks=1、MosaixTracking:MosaixCKF:Chi2CutOff に正の chi2_cut_off |
-| alignment | MosaixSplitting:eventAlignment=1、MosaixMille:versioned=1、acceptedTracksPerBatch と diagnostics。6 層追跡時の選別と fit_only は下記を参照 |
+| alignment | MosaixSplitting:eventAlignment=1、MosaixMille:versioned=1、acceptedTracksPerBatch と diagnostics。6 層追跡時の選別、fit_only、online、mode、fixed_layers に対応 |
 | monitoring | MosaixMonitoring:trackEnabled=1、referenceLayer は有効層、snapshotEnabled は snapshots |
 | output_directory | 共通の保存ルート。直下に Run ID ごとの新規ディレクトリを作成。既存 Run 内への入れ子は禁止 |
 
@@ -73,7 +73,7 @@ Unfolder や CKF の条件はこの設定では変わらない。既定のバッ
 | C 任意の 5 層以上 | 5 | false または省略 | L0〜L5 のうち 1 層まで |
 
 B で必要な層数を満たしても L0 または L5 を欠く場合は `missingEndpoint` に記録する。
-L0・L5 を固定し L1〜L4 の Y/Z を推定する。独立検証用には全 6 層の別データを使う。
+この Fit only の例は L0・L5 を固定し L1〜L4 の Y/Z を推定する。独立検証用には全 6 層の別データを使う。
 同じ Run 番号を再処理するときは別の出力ルートか `--reprocess-of` を使う。
 
 `fit_only` は省略時 false。true では Supervisor が出力検証の合格後に
@@ -165,7 +165,7 @@ PODIO の出力スキーマは変わらない。
 空 TF など、選別を通過しても Physics Event を生成しない TF があるため、
 `zero_child_tfs` には採用 TF と除外 TF の両方が含まれ得る。
 
-既存の静的 Geometry 検証と同様に Alignment Context を初期化するため、
+online を設定しない場合、静的 Geometry 検証と同様に Alignment Context を初期化するため、
 telescope_zmq_source の alignment_volume に L4 の先頭センサーを指定し、
 alignment_global_y_mm=0、alignment_first_sequence は uint64 最大値とする。
 JSON 経由の桁落ちを避けるため境界値は十進文字列。運転中の補正切替や
@@ -408,7 +408,7 @@ accepted_tf_complete=true とする。ACK は引き続き Receiver 側の記録�
 既存の versioned Mille が確定し、未完成分は incomplete、pede_eligible=false のまま
 保存する。Mille の v0.stats.json の eos は既存 Processor の Finish を示す。
 通信上の EOS の根拠は Receiver の eos.json。Fit only の実行は終了境界の確定と出力検証の後。
-実測 Run は固定 Geometry v0 で、補正適用 mailbox を開かない。
+実測 Run で online を選んだ場合は mailbox を開き、Stop 以後は新しい補正を受け付けない。
 
 ### Stop 結合試験
 
@@ -464,7 +464,7 @@ Step 2a は eos.json を境界に使う。識別子監査導入前の Run は完
 ### 照合内容と限界
 
 * manifest と凍結ファイルの SHA-256、設定から再生成した JANA パラメータと Geometry XML、
-  Run Number、ready、受付終了、Drain、終了理由の整合を確認する。現行の固定 Geometry は v0。
+  Run Number、ready、受付終了、Drain、終了理由の整合を確認する。固定 Geometry は v0。online では各版の適用境界、判定記録、復元履歴も照合する。
 * SQLite の一時索引に子と Tracking ログの位置を記録し、Worker の出力順に依存せず照合する。
   TF 内の子 ID と Run 内の physicsEventNumber の両方で欠損と重複を検出する。
   標準 PODIO の EventHeader、メタデータ、Hit、Seed、Trajectory、Resolved Track の値と参照を突合する。
