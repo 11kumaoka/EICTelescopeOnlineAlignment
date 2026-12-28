@@ -72,12 +72,19 @@ async function verify(page, meta, screenshot = '') {
     assert.match(text, /before · 0 masked · .* after/);
     delete counts.pixel_mask_counts;
   }
+  for (const name of Object.keys(entries)) {
+    if (name.startsWith('delta_window_')) delete entries[name];
+  }
   assert.deepEqual(counts, entries);
   const adjacent = Object.hasOwn(counts, 'corr_x_adj0_l1');
-  const windows = Object.keys(counts).some(k => k.startsWith('delta_window_'));
-  assert.equal(Object.keys(counts).length, quality + 16 + (windows ? 40 : 0) + (adjacent ? (windows ? 40 : 10) : 0));
+  const windows = Object.keys(counts).some(k => k.startsWith('delta_time_'));
+  assert.equal(Object.keys(counts).length, quality + 16 + (windows ? 35 : 0) + (adjacent ? (windows ? 40 : 10) : 0));
   for (const [view, size] of [['correlations', 10], ['hits', 6], ['quality', quality + Number(pixel_mask_counts !== undefined)]]) {
     await page.click('[data-tab=' + view + ']');
+    assert.equal(await page.isVisible('#refresh'), view !== 'quality');
+    assert.equal(await page.isVisible('#radius'), windows && view === 'correlations');
+    assert.equal(await page.isVisible('#pairs'), adjacent && view === 'correlations');
+    assert.equal(await page.locator('#active .windows .plot:visible').count(), windows && view === 'quality' ? 5 : 0);
     const plots = page.locator('#active .' + view + ':not([hidden]) .plot');
     assert.equal(await plots.count(), size);
     const positions = await plots.evaluateAll(nodes => nodes.map(n => {
@@ -117,7 +124,11 @@ async function checkExisting(browser) {
     }
     publish(meta);
     assert.equal((await page.request.get(url + 'latest.json')).headers()['cache-control'], 'no-store');
-    await page.click('#refresh');
+    await page.click('#toggle');
+    await page.waitForSelector('#active', {state: 'attached'});
+    await page.click('#toggle');
+    assert.equal(await page.inputValue('#radius'), '0');
+    assert.equal(await page.locator('header #refresh, nav select, [data-tab=windows]').count(), 0);
     assert.equal(await page.locator('nav button').first().getAttribute('data-tab'), 'hits');
     assert.equal(await page.getAttribute('#plots', 'data-view'), 'hits');
     assert.equal(await page.inputValue('#map-fit'), 'data');
@@ -181,8 +192,23 @@ async function checkLive(browser) {
       const second = await published(240);
       await wait(1450);
       assert.equal(await page.getAttribute('#active', 'data-snapshot'), String(first.snapshot_id));
-      await page.click('#refresh');
-      await verify(page, second);
+      // While paused, each manual update must preserve every other sheet.
+      for (const view of ['correlations', 'hits', 'tracks']) {
+        await page.click('[data-tab=' + view + ']');
+        const others = await page.locator('#active .sheet:not(.' + view + ')').elementHandles();
+        await page.click('#refresh');
+        await page.waitForSelector('#refresh:enabled');
+        assert(await page.isHidden('#notice'), await page.textContent('#notice'));
+        for (const other of others) assert(await other.evaluate(node => node.isConnected));
+        assert.equal(await page.locator('#active .' + view).first().getAttribute('data-snapshot'), String(second.snapshot_id));
+        assert.equal(await page.locator('#summary dd').nth(2).textContent(), '#' + second.snapshot_id);
+      }
+      for (const view of ['alignment', 'statistics', 'quality']) {
+        await page.click('[data-tab=' + view + ']');
+        assert(await page.isHidden('#refresh'));
+      }
+      assert.equal(await page.locator('#summary dd').nth(2).textContent(), '#' + first.snapshot_id);
+      await page.click('[data-tab=correlations]');
       assert.equal(await page.textContent('#mode'), 'Paused');
       // Delay and fail the first fetch of the final file. No second poll
       // should begin while the first download is still pending.
@@ -199,7 +225,7 @@ async function checkLive(browser) {
       await page.waitForSelector('#notice.error:visible');
       page.off('request', countPoll);
       assert.equal(polls, 1);
-      assert.equal(await page.getAttribute('#active', 'data-snapshot'), String(second.snapshot_id));
+      assert.equal(await page.locator('#active .correlations').first().getAttribute('data-snapshot'), String(second.snapshot_id));
       console.log('No overlapping polls during a slow fetch, previous view retained on HTTP 503');
       assert(last.snapshot_id > second.snapshot_id && second.snapshot_id > first.snapshot_id);
       await verify(page, last, 'live');

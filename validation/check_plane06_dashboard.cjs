@@ -30,6 +30,8 @@ async function main() {
     const meta = JSON.parse(fs.readFileSync(path.join(run,'snapshots/latest.json'),'utf8'));
     assert.equal(meta.entries.track_multiplicity,meta.timeframes);
     await click('correlations');
+    assert.equal(await page.inputValue('#radius'),'0');
+    await page.selectOption('#radius','2');
     if (meta.entries.corr_x_adj0_l1 !== undefined) {
       assert.equal(await page.inputValue('#pairs'),'adjacent');
       for (const radius of ['overlap','0','1','2']) {
@@ -42,7 +44,7 @@ async function main() {
       await page.selectOption('#pairs','reference');
       await page.waitForSelector('#active [data-hist="corr_x_w2_ref0_l3"]');
     }
-    for (const [view,hist] of [['correlations','corr_x_w2_ref0_l3'],['windows','delta_window_ref0_l3'],
+    for (const [view,hist] of [['correlations','corr_x_w2_ref0_l3'],['quality','delta_time_ref0_l3'],
                                ['hits','hit_xy_l3'],['tracks','residual_x_l3']]) {
       await click(view);
       const title = page.locator('#active [data-hist="'+hist+'"] strong').first();

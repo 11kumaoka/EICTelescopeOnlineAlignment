@@ -248,9 +248,9 @@ function versionChart(title, lines, last, inspect, {counts, batchSize, rollback,
 // Worker results and applied geometry can each change after the last ROOT snapshot.
 function pollAlignment(url, panel, label, render, view = 'alignment') {
   let last, timer, updating = false;
-  async function poll(event) {
+  async function poll() {
     clearTimeout(timer);
-    if ((paused && event?.currentTarget !== $('#refresh')) || plots.dataset.view !== view || updating) return;
+    if (paused || plots.dataset.view !== view || updating) return;
     updating = true;
     try {
       const response = await fetch(url, {cache:'no-store'});
@@ -270,7 +270,7 @@ function pollAlignment(url, panel, label, render, view = 'alignment') {
         timer = setTimeout(poll, Number($('#interval').value) * 1000);
     }
   }
-  for (const button of document.querySelectorAll('[data-tab], #toggle, #refresh'))
+  for (const button of document.querySelectorAll('[data-tab], #toggle'))
     button.addEventListener('click', poll);
   $('#interval').addEventListener('change', poll);
 }

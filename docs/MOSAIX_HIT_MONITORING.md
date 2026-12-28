@@ -387,9 +387,12 @@ uploads or remote resources are enabled.
   limited to the stored histogram range. Expanded views use the same zoom. ROOT binning and
   counts are unchanged.
 - **Correlations** compares layer pairs. The top row compares X and the bottom
-  row compares Y. The horizontal axis uses the reference layer specified
-  in the snapshot. The vertical axis uses each other layer in turn.
-- **Data quality** shows timeframe counts and per-layer raw hits per TF.
+  row compares Y. Choose **Pairs** (Adjacent by default, or Reference) and
+  **Window** (±0 by default, ±1, ±2 or Overlap) within this view. Older
+  snapshots show only the available comparisons.
+- **Data quality** shows timeframe counts, per-layer raw hits per TF and
+  the 2D ΔWindow distributions versus elapsed time for the reference layer.
+  The 1D ΔWindow histograms remain available in ROOT.
   Each active layer includes empty and rejected TFs in its distribution.
   Zero-hit counts appear separately from the logarithmic plots.
   The **Hot channel candidates** table ranks logical pixels by the fraction of
@@ -407,7 +410,10 @@ uploads or remote resources are enabled.
 - Use the top-right icon on a plot for a larger JSROOT view. Drag to zoom
   and use the context menu for details. The dialog holds the current
   snapshot until closed. Pause polling to inspect plots across tabs.
-- The interval defaults to two seconds. **Refresh** works while paused.
+- **Refresh** in Hit maps, Correlations or Tracks updates only that view,
+  including its snapshot summary and timestamps. Pause automatic updates to
+  compare different snapshots across tabs. The other views keep their data
+  until the next shared update. The automatic interval defaults to two seconds.
   **Resume** immediately checks for a new snapshot. **Retrieved** is the
   browser's last successful snapshot acquisition time. **Captured** is
   the writer timestamp. Both use local time. An unchanged snapshot gives
@@ -423,7 +429,7 @@ uploads or remote resources are enabled.
 2. **Apply mask** submits the selection (up to 2048 pixels). **Undo edits**
    restores the current applied selection. **Clear mask** requests an empty
    mask immediately. Check the active count after the next snapshot, using
-   **Refresh** if paused. Offline snapshots support selection and export.
+   **Resume** if paused. Offline snapshots support selection and export.
 3. **Export JSON** saves the selection, including pending edits, as
    `pixel_mask.json`. This array of zero-based layer, tile, column and row
    coordinates can be used with `pixel_mask_file` in a future run. Merge
@@ -901,8 +907,8 @@ Fit run の切り替えは上段の Fit 表示にだけ作用する。
 
 ### オンライン更新
 
-Alignment タブは `/fits.json` を選択した間隔で取得する。Pause、Resume、
-Refresh は Snapshot と共通。ROOT ファイルの更新や EOS に依存しないため、
+Alignment タブは `/fits.json` を選択した間隔で取得する。Pause、Resume は
+Snapshot と共通。ROOT ファイルの更新や EOS に依存しないため、
 終了後の Worker 結果も反映する。ブラウザに全 Track のリストは送らない。
 
 | Fit status | 情報源 |
@@ -1016,7 +1022,7 @@ python3 -B visualization/mosaix/server.py --snapshots result/stat4/snapshots \
 ```
 
 Statistics は上記の snapshots と各 --alignment-run 配下の snapshots を検索する。
-Run 欄は ID、番号、起動ごとの UUID の先頭を表示する。更新間隔、Pause、Refresh
+Run 欄は ID、番号、起動ごとの UUID の先頭を表示する。更新間隔、Pause、Resume
 は他タブと共通。グラフの凡例をクリックすると系列を個別に表示・非表示にできる。
 最後の未完行は次回まで読み飛ばす。長い履歴では描画用に約 900 点まで間引き、
 直近 2 点は保持する。TF/s は表示点間の増分を実経過秒数で割った値。
