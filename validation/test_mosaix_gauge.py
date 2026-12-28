@@ -1,5 +1,6 @@
 """MOSAIX beam-axis translation, rotations and independent all-plane closure."""
 import json
+import os
 from pathlib import Path
 import struct
 import sys
@@ -118,6 +119,30 @@ class GaugeTest(unittest.TestCase):
         receipt.write_text(json.dumps(doc))
         return receipt, truth, normal
 
+    def test_multiplier_steering_and_dimensions(self):
+        legacy = worker._steering(self.labels, "", 1.)
+        self.assertNotIn("withmultipliers", legacy)
+        self.assertIn("800001 0.0 1.0", legacy)
+        for mode, n, k in (("yz", 12, 4), ("yzrx", 18, 5), ("xyzrxyz", 36, 9)):
+            identity = dict(ALL, mode=mode)
+            labels = list(mx.model(identity))
+            commands = worker._steering(labels, gauge.steering(identity, X), 0.)
+            self.assertIn("\nwithmultipliers\n", commands)
+            self.assertNotIn("withelimination", commands.lower())
+            self.assertEqual(commands.count("Constraint 0.0"), k)
+            self.assertTrue(all(f"\n{label} 0.0 0.0\n" in commands for label in labels))
+            log = (" Constraints handled by Lagrange multipliers\n"
+                   f" nVarGlob = {n} = number of variable parameters\n"
+                   f" nFitPar = {n+k} = number of fit parameters\n"
+                   f" nConstra = {k} = number of constraints\n")
+            worker._check_multiplier_log(log, n, n-k)
+            for wrong in (log.replace("Lagrange multipliers", "elimination"),
+                          log.replace(f"nFitPar = {n+k}", f"nFitPar = {n-k}"),
+                          log.replace(f"nConstra = {k}", "nConstra = 0"),
+                          log.replace(f"nVarGlob = {n}", "nVarGlob = 0")):
+                with self.assertRaisesRegex(ValueError, "all-layer gauge"):
+                    worker._check_multiplier_log(wrong, n, n-k)
+
     def test_physical_solution_and_covariance(self):
         receipt, truth, normal = self._seal()
         self.assertEqual(np.linalg.matrix_rank(normal), 27)
@@ -130,8 +155,9 @@ class GaugeTest(unittest.TestCase):
             expected = cov @ (normal @ truth)
             errors = np.sqrt(cov.diagonal())
             (job/'millepede.log').write_text('No rank defect of the symmetric matrix\n'
-                                            'Constraints handled by elimination\n'
-                                            'nFitPar = 27 = number of fit parameters\n'
+                                            'Constraints handled by Lagrange multipliers\n'
+                                            'nVarGlob = 36 = number of variable parameters\n'
+                                            'nFitPar = 45 = number of fit parameters\n'
                                             'nConstra = 9 = number of constraints\n')
             (job/'millepede.res').write_text(''.join(
                 f'{label} {value:.6g} 0 0 {error:.6g}\n'
@@ -145,6 +171,19 @@ class GaugeTest(unittest.TestCase):
         self.assertEqual(fit['gauge']['constraints'], 9)
         self.assertEqual(len(fit['data_only_errors']), 36)
         np.testing.assert_allclose([e['value'] for e in fit['estimates']], truth, rtol=1e-5, atol=1e-10)
+        np.testing.assert_allclose([e['error'] for e in fit['estimates']], fit['data_only_errors'],
+                                   rtol=1e-4, atol=0)
+
+        # The original regression had correct coordinates and incorrect rotation errors.
+        result = self.job/'millepede.res'
+        lines = result.read_text().splitlines()
+        fields = lines[-1].split()
+        fields[4] = str(float(fields[4]) * 1.001)
+        lines[-1] = ' '.join(fields)
+        result.write_text('\n'.join(lines)+'\n')
+        with patch.object(worker, 'run_pede', return_value=(worker.read_pede(result), ['0'], .01)):
+            with self.assertRaisesRegex(ValueError, r"1/36.*L5 Rz label 800506"):
+                worker.solve_batch(receipt, self.job, self.labels, 50, self.root, 20, mosaix=True)
 
     def test_reject_unobservable_beam_axis_and_missing_endpoint(self):
         for kwargs in (dict(spread=0.), dict(drop_endpoint=True)):
@@ -160,8 +199,16 @@ class GaugeTest(unittest.TestCase):
             prefix()
         except FileNotFoundError:
             self.skipTest("requires Pede")
-        receipt, truth, _ = self._seal()
+        if output := os.environ.get("MOSAIX_PEDE_TEST_OUTPUT"):
+            # Keep diagnostics outside the measured run, including on a failed preflight.
+            self.job = Path(output)
+            self.job.mkdir()
+        receipt, truth, normal = self._seal()
         fit = worker.solve_batch(receipt, self.job, self.labels, 50, self.root, 20, mosaix=True)
         self.assertEqual(fit['rank'], 27)
         self.assertEqual(fit['gauge']['constraints'], 9)
         np.testing.assert_allclose([e['value'] for e in fit['estimates']], truth, rtol=1e-4, atol=2e-8)
+        c = equalities(gauge.steering(ALL, X), self.labels)
+        kkt = np.block([[normal, c.T], [c, np.zeros((9, 9))]])
+        sigma = np.sqrt(np.linalg.inv(kkt).diagonal()[:36])
+        np.testing.assert_allclose([e['error'] for e in fit['estimates']], sigma, rtol=1e-4, atol=0)

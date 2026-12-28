@@ -141,6 +141,18 @@ def pede_errors(normal, identity, projection=None):
     return np.sqrt(np.linalg.inv(normal + np.eye(len(normal))).diagonal())
 
 
+def _check_multiplier_log(log, parameters, independent):
+    # Pede prints eight-character field names. Its KKT system has one extra
+    # unknown per equality, while the physical fit loses one degree of freedom.
+    constraints = parameters - independent
+    dimensions = {"nVarGlob": parameters, "nConstra": constraints,
+                  "nFitPar": parameters + constraints}
+    if "Constraints handled by Lagrange multipliers" not in log or any(
+            not re.search(rf"^\s*{field}\s*=\s*{size}\s*=", log, re.MULTILINE)
+            for field, size in dimensions.items()):
+        raise ValueError(f"Pede did not use the required all-layer gauge ({dimensions})")
+
+
 def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
     started_ns = time.time_ns()
     metadata = json.loads(receipt.read_text())
@@ -212,13 +224,17 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
         log = (job / "millepede.log").read_text()
         if "No rank defect of the symmetric matrix" not in log:
             raise ValueError("Pede rank check failed")
-        if free and ("Constraints handled by elimination" not in log
-                     or not re.search(rf"\bnFitPar\s*=\s*{len(normal)}\s*=", log)
-                     or not re.search(rf"\bnConstra\s*=\s*{len(labels)-len(normal)}\s*=", log)):
-            raise ValueError("Pede did not use the required all-layer gauge")
-        if not np.allclose([errors[k] for k in labels], pede_errors(normal, identity, projection),
-                           rtol=1e-4, atol=0):
-            raise ValueError("Unexpected MOSAIX parameter errors")
+        if free:
+            _check_multiplier_log(log, len(labels), len(normal))
+        expected_errors = pede_errors(normal, identity, projection)
+        observed_errors = np.array([errors[k] for k in labels])
+        bad = ~np.isclose(observed_errors, expected_errors, rtol=1e-4, atol=0)
+        if bad.any():
+            i = int(np.flatnonzero(bad)[0])
+            layer, axis = mapping[labels[i]]
+            raise ValueError(f"Unexpected MOSAIX parameter errors ({bad.sum()}/{len(labels)}). "
+                             f"First mismatch L{layer} {axis} label {labels[i]}, "
+                             f"Pede={observed_errors[i]:.9g}, independent={expected_errors[i]:.9g}")
         if status[0] == "1":
             state = "fitted_with_warnings"
         covariance = _covariance(normal, projection)
@@ -241,6 +257,19 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
             "pede_seconds": pede_seconds}
 
 
+def _steering(labels, constraints, presigma):
+    steering = "Cfiles\nmille.dat\n\nentries 5\nmethod inversion 3 0.001\n"
+    if constraints:
+        # The pinned Pede elimination path can return wrong marginal errors
+        # when expanding the reduced inverse. Solve the exact KKT system so
+        # the physical covariance stays in the original label basis.
+        steering += "withmultipliers\n"
+    steering += "\nParameter\n" + "".join(f"{label} 0.0 {presigma}\n" for label in labels)
+    if constraints:
+        steering += "\n" + constraints + "\n"
+    return steering + "\nprintcounts\nend\n"
+
+
 def run_pede(binary, before, job, labels, build, timeout, provenance, *,
              constraints="", presigma=1.0):
     """Fit a checked Mille file in a fresh directory without applying any corrections."""
@@ -249,13 +278,7 @@ def run_pede(binary, before, job, labels, build, timeout, provenance, *,
     shutil.copyfile(binary, local)
     if digest(local) != before:
         raise ValueError("Mille file changed before Pede")
-    steering = "Cfiles\nmille.dat\n\nentries 5\nmethod inversion 3 0.001\n"
-    if constraints:
-        steering += "withElimination\n"
-    steering += "\nParameter\n" + "".join(f"{label} 0.0 {presigma}\n" for label in labels)
-    if constraints:
-        steering += "\n" + constraints + "\n"
-    (job / "pede.txt").write_text(steering + "\nprintcounts\nend\n")
+    (job / "pede.txt").write_text(_steering(labels, constraints, presigma))
     command = [str(prefix() / "bin/pede"), "pede.txt"]
     write_json(job / "command.json", {"argv": command, **provenance, "mille_sha256": before})
     env = environment(build)

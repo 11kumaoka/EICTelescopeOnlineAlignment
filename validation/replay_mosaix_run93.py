@@ -164,6 +164,7 @@ def inside(folder):
         check(b"require_endpoints" in (Path("build/step1")/lib).read_bytes(), "Old plugin: "+lib)
     sp.run(PYTHON + ["-m", "unittest", "validation.test_mosaix_gauge",
                       "validation.test_measured_quality", "validation.test_mosaix_measured_online"],
+           env=dict(os.environ, MOSAIX_PEDE_TEST_OUTPUT=str((folder/"pede-preflight").resolve())),
            check=True)
     saved = rc.configure(folder/"run.json")
     config = saved["manifest"]["config"]
