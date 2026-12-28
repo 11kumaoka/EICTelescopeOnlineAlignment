@@ -226,3 +226,100 @@ class DirectBuilderTests(unittest.TestCase):
             self.observer(b, layer, heartbeat(3))
         (doc, _), = b.ready(5 * NS_MS)
         self.assertEqual(doc['frame']['occupancy'], 'empty')
+
+    def test_reversed_stf_is_skipped_for_every_layer(self):
+        b = DirectTFBuilder(self.policy, [range(12)] * 6, self.audit.append,
+                            skip_reversed_stf=True)
+        decoder = MixedStreamDecoder()
+        list(decoder.feed(HEADER))
+        for i in range(6):
+            b.header(i, decoder.header)
+        self.pair(b, 1, [100] * 6)
+        for i in range(6):
+            self.observer(b, i, packet(100))
+        self.pair(b, 2, [104] * 6)
+        for i in range(6):
+            self.observer(b, i, packet(106))
+        self.observer(b, 3, packet(105))  # Same GTA, reversed WindowID.
+        self.observer(b, 4, packet(105, tile=1))  # Independent GTA, not a reversal.
+        self.pair(b, 3, [108] * 6)
+        for i in range(6):
+            self.observer(b, i, packet(109))
+        self.pair(b, 4, [112] * 6)
+        docs = [parent for parent, _ in b.ready(0, eos=True)]
+        self.assertEqual([d['frame']['trigger_ids'] for d in docs], [[1, 2], [3, 4]])
+        self.assertEqual([d['frame']['index'] for d in docs], [0, 1])
+        self.assertEqual(b.count, 2)
+        self.assertEqual(b.stats['skipped_reversed_stf'], 1)
+        self.assertEqual(b.buffered_packets, 0)
+        for d in docs:
+            self.assertEqual([h[0] for h in project(d, 50_000_000)['hits']], list(range(6)))
+        skipped, = [r for r in self.audit if r['kind'] == 'skipped_reversed_stf']
+        self.assertEqual(skipped['trigger_ids'], [2, 3])
+        self.assertEqual(skipped['reversed_layers'], [3])
+        self.assertEqual(skipped['dropped_layers'], list(range(6)))
+        self.assertEqual(skipped['dropped_hits'], {0: 1, 1: 1, 2: 1, 3: 1, 4: 2, 5: 1})
+
+    def test_reversal_filter_normal_wrap_and_equal_ids(self):
+        b = DirectTFBuilder(self.policy, [range(12)] * 6, self.audit.append,
+                            skip_reversed_stf=True)
+        decoder = MixedStreamDecoder()
+        list(decoder.feed(HEADER))
+        for i in range(6):
+            b.header(i, decoder.header)
+        self.pair(b, 1, [65534] * 6)
+        for i in range(6):
+            self.observer(b, i, packet(65535))
+            self.observer(b, i, packet(65535, ((40, 5),)))
+            self.observer(b, i, packet(65536))
+            self.observer(b, i, packet(65534, tile=1))
+        self.pair(b, 2, [65538] * 6)
+        (doc, _), = b.ready(0, eos=True)
+        self.assertEqual(len(project(doc, 50_000_000)['hits']), 24)
+        self.assertEqual(b.stats['skipped_reversed_stf'], 0)
+
+    def test_reversal_filter_drops_cross_boundary_packet(self):
+        b = DirectTFBuilder(self.policy, [range(12)] * 6, self.audit.append,
+                            skip_reversed_stf=True)
+        decoder = MixedStreamDecoder()
+        list(decoder.feed(HEADER))
+        for i in range(6):
+            b.header(i, decoder.header)
+        self.pair(b, 1, [100] * 6)
+        for i in range(6):
+            self.observer(b, i, packet(103))
+        self.pair(b, 2, [104] * 6)
+        self.observer(b, 0, packet(102))  # Would otherwise leak into TF 1.
+        self.pair(b, 3, [108] * 6)
+        (doc, _), = b.ready(0, eos=True)
+        self.assertEqual(doc['frame']['trigger_ids'], [1, 2])
+        self.assertEqual(len(project(doc, 50_000_000)['hits']), 6)
+        self.assertEqual(b.stats['skipped_reversed_stf'], 1)
+
+    def test_reversed_readout_status_skips_all_active_layers_once(self):
+        active = [0, 1, 2, 4, 5]
+        b = DirectTFBuilder(self.policy, [range(12)] * len(active), self.audit.append,
+                            active_layers=active, skip_reversed_stf=True)
+        decoder = MixedStreamDecoder()
+        list(decoder.feed(HEADER))
+
+        def status(window):
+            return DATA_HEADER.pack(4, 2, window, 0, 0, 0, 0, 0) + bytes((0, 0, window, 0))
+
+        for i in active:
+            b.header(i, decoder.header)
+            self.observer(b, i, trigger(1, 100))
+            self.observer(b, i, packet(101))
+            if i in (2, 5):
+                self.observer(b, i, status(102))
+                self.observer(b, i, status(101))
+            self.observer(b, i, trigger(2, 104))
+            self.observer(b, i, packet(105))
+            self.observer(b, i, trigger(3, 108))
+        (doc, _), = b.ready(0, eos=True)
+        self.assertEqual(doc['frame']['trigger_ids'], [2, 3])
+        self.assertEqual([h[0] for h in project(doc, 50_000_000)['hits']], active)
+        self.assertEqual(b.stats['skipped_reversed_stf'], 1)
+        skipped, = [r for r in self.audit if r['kind'] == 'skipped_reversed_stf']
+        self.assertEqual(skipped['reversed_layers'], [2, 5])
+        self.assertEqual(skipped['dropped_layers'], active)

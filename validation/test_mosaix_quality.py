@@ -35,6 +35,31 @@ class QualityTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     independent_solution(None, labels, 2, True, 6, 5)
 
+    def test_endpoint_mille_records(self):
+        from calibration.alignment.versioned_pede import independent_solution
+
+        # Two local intercepts and two slopes. The fixed endpoints carry no global labels.
+        def block(missing=None):
+            rows = []
+            for layer in range(6):
+                if layer == missing:
+                    continue
+                for axis in range(2):
+                    label = 800002 + 100 * layer + axis
+                    rows.append((0., 1., {axis+1: 1., axis+3: float(layer)},
+                                 {label: 1.} if label in LABELS else {}))
+            return rows
+
+        labels = list(LABELS)
+        with patch('calibration.alignment.versioned_pede.records') as records:
+            records.return_value = [block()] + [block(i) for i in range(1, 5)]
+            independent_solution(None, labels, 5, True, 6, 5, require_endpoints=True)
+            for missing in (0, 5):
+                records.return_value = [block(), block(missing)]
+                independent_solution(None, labels, 2, True, 6, 5)
+                with self.assertRaisesRegex(ValueError, 'endpoint'):
+                    independent_solution(None, labels, 2, True, 6, 5, require_endpoints=True)
+
     def test_five_plane_holdout(self):
         def sample(path, run, column, mask=31, count=5):
             data = dict(timeframe_id=0, run=run, active_layer_mask=mask,

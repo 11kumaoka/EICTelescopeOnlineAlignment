@@ -12,6 +12,7 @@
 #include <cmath>
 #include <map>
 #include <stdexcept>
+#include <set>
 #include <vector>
 
 namespace eicrecon::telescope::splitting {
@@ -89,20 +90,39 @@ public:
     const auto& paths = *m_candidatePaths().at(0);
     if (paths.layers.size() != hits->size()) throw std::runtime_error("MOSAIX seed provenance mismatch");
 
-    // Each direction identifies a path with at most one hit per layer.
-    // Preserve both proposed paths when their choices differ.
-    const auto& forward = paths.forward;
-    const auto& backward = paths.backward;
-    for (const auto* path : {&forward, &backward}) {
-      if (path == &backward && forward == backward) continue;
+    // Distinct directional paths can share hits. Seed an identical path
+    // only once, even when it occurs in several forward/backward matches.
+    std::set<std::vector<size_t>> seen;
+    auto emit = [&](const std::vector<size_t>& path) {
+      if (!seen.insert(path).second) return;
       HitGroup group;
-      for (const auto i : *path) {
+      for (const auto i : path) {
         const auto layer = paths.layers.at(i);
         if (layer >= 6 || !group.emplace(layer, hits->at(i)).second)
           throw std::runtime_error("MOSAIX seed path repeats a layer or has an invalid layer");
       }
       if (group.size() < 3) throw std::runtime_error("MOSAIX seed path has fewer than three layers");
       makeSeed(group);
+    };
+    if (!paths.seedSearch) {
+      emit(paths.forward);
+      emit(paths.backward);
+      return;
+    }
+
+    // The parent already fixed the time region using precise window times.
+    // Run the spatial search only inside this child, without imposing the
+    // legacy time cut again. A time coincidence may produce no seeds.
+    std::vector<TrackCandidateFinder::Hit> points;
+    for (size_t i = 0; i < hits->size(); ++i) {
+      const auto hit = hits->at(i);
+      const auto p = hit.getPosition();
+      const double start = hit.getTime();
+      points.push_back({i, paths.layers[i], p.x, p.y, p.z, start, start + hit.getTimeError()});
+    }
+    for (const auto& track : TrackCandidateFinder::find(points, *paths.seedSearch, true)) {
+      emit(track.forwardHitIds);
+      emit(track.backwardHitIds);
     }
   }
 };

@@ -92,6 +92,19 @@ class ConfigureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Snapshot mismatch"):
             rc._inspect(run)
 
+    def test_event_identification(self):
+        cfg = self.c["unfolder"]
+        self.invalid("unfolder", [dict(cfg, event_identification="other"), dict(cfg, search_time_ns=0),
+                                  dict(cfg, min_coincident_layers=7), dict(cfg, recovery_min_layers=6),
+                                  dict(cfg, recovery_max_residual_z_mm=-1)])
+        self.c["unfolder"] = dict(cfg, search_time_ns=55000)
+        self.write()
+        params = rc.configure(self.file)["manifest"]["parameters"]
+        for name, value in self.c["unfolder"].items():
+            self.assertEqual(params["MosaixTimeframeSplitter:" + name], value)
+        self.c["unfolder"] = {"min_track_hits": 3, "search_window_range": 1}
+        rc._validate(self.c)
+
     def test_switch(self):
         self.invalid("clustering", ["false", 1, None])
 

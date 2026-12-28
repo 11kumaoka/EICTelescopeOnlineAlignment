@@ -152,6 +152,10 @@ def alignment(run, manifest, audit, tracks, selected):
                     and receipt["batch_sequence"] == ordinal and receipt["batch_size"] == size
                     and receipt["status"] == ("pending" if complete else "incomplete")
                     and receipt["version"] == receipt["parent_version"] == 0
+                    and receipt["identity"].get("require_endpoints", False)
+                    is config["alignment"].get("require_endpoints", False)
+                    and (receipt["identity"].get("min_layers") == 5)
+                    == (config["alignment"].get("min_layers") == 5)
                     and receipt["identity"]["base_geometry_sha256"] == manifest["sha256"]["geometry.xml"]
                     and receipt["snapshot_sha256"] == snapshot["snapshot_sha256"]
                     == identity_digest([receipt["identity"], 0, []])

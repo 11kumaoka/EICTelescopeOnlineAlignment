@@ -86,6 +86,30 @@ def transport(args, sender, *, capture=None, calibration_ms=100):
                 builder.terminate()
 
 
+def check_plane_monitoring(root, latest):
+    """Cross-check Plane 06 window boundaries and parent totals, including empty TFs."""
+    import ROOT
+    from calibration.reconstruction.mosaix_snapshot import compare_snapshot
+    from validation.check_subtf_windows import check as check_windows
+
+    check_windows(root)
+    counts = [0] * latest['timeframes']
+    with (root/'tracks.jsonl').open() as stream:
+        for row in map(json.loads, stream):
+            tf = row['tfID']
+            assert 0 <= tf < len(counts)
+            counts[tf] += len(row['resolvedTracks'])
+    with ROOT.TFile.Open(str(root/'monitoring.root')) as final, \
+            ROOT.TFile.Open(str(root/'snapshots'/latest['file'])) as snapshot:
+        for _ in compare_snapshot(final, snapshot, latest):
+            pass
+        graph = final.Get('tracks_per_timeframe')
+        assert graph.GetN() == len(counts)
+        for i, count in enumerate(counts):
+            assert graph.GetPointX(i) == i and graph.GetPointY(i) == count, (i, count)
+    print(root, 'parents', len(counts), 'resolved tracks', sum(counts), 'zero tracks', counts.count(0))
+
+
 def check_stream(args):
     from validation.check_mosaix_podio import verify
     root = args.output
@@ -111,6 +135,7 @@ def check_stream(args):
         assert json.loads((root/'builder/daq_planes.json').read_text())['daq_planes'] == order
         latest = json.loads((root/'snapshots/latest.json').read_text())
         assert latest['active_layer_mask'] == 63 and latest['timeframes'] == 7200
+        check_plane_monitoring(root, latest)
         for i in range(1, 6):
             entries = latest['entries']
             assert entries[f'delta_time_ref0_l{i}'] == entries[f'delta_window_ref0_l{i}'] > 0

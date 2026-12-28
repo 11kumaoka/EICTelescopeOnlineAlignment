@@ -20,6 +20,7 @@ namespace eicrecon::telescope::splitting {
 // child_idx==0 initial scan, and JEventUnfolder::Result.
 struct TimeframeSplitter : public JEventUnfolder {
   struct ConfigT : public TrackCandidateFinder::ConfigT {
+    std::string eventIdentification = "time";
     bool includeLateHits = false;
     bool includeIncompleteWindows = false;
     unsigned trackingLayerMask = 0; // Zero inherits the parent's readout mask.
@@ -31,6 +32,18 @@ struct TimeframeSplitter : public JEventUnfolder {
 
 private:
   ConfigT m_config;
+  ParameterRef<std::string> m_eventIdentification{
+      this, "event_identification", m_config.eventIdentification,
+      "Build one child per time peak (time) or per track candidate (track)"};
+  ParameterRef<double> m_searchTimeNs{
+      this, "search_time_ns", m_config.searchTimeNs, "Inclusive time search half-width in ns"};
+  ParameterRef<size_t> m_minCoincidentLayers{
+      this, "min_coincident_layers", m_config.minCoincidentLayers, "Layers required for timing alone"};
+  ParameterRef<size_t> m_recoveryMinLayers{
+      this, "recovery_min_layers", m_config.recoveryMinLayers, "Minimum layers for Z recovery"};
+  ParameterRef<double> m_recoveryMaxResidualZ{
+      this, "recovery_max_residual_z_mm", m_config.recoveryMaxResidualZ,
+      "Maximum Z deviation from the line between outer hits (mm)"};
   ParameterRef<unsigned> m_trackingLayerMask{
       this, "tracking_layer_mask", m_config.trackingLayerMask,
       "Subset of readout layers for PhysicsEvents and alignment (0 inherits readout)"};

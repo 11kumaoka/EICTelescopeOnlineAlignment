@@ -51,7 +51,7 @@ function list(id, entries) {
   }));
 }
 function render(d) {
-  const s = d.state, p = d.progress, r = d.verification;
+  const s = d.state, p = d.progress, r = d.verification, fit = s.alignment_fit;
   article.hidden = false;
   allowed = d.actions;
   text("number","Run #" + s.run_number);
@@ -69,9 +69,10 @@ function render(d) {
     failed:"Run は失敗しました。終了理由を確認してください。",
     incomplete:"実行状態を確定できません。ログと Supervisor を確認してください。"
   };
-  text("phase",phases[d.display]);
+  text("phase",d.display === "verifying" && fit?.status === "running"
+    ? "出力検証に合格しました。Pede で補正量を計算中です（Geometry v0 固定）。" : phases[d.display]);
   const problems = [s.drain_timed_out && "Drain タイムアウト · 自動強制終了は行いません。",
-    s.error, r.error, r.errors && JSON.stringify(r.errors)].filter(Boolean);
+    s.error, fit?.error, r.error, r.errors && JSON.stringify(r.errors)].filter(Boolean);
   message("error",problems.join("\n"));
   for (const id of ["accepted","finished","queue"]) text(id,p[id]?.toLocaleString("ja-JP") ?? "—");
   text("basis",p.buffered ? "監査ログの反映には遅延があります。— は未取得です。" : "受付終了・処理完了の記録に基づく件数");
@@ -83,7 +84,8 @@ function render(d) {
     "完成 Batch":r.complete_batches,"未完成 Batch の Track":r.partial_tracks,"保存先":d.directory});
   list("results",{"総合判定":r.passed,"TF 完全性":r.accepted_tf_complete,"Receiver ACK":r.ack_identity_verified,
     "Sender ACK":r.sender_ack_verified,"PODIO ROOT":r.podio_verified,"Monitoring":r.monitoring_verified,
-    "Alignment 保存":r.alignment_verified,"データ検証":r.data_verified,"外部 Stream 完了":r.external_stream_complete ? "確認済み" : "未確認"});
+    "Alignment 保存":r.alignment_verified,"データ検証":r.data_verified,"外部 Stream 完了":r.external_stream_complete ? "確認済み" : "未確認",
+    ...(fit ? {"Pede fit":fit.status,"Pede 完全バッチ数":fit.batches} : {})});
   text("config",s.manifest ? JSON.stringify(s.manifest.config,null,2) : null);
   text("verify",d.rechecking ? "Verify 実行中…" : "Verify");
   const open = new Set([...$("checks").querySelectorAll("details[open]")].map(el=>el.dataset.id));
@@ -143,10 +145,12 @@ function select(id) {
 }
 const active = () => [...$("layers").querySelectorAll("input:checked")].map(box=>Number(box.value));
 const planeLabel = (p,i) => "P"+String(p).padStart(2,"0")+" · L"+i;
-const monitorOnly06 = () => !$("plane06-control").hidden && fields.plane06Mode.value === "exclude";
+const planeOrder = () => options.daq_planes?.[fields.geometry.value];
+const plane06Mode = () => $("plane06-control").hidden ? null : fields.plane06Mode.value;
 function detector() {
-  const order = options.daq_planes?.[fields.geometry.value];
-  $("plane06-control").hidden = order?.join(",") !== "0,1,2,6,3,4";
+  const order = planeOrder();
+  // DAQ labels identify the setup. Their positions determine the logical layers.
+  $("plane06-control").hidden = order?.length !== 6 || ![0,1,2,3,4,6].every(p=>order.includes(p));
   $("layers").querySelectorAll("input").forEach((box,i)=>{
     const label = order ? planeLabel(order[i],i) : "L"+i;
     box.parentNode.lastChild.textContent = label;
@@ -156,7 +160,7 @@ function detector() {
   });
   const layers = active();
   text("layerCount",layers.length + " / 6");
-  fields.hits.max = layers.length - Number(monitorOnly06());
+  fields.hits.max = layers.length - Number(plane06Mode() === "exclude");
   for (const opt of fields.reference.options) opt.disabled = !layers.includes(Number(opt.value));
   if (fields.reference.selectedOptions[0]?.disabled) fields.reference.value = layers[0] ?? "";
   const svg = $("planes");
@@ -171,15 +175,22 @@ function detector() {
 }
 function config() {
   const val = k=>fields[k].value, num = k=>Number(val(k)), flag = k=>fields[k].checked;
+  const layers = active(), order = planeOrder(), mode = plane06Mode();
   return {run_number:num("run_number"),geometry:{config:val("geometry"),pose:val("pose")},
-    endpoint:val("endpoint"),active_layers:active(),workers:num("workers"),clustering:flag("clustering"),
+    endpoint:val("endpoint"),active_layers:layers,workers:num("workers"),clustering:flag("clustering"),
     max_raw_hits_per_tf:num("max_raw_hits_per_tf"),
     ...(val("pixel_mask_file") ? {pixel_mask_file:val("pixel_mask_file")} : {}),
-    unfolder:{min_track_hits:num("hits"),search_window_range:num("window")},
-    tracking:{chi2_cut_off:num("cut"),...(monitorOnly06() ? {layers:[0,1,2,4,5]} : {})},
+    unfolder:{min_track_hits:num("hits"),search_window_range:num("window"),
+      event_identification:val("event_identification"),search_time_ns:num("search_time_ns"),
+      min_coincident_layers:num("min_coincident_layers"),recovery_min_layers:num("recovery_min_layers"),
+      recovery_max_residual_z_mm:num("recovery_max_residual_z_mm")},
+    tracking:{chi2_cut_off:num("cut"),...(mode === "exclude" ? {layers:layers.filter(i=>order[i]!==6)} : {})},
     alignment:{accepted_tracks_per_batch:num("batch"),diagnostics:flag("diagnostics"),
-      ...(!$("plane06-control").hidden && val("plane06Mode")==="any5" ? {min_layers:5} : {})},
-    monitoring:{reference_layer:num("reference"),snapshots:flag("snapshots")},output_directory:val("output")};
+      ...(mode === "any5" || mode === "endpoints" ? {min_layers:5} : {}),
+      ...(mode === "endpoints" ? {require_endpoints:true} : {}),
+      ...(flag("fit_only") ? {fit_only:true} : {})},
+    monitoring:{reference_layer:num("reference"),snapshots:flag("snapshots"),
+      ...(flag("builder_acquisition") ? {builder_acquisition:true} : {})},output_directory:val("output")};
 }
 async function act(action) {
   if (pending || (action !== "configure" && !allowed[action])) return;
@@ -214,12 +225,17 @@ async function init() {
   options.geometries.forEach(g=>fields.geometry.add(new Option(g,g)));
   const defaults = {run_number:c.run_number,endpoint:c.endpoint,pose:c.geometry.pose,workers:c.workers,
     max_raw_hits_per_tf:c.max_raw_hits_per_tf ?? 0,
+    event_identification:c.unfolder.event_identification ?? "time",search_time_ns:c.unfolder.search_time_ns ?? 50000,
+    min_coincident_layers:c.unfolder.min_coincident_layers ?? 5,recovery_min_layers:c.unfolder.recovery_min_layers ?? 4,
+    recovery_max_residual_z_mm:c.unfolder.recovery_max_residual_z_mm ?? 1,
     hits:c.unfolder.min_track_hits,window:c.unfolder.search_window_range,cut:c.tracking.chi2_cut_off,
     batch:c.alignment.accepted_tracks_per_batch};
   for (const [key,value] of Object.entries(defaults)) fields[key].value = value;
   fields.clustering.checked = c.clustering;
   fields.diagnostics.checked = c.alignment.diagnostics;
+  fields.fit_only.checked = c.alignment.fit_only ?? false;
   fields.snapshots.checked = c.monitoring.snapshots;
+  fields.builder_acquisition.checked = c.monitoring.builder_acquisition ?? false;
   for (let i=0;i<6;i++) {
     const label = node("label","L"+i), input = document.createElement("input");
     input.type = "checkbox"; input.checked = c.active_layers.includes(i); input.value = i;

@@ -115,7 +115,13 @@ void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
     throw std::runtime_error("MOSAIX cluster relation count mismatch");
   m_rawHitIndices.clear();
   m_rawHitIndices.reserve(recs->size());
-  auto cfg=m_config;
+  auto& cfg=m_config;
+  if (m_eventIdentification() != "time" && m_eventIdentification() != "track")
+    throw std::invalid_argument("event_identification must be time or track");
+  cfg.searchTimeNs=m_searchTimeNs();
+  cfg.minCoincidentLayers=m_minCoincidentLayers();
+  cfg.recoveryMinLayers=m_recoveryMinLayers();
+  cfg.recoveryMaxResidualZ=m_recoveryMaxResidualZ();
   cfg.timeResolution_MOSAIX=m_timeResolution_MOSAIX();
   cfg.searchWindowRange=m_searchWindowRange();
   cfg.minTrackHits=m_minTrackHits();
@@ -139,7 +145,10 @@ void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
     const auto p=rec.getPosition();
     hits.push_back({i,window.layer,p.x,p.y,p.z,time.start,time.start+time.width});
   }
-  m_physicsEventMap=TrackCandidateFinder::find(hits,cfg);
+  // Event identification is independent of whether a spatial seed exists.
+  m_physicsEventMap = m_eventIdentification() == "time"
+      ? TrackCandidateFinder::findTimeClusters(hits, cfg)
+      : TrackCandidateFinder::find(hits, cfg);
 }
 
 TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent& child,
@@ -167,7 +176,7 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
   }
   if(m_physicsEventMap.empty()) return Result::KeepChildNextParent;
   if(child_idx<0 || size_t(child_idx)>=m_physicsEventMap.size())
-    throw std::runtime_error("MOSAIX track candidate index out of range");
+    throw std::runtime_error("MOSAIX PhysicsEvent index out of range");
   const auto* tf=parent.GetSingle<Info>();
   const auto& candidate=m_physicsEventMap.at(size_t(child_idx));
   const auto* header=m_eventHeader_inCol();
@@ -186,6 +195,7 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
 
   Json hitMetadata=Json::array();
   auto paths = std::make_unique<MosaixCandidatePaths>();
+  if (m_eventIdentification() == "time") paths->seedSearch = m_config;
   paths->activeLayerMask = m_trackingLayerMask() ? m_trackingLayerMask() : tf->activeLayerMask;
   for(const auto hitId:candidate.hitIds) {
     const auto rawId=m_rawHitIndices.at(hitId);
@@ -240,10 +250,19 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
     {"run",header->at(0).getRunNumber()},{"physicsEventNumber",child.GetEventNumber()},
     {"timeBasis",timeBasisName(tf->timeBasis)},
     {"tfComplete",tf->complete},
-    {"forwardHitIds",candidate.forwardHitIds},{"backwardHitIds",candidate.backwardHitIds},
-    {"commonHitIds",candidate.commonHitIds},{"nLayers",candidate.nLayers},
-    {"residualMM",candidate.residual},{"hits",std::move(hitMetadata)}
+    {"nLayers",candidate.nLayers},{"hits",std::move(hitMetadata)}
   };
+  if (paths->seedSearch) {
+    metadata["eventIdentification"] = "time";
+    metadata["peakTimeNs"] = candidate.peakTimeNs;
+    metadata["searchTimeNs"] = m_searchTimeNs();
+    metadata["recoveredZ"] = candidate.recovered;
+  } else {
+    metadata["forwardHitIds"] = candidate.forwardHitIds;
+    metadata["backwardHitIds"] = candidate.backwardHitIds;
+    metadata["commonHitIds"] = candidate.commonHitIds;
+    metadata["residualMM"] = candidate.residual;
+  }
   if (tf->timeBasis == Info::TimeBasis::DirectNominalWindow) {
     if (!tf->triggerIds) throw std::runtime_error("missing direct MXCR trigger IDs");
     metadata["triggerIds"] = *tf->triggerIds;

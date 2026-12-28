@@ -49,6 +49,15 @@ class BatchTest(unittest.TestCase):
         result, calls = self.run_worker()
         self.assertEqual((result['status'], calls, len(result['estimates'])), ('fitted', 1, 8))
 
+    def test_endpoint_policy_reaches_worker(self):
+        self.metadata['identity'] = dict(min_layers=5, require_endpoints=True)
+        # A global label on the outermost measurement is inconsistent with
+        # the fixed-endpoint writer. Reject the batch before launching Pede.
+        self.rejected()
+        self.block = self.block[:2] + self.block[4:] + self.block[2:4]
+        result, calls = self.run_worker()
+        self.assertEqual((result['status'], calls), ('fitted', 1))
+
     def test_warning(self):
         self.assertEqual(self.run_worker('1')[0]['status'], 'fitted_with_warnings')
 

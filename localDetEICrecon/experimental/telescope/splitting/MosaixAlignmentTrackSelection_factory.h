@@ -37,6 +37,7 @@ class MosaixAlignmentTrackSelection_factory
   Output<Acts::ConstVectorMultiTrajectory> m_selectedStates{this};
   Output<MosaixAlignmentDecisions> m_decisions{this};
   unsigned m_minLayers = 0;
+  bool m_requireEndpoints = false;
   Service<DD4hep_service> m_geometry{this};
   const dd4hep::DDSegmentation::BitFieldCoder* m_decoder = nullptr;
 
@@ -73,6 +74,7 @@ public:
       const auto settings = ::telescope::mosaixSettings(
           manager->GetParameterValue<std::string>("MosaixSplitting:alignmentConfig"));
       m_minLayers = settings.value("min_layers", 0u);
+      m_requireEndpoints = settings.value("require_endpoints", false);
       if (m_minLayers && m_requiredLayerMask() != 0x3f)
         throw std::invalid_argument("Five-of-six alignment requires six tracking layers");
     }
@@ -100,7 +102,7 @@ public:
     for (const auto track : input) {
       const auto decision = alignmentDecision(track, [this](const auto& state) {
         return layerOf(state);
-      }, m_requiredLayerMask(), m_minLayers);
+      }, m_requiredLayerMask(), m_minLayers, m_requireEndpoints);
       decisions->values.push_back(decision);
       // As in AmbiguitySolver, copy the full trajectory, including source
       // links into the original PhysicsEvent's measurement collection.

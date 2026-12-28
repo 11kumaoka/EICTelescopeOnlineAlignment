@@ -4,8 +4,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
-from calibration.alignment.mosaix_progress import collect
+from calibration.alignment.mosaix import estimates, model
+from calibration.alignment.mosaix_progress import collect, layers
 from research_common import digest
+
+
+def fit(identity):
+    labels = model(identity)
+    values = {k: -(k % 1000) * 1e-6 for k in labels}
+    errors = {k: (k % 1000) * 1e-8 for k in labels}
+    return dict(status='fitted', identity=identity, estimates=estimates(labels, values, errors)[::-1])
 
 
 class ProgressTest(unittest.TestCase):
@@ -30,12 +38,74 @@ class ProgressTest(unittest.TestCase):
                                                    batch_sequence=0, batch_record=i)
                                               for i, j in enumerate((1, 3))])
 
-    def collect(self):
+    def collect(self, result=None):
+        stem = 'v0-batch-0'
+        receipt = stem + '.incomplete.json'
+        if result is not None:
+            receipt = stem + '.complete.json'
+            (self.directory/(stem + '.incomplete.mille.dat')).rename(self.directory/(stem + '.mille.dat'))
+            self.receipt.update(identity=result['identity'], batch_size=2, pede_eligible=True)
         for name, data in [('v0.stats.json', self.stats),
                            ('v0.surfaces.json', dict(snapshot_sha256='geometry')),
-                           ('v0-batch-0.incomplete.json', self.receipt), ('events.jsonl', self.event)]:
+                           (receipt, self.receipt), ('events.jsonl', self.event)]:
             (self.directory/name).write_text(json.dumps(data))
+        if result is not None:
+            job = self.root/'jobs'/stem
+            job.mkdir(parents=True)
+            data = {**self.receipt, **result, 'receipt_sha256': digest(self.directory/receipt)}
+            (job/'result.json').write_text(json.dumps(data))
         return collect(self.root, fit_only=True)
+
+    def test_legacy_translation_fit(self):
+        result = fit({})
+        del result['identity']
+        rows = layers(result, None)
+        for i in (1, 2, 3, 4):
+            self.assertEqual(rows[i]['translation_mm'], [None, -(100*i+2)*1e-6, -(100*i+3)*1e-6])
+            self.assertEqual(rows[i]['rotation_rad'], [None]*3)
+
+    def test_six_layers_with_required_endpoints(self):
+        result = fit(dict(active_layers=list(range(6)), min_layers=5, require_endpoints=True))
+        _, batches = self.collect(result)
+        rows = batches['batch-a']['layers']
+        self.assertEqual(rows[3]['translation_error_mm'], [None, 302*1e-8, 303*1e-8])
+        for i in (0, 5):
+            self.assertEqual(rows[i]['translation_mm'], [None]*3)
+
+    def test_five_layers_without_plane06(self):
+        result = fit(dict(active_layers=[0, 1, 2, 4, 5], fixed_layers=[0, 5], target_layers=[1, 2, 4]))
+        result['status'] = 'fitted_with_warnings'
+        _, batches = self.collect(result)
+        rows = batches['batch-a']['layers']
+        self.assertEqual([r['layer'] for r in rows if r['translation_mm'][1] is not None], [1, 2, 4])
+        self.assertEqual(rows[4]['translation_mm'], [None, -402*1e-6, -403*1e-6])
+        self.assertEqual(rows[3]['translation_error_mm'], [None]*3)
+
+    def test_rotation_slots_and_units(self):
+        for mode, axes in (('yzrx', [4, None, None]), ('full', [4, 5, 6]), ('Ry', [None, 5, None])):
+            with self.subTest(mode=mode):
+                result = fit(dict(mode=mode, fixed_layers=[1, 4]))
+                row = layers(result, None)[0]
+                self.assertEqual(row['rotation_rad'], [-k*1e-6 if k else None for k in axes])
+                self.assertEqual(row['rotation_error_rad'], [k*1e-8 if k else None for k in axes])
+                self.assertEqual(row['translation_mm'], [None]*3 if mode == 'Ry' else [None, -2e-6, -3e-6])
+
+    def test_invalid_estimates(self):
+        for key, value in (('unit', 'mm'), ('axis', 'Y'), ('error', 0), ('value', float('nan')),
+                           ('error', float('inf'))):
+            with self.subTest(key=key, value=value):
+                result = fit(dict(mode='Rx'))
+                result['estimates'][0][key] = value
+                with self.assertRaisesRegex(ValueError, 'fit estimate'):
+                    layers(result, None)
+        result = fit({})
+        result['estimates'][0]['unit'] = 'rad'
+        with self.assertRaisesRegex(ValueError, 'fit estimate'):
+            layers(result, None)
+        result = fit({})
+        result['estimates'][0] = result['estimates'][1]
+        with self.assertRaisesRegex(ValueError, 'fit labels'):
+            layers(result, None)
 
     def test_resolved_indices(self):
         events, batches = self.collect()

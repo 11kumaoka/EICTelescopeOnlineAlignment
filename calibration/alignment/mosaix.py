@@ -29,6 +29,11 @@ def layer_sets(identity):
     if (len(active) < 4 or len(fixed) != 2 or set(fixed).intersection(targets)
             or not set(fixed + targets).issubset(active)):
         raise ValueError('Need two active reference layers disjoint from active targets')
+    if type(identity.get('require_endpoints', False)) is not bool:
+        raise ValueError('require_endpoints must be boolean')
+    if identity.get('require_endpoints') and (type(identity.get('min_layers')) is not int
+            or identity['min_layers'] != 5 or len(active) != 6 or fixed != (0, 5)):
+        raise ValueError('require_endpoints requires min_layers=5 with fixed layers 0 and 5')
     return fixed, targets
 
 
@@ -38,7 +43,8 @@ def settings(path):
                       labels=[[800002+100*i,800003+100*i] for i in range(1,5)]):
         return {}
     if (config.get('schema') != 'mosaix-layer-rigid-v1' or 'fixed_layers' not in config
-            or config.get('mode') not in MODES or set(config)-{'schema','mode','fixed_layers','target_layers','active_layers','min_layers'}):
+            or config.get('mode') not in MODES or set(config)-{
+                'schema','mode','fixed_layers','target_layers','active_layers','min_layers','require_endpoints'}):
         raise ValueError('Invalid MOSAIX configuration')
     fixed, targets = layer_sets(config)
     fields = {} if config['mode'] == 'yz' else dict(mode=config['mode'])
@@ -47,6 +53,8 @@ def settings(path):
                 or len(config.get('active_layers', range(6))) != 6):
             raise ValueError('min_layers requires five of six MOSAIX layers')
         fields['min_layers'] = 5
+    if config.get('require_endpoints'):
+        fields['require_endpoints'] = True
     if 'active_layers' in config:
         fields['active_layers'] = sorted(config['active_layers'])
     if fixed != (0,5) or 'target_layers' in config or 'active_layers' in config:

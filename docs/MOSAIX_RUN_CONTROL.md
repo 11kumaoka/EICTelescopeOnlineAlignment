@@ -3,7 +3,8 @@
 対象は MXTF ACK v3 入力の EICrecon の Configure、Start、状態参照、外部 EOS または Operator Stop による終了と出力検証。既存 SVT の
 [Run Control](RUN_CONTROL.md) と API、設定、保存領域を分離する。
 [Web GUI の起動と運転手順](#web-gui) からも同じ CLI の Run を操作できる。
-管理対象は EICrecon のみ。Sender、Builder、NestDAQ、Pede、Monitoring Dashboard は独立して運用する。
+通常は EICrecon を管理する。Fit only を有効にした Run では出力検証後に Pede も一度起動する。
+Sender、Builder、NestDAQ、Monitoring Dashboard は独立して運用する。
 
 ## 操作
 
@@ -43,9 +44,51 @@ BlockingIOError、書き込み失敗は OSError として扱う。競合後は�
 | pixel_mask_file | マスクする論理 Pixel の JSON ファイル。省略時は無効 |
 | unfolder | mosaix_split_timeframes=1。MosaixTimeframeSplitter:min_track_hits は 3〜有効層数、search_window_range は非負 |
 | tracking | mosaix_seed_tracks=1、MosaixTracking:MosaixCKF:Chi2CutOff に正の chi2_cut_off |
-| alignment | MosaixSplitting:eventAlignment=1、MosaixMille:versioned=1、acceptedTracksPerBatch と diagnostics。L0〜4 のみ有効なら 5 層採用、それ以外は従来の 6 層採用 |
+| alignment | MosaixSplitting:eventAlignment=1、MosaixMille:versioned=1、acceptedTracksPerBatch と diagnostics。6 層追跡時の選別と fit_only は下記を参照 |
 | monitoring | MosaixMonitoring:trackEnabled=1、referenceLayer は有効層、snapshotEnabled は snapshots |
 | output_directory | 共通の保存ルート。直下に Run ID ごとの新規ディレクトリを作成。既存 Run 内への入れ子は禁止 |
+
+### Alignment の選別と Fit only
+
+6 層で Tracking した結果から、外れ値がなく各層に重複測定のない Track を選ぶ。
+Unfolder や CKF の条件はこの設定では変わらない。既定のバッチは採用 Track 1,000 本。
+下の例は 100 本単位で試すための設定で、入力 JSON の `alignment` を置き換える。
+
+```json
+{
+  "alignment": {
+    "accepted_tracks_per_batch": 100,
+    "diagnostics": false,
+    "min_layers": 5,
+    "require_endpoints": true,
+    "fit_only": true
+  }
+}
+```
+
+| 選別 | min_layers | require_endpoints | 欠測を許す層 |
+| --- | --- | --- | --- |
+| A 全 6 層 | 6 または省略 | 省略 | なし |
+| B 両端を含む 5 層以上 | 5 | true | L1〜L4 のうち 1 層まで |
+| C 任意の 5 層以上 | 5 | false または省略 | L0〜L5 のうち 1 層まで |
+
+B で必要な層数を満たしても L0 または L5 を欠く場合は `missingEndpoint` に記録する。
+L0・L5 を固定し L1〜L4 の Y/Z を推定する。独立検証用には全 6 層の別データを使う。
+同じ Run 番号を再処理するときは別の出力ルートか `--reprocess-of` を使う。
+
+`fit_only` は省略時 false。true では Supervisor が出力検証の合格後に
+`calibration.alignment.versioned_pede --mosaix --once` を実行し、完全バッチごとに
+`jobs/v0-batch-N/result.json` を作る。既存の jobs は上書きしない。外部 Worker との併用は避ける。
+Pede は位置補正量と統計誤差を計算する。Geometry は v0 に固定し、補正は適用しない。
+
+- `state.json` の `alignment_fit.status` に running、no_complete_batches、fitted、
+  fitted_with_warnings または failed を記録する。失敗時は error とバッチのログを確認する。
+- completed と `verification.json` の passed は再構成出力の検証結果を表す。
+  フィット失敗時は別に failed を記録し、フォアグラウンドの start は非ゼロで終了する。
+  verify は Pede を再実行しない。
+- Monitoring 起動時に `--alignment-run "$run"` で同じ Run を指定する。
+  上段左はフィット済み Track の ACTS χ² の平均を Geometry ごとに、右は合計をバッチごとに表示する。
+  下段の全再構成 Track の χ²/NDF とは対象と量が異なる。v0 のみなら、2 バッチ成功時も左は 1 点、右は 2 点になる。
 
 ### Hot Channel Mask
 
@@ -73,6 +116,33 @@ EICrecon 直接実行では `-PMosaixSplitting:MosaixHitReconstruction:pixel_mas
 対象 Pixel を Clustering 前に取り除く。Clustering 無効時にも同じマスクが適用される。
 Data quality の `pixel_mask_counts` は採用 TF の RawHit 数を全体と L0–L5 ごとに
 Before、Masked、After で示す。After はクラスタ化前の残存 Hit 数。空 TF とバースト除外 TF は各欄に加算されない。
+
+### Event Identification
+
+Run Control の Reconstruction で Time cluster（既定）または Track candidate を選ぶ。
+JSON の `unfolder` 内の設定は `MosaixTimeframeSplitter:` の同名パラメータに渡す。
+
+```json
+{
+  "unfolder": {
+    "event_identification": "time",
+    "search_time_ns": 50000,
+    "min_coincident_layers": 5,
+    "recovery_min_layers": 4,
+    "recovery_max_residual_z_mm": 1.0,
+    "min_track_hits": 3,
+    "search_window_range": 1
+  }
+}
+```
+
+各 RecHit の読み出し窓開始時刻を中心に前後 50 µs（端点を含む）を探索する。
+前後 55 µs には `search_time_ns` を 55000 にする。5 層以上は時間一致のみで採用する。
+4 層では両端の層を結ぶ X–Z 直線からの Z 残差が中間の各層で 1 mm 以内なら救済する。
+時間領域内の全 Hit を 1 つの Child にまとめてから Seed を探索するため、
+Track が 0 本または複数本の Child もある。3 層構成では既定の条件を満たさない。
+従来の Track Candidate 単位で比較するには `event_identification` を `"track"` にする。
+`search_window_range` は従来方式だけで使い、`min_track_hits` は両方式の Seed 探索に使う。
 
 ### TF ごとの Raw Hit 上限
 
@@ -197,8 +267,7 @@ termination.json は終了コードと終了理由、verification.json は読み
 トラック数、Mille の採用数・完全バッチ数・残数を記録する。外部 EOS は既存の
 Receiver が発行した eos.json を照合する。Receiver の ACK 送信と TF 完了の対応は
 以下の監査で確認する。未完成 Mille バッチは採用済みの
-残りとして保存し、完全バッチとは区別する。Pede によるフィットや Geometry の
-自動切替は行わない。
+残りとして保存し、完全バッチとは区別する。Fit only を指定した場合だけ、検証後に完全バッチをフィットする。
 
 ## 外部 Sender を使う結合試験
 
@@ -294,7 +363,7 @@ Receiver が running になれば TF 到着前でも停止できる。
 Stop は要求を永続化して応答する。終了の成否は status で確認する。
 同じ Run に対する再要求は最初の受付時刻・期限を保持して duplicate=true を返す。
 先に外部 EOS で受付が閉じた場合は accepted=false、input_already_closed を返す。
-Run Control は上流や Pede にコマンドを送らない。
+Stop は上流や Pede に停止コマンドを送らない。
 
 | 順序 | 記録と処理 |
 | --- | --- |
@@ -338,9 +407,8 @@ accepted_tf_complete=true とする。ACK は引き続き Receiver 側の記録�
 実行中の Tracking、Alignment 選別、Mille 書き込みは中断しない。完成バッチと残件を
 既存の versioned Mille が確定し、未完成分は incomplete、pede_eligible=false のまま
 保存する。Mille の v0.stats.json の eos は既存 Processor の Finish を示す。
-通信上の EOS の根拠は Receiver の eos.json。Pede や外部の計算プロセスの起動・
-停止・待機は行わない。Run は固定 Geometry v0 で、補正適用 mailbox を開かないため
-終了後に計算結果から Geometry が更新される経路はない。
+通信上の EOS の根拠は Receiver の eos.json。Fit only の実行は終了境界の確定と出力検証の後。
+実測 Run は固定 Geometry v0 で、補正適用 mailbox を開かない。
 
 ### Stop 結合試験
 

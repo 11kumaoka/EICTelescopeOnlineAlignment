@@ -26,7 +26,8 @@ def publish_json(path, data):
     temporary.replace(path)
 
 
-def independent_solution(binary, labels, count, mosaix, layer_count=6, min_layers=None):
+def independent_solution(binary, labels, count, mosaix, layer_count=6, min_layers=None,
+                         require_endpoints=False):
     normal = np.zeros((len(labels), len(labels)))
     rhs = np.zeros(len(labels))
     observed = set()
@@ -36,11 +37,17 @@ def independent_solution(binary, labels, count, mosaix, layer_count=6, min_layer
         keys = {key for row in block for key in row[3]}
         if mosaix:
             expected = set(labels)
+            # The writer sorts by layer. The two measurements at each fixed
+            # endpoint have local derivatives only, even in five-layer tracks.
+            if require_endpoints and any(row[3] for row in block[:2] + block[-2:]):
+                raise ValueError("Missing fixed MOSAIX endpoint in Mille record")
             if layer_count == 6 and min_layers == 5 and len(block) == 10:
                 # A missing fixed layer removes no labels. A missing target
                 # must remove its entire parameter group, never just one axis.
                 missing = expected - keys
                 groups = {k // 100 for k in missing}
+                if require_endpoints and not missing and len({k // 100 for k in expected}) == 4:
+                    raise ValueError("Five-layer record includes every target but lacks a fixed endpoint")
                 if len(groups) == 1:
                     expected = {k for k in expected if k // 100 not in groups}
             elif len(block) != 2 * layer_count:
@@ -118,7 +125,8 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
         raise ValueError("MOSAIX binary or parent changed since sealing")
     expected, normal = independent_solution(
         binary, labels, count, mosaix, len(metadata.get("identity", {}).get("active_layers", range(6))),
-        metadata.get("identity", {}).get("min_layers"))
+        metadata.get("identity", {}).get("min_layers"),
+        metadata.get("identity", {}).get("require_endpoints", False))
 
     try:
         fitted, status, pede_seconds = run_pede(binary, before, job, labels, build, timeout,

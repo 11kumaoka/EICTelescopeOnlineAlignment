@@ -111,7 +111,20 @@ def _validate(c):
         _integer(layer, 0, 5)
     if len(set(layers)) != len(layers):
         raise ValueError("Duplicate active layer")
-    _fields(c["unfolder"], "min_track_hits search_window_range")
+    unfolder = c["unfolder"]
+    optional = ("event_identification", "search_time_ns", "min_coincident_layers",
+                "recovery_min_layers", "recovery_max_residual_z_mm")
+    _fields(unfolder, "min_track_hits search_window_range" +
+            "".join(" " + key for key in optional if isinstance(unfolder, dict) and key in unfolder))
+    if unfolder.get("event_identification", "time") not in ("time", "track"):
+        raise ValueError("Unknown event identification mode")
+    minimum = unfolder.get("min_coincident_layers", 5)
+    _integer(minimum, 3, 6)
+    _integer(unfolder.get("recovery_min_layers", 4), 3, minimum)
+    for key in ("search_time_ns", "recovery_max_residual_z_mm"):
+        value = unfolder.get(key, 1)
+        if type(value) not in (int, float) or not 0 < value < math.inf:
+            raise ValueError(f"Expected positive finite {key}")
     _integer(c["unfolder"]["min_track_hits"], 3, len(layers))
     _integer(c["unfolder"]["search_window_range"], 0)
     tracking = c["tracking"]
@@ -129,13 +142,17 @@ def _validate(c):
     if type(cut) not in (int, float) or not 0 < cut < math.inf:
         raise ValueError("Expected positive finite CKF cut")
     alignment = c["alignment"]
-    if isinstance(alignment, dict) and "min_layers" in alignment:
-        _fields(alignment, "accepted_tracks_per_batch diagnostics min_layers")
+    optional = ("min_layers", "require_endpoints", "fit_only")
+    _fields(alignment, "accepted_tracks_per_batch diagnostics" +
+            "".join(" " + key for key in optional if isinstance(alignment, dict) and key in alignment))
+    if any(type(alignment.get(key, False)) is not bool for key in ("require_endpoints", "fit_only")):
+        raise ValueError("Expected boolean alignment switches")
+    if alignment.get("require_endpoints") and alignment.get("min_layers") != 5:
+        raise ValueError("require_endpoints requires min_layers=5")
+    if "min_layers" in alignment:
         _integer(alignment["min_layers"], 5, 6)
         if len(tracking.get("layers", layers)) != 6:
             raise ValueError("min_layers requires six tracking layers")
-    else:
-        _fields(alignment, "accepted_tracks_per_batch diagnostics")
     _integer(c["alignment"]["accepted_tracks_per_batch"])
     monitoring = c["monitoring"]
     if isinstance(monitoring, dict) and "builder_acquisition" in monitoring:
@@ -390,6 +407,8 @@ def configure(config_file, *, reprocess_of=None):
                 model.update(active_layers=used, fixed_layers=[used[0], used[-1]], target_layers=used[1:-1])
             if c["alignment"].get("min_layers") == 5:
                 model["min_layers"] = 5
+                if c["alignment"].get("require_endpoints"):
+                    model["require_endpoints"] = True
             _save(alignment, model)
             manifest["sha256"][alignment.name] = _digest(alignment)
         _save(run / "manifest.json", manifest)
@@ -588,6 +607,70 @@ def _boundary(run, state):
     return boundary
 
 
+def _fit_verified_batches(run, manifest, report, log):
+    """Run the standalone MOSAIX solver on verified v0 data. Never publish geometry."""
+    if (report.get("passed") is not True or report.get("alignment_verified") is not True
+            or report.get("run_id") != run.name or report.get("geometry_version") != 0):
+        raise ValueError("Fit only requires a verified v0 run")
+    count = report["complete_batches"]
+    size = manifest["config"]["alignment"]["accepted_tracks_per_batch"]
+    _integer(count, 0)
+    if not count:
+        return dict(status="no_complete_batches", batches=0, applied=False)
+    jobs = run / "jobs"
+    # A second independent worker may own existing jobs. Never reuse its partial outputs.
+    jobs.mkdir(exist_ok=False)
+    cmd = [sys.executable, "-B", "-m", "calibration.alignment.versioned_pede",
+           "--mosaix", "--once", "--build", str(REPO / "build/step1"),
+           "--batches", str(run / "mille"), "--jobs", str(jobs), "--tracks", str(size)]
+    proc = subprocess.run(cmd, cwd=REPO, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT)
+    if proc.returncode:
+        raise ValueError(f"Pede worker exited with {proc.returncode}")
+    warnings = failed = 0
+    first_error = None
+    for ordinal in range(count):
+        stem = f"v0-batch-{ordinal}"
+        receipt = run / "mille" / (stem + ".complete.json")
+        batch = _read(receipt)
+        job = jobs / stem
+        if job.is_symlink():
+            raise ValueError("Unexpected symlink in fit jobs")
+        result = _read(job / "result.json")
+        if (result.get("run_id") != run.name or result.get("parent_version") != 0
+                or result.get("batch_sequence") != ordinal or result.get("accepted_tracks") != size
+                or result.get("receipt_sha256") != _digest(receipt) or result.get("applied") is not False
+                or any(result.get(k) != batch[k] for k in
+                       ("fit_id", "run_number", "identity", "snapshot_sha256", "binary_sha256"))):
+            raise ValueError(f"Wrong fit identity for {stem}")
+        status = result["status"]
+        if status == "failed":
+            failed += 1
+            if first_error is None:
+                first_error = f"{stem}: {result.get('error', 'Pede fit failed')}"
+        elif status in ("fitted", "fitted_with_warnings") and result.get("estimates"):
+            if result.get("res_sha256") != _digest(job / "millepede.res"):
+                raise ValueError(f"Changed Pede result for {stem}")
+            warnings += int(status == "fitted_with_warnings")
+        else:
+            raise ValueError(f"No final fit for {stem}")
+    status = "failed" if failed else ("fitted_with_warnings" if warnings else "fitted")
+    summary = dict(status=status, batches=count, failed=failed, warnings=warnings, applied=False)
+    if first_error:
+        summary["error"] = first_error
+    return summary
+
+
+def _post_run_fit(run, state, manifest, report, log):
+    # Data verification and numerical fit outcomes are independent.
+    state.update(phase="fitting", alignment_fit=dict(status="running", applied=False,
+                                                     batches=report["complete_batches"]))
+    _save(run / "state.json", state)
+    try:
+        state["alignment_fit"] = _fit_verified_batches(run, manifest, report, log)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        state["alignment_fit"].update(status="failed", error=str(exc))
+
+
 def _supervise(run, state, manifest, log):
     from calibration.reconstruction.operations import environment
 
@@ -672,6 +755,8 @@ def _supervise(run, state, manifest, log):
             elif report.get("passed") is not True:
                 raise ValueError("Output verification failed")
             else:
+                if manifest["config"]["alignment"].get("fit_only"):
+                    _post_run_fit(run, state, manifest, report, log)
                 state.update(state="completed", phase="verified",
                              external_stream_complete=report["external_stream_complete"])
         except Exception as exc:
@@ -781,7 +866,8 @@ def main():
     except (ValueError, OSError, OverflowError, KeyError, TypeError) as exc:
         parser.error(str(exc))
     print(json.dumps(result, indent=2))
-    if ((args.command == "start" and result["state"] == "failed")
+    if ((args.command == "start" and (result["state"] == "failed"
+                                    or result.get("alignment_fit", {}).get("status") == "failed"))
             or (args.command == "verify" and not result["passed"])):
         sys.exit(1)
 

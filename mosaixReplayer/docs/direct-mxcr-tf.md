@@ -104,6 +104,35 @@ tile and the grace conditions are met.
 
 ## Timeslice output contract
 
+### Optional replay filter for reversed WindowID
+
+Add `--skip-reversed-stf` to `mosaixReplayer.direct_mxcr_zmq` in
+`--sync-mode periodic-trigger`. The default behavior is unchanged.
+The filter applies to each layer, GTA and packet type (DATA or
+READOUT_STATUS) independently in the original byte-stream order, using
+the existing MXCR audit rule: `(current - previous) % 65536 >= 32768`.
+Equal IDs and forward 16-bit wrap are valid. A large forward jump of at
+least half the modulus is ambiguous under this rule and is also flagged.
+
+If any active layer flags a transition, mark the common Trigger ID interval
+[N, N+1) containing its receipt (after that layer's accepted Trigger N),
+and discard the whole parent TF for **all** active layers. The offending
+DATA packet is excluded at reception, including when it would otherwise be
+assigned to an older TF. Already published TFs are never retroactively
+changed. The other packets in the marked interval are discarded together
+when the common parent closes. Trigger records and the local synchronization
+are retained; no gaps are introduced into transmitted TF IDs or EOS counts.
+This is a replay-quality filter, not a counter correction or a clock
+calibration. It does not modify the MXCR files.
+
+The Builder's `summary.json` reports `skipped_reversed_stf`; the
+`audit.jsonl` contains each flagged transition and one skipped-STF entry
+with Trigger IDs, affected and discarded layers, layer bounds, and buffered
+hit discard counts (excluding the offending packet already dropped).
+Skipped TFs are absent from `parents.jsonl`, acquisition and Window
+monitoring logs, and the MXTF stream. Trigger-free hit-correlation mode is
+not supported by this option.
+
 The existing ETFB v2, acknowledged sender and `mosaix-tf-ack:` source carry
 one Timeslice JEvent per emitted interval. Direct parents use the JSON schema
 `mosaix-parent-mxcr-v1` with `time_basis: nominal_window`. The legacy
@@ -310,3 +339,31 @@ docker run --rm --platform linux/amd64 -v "$PWD:/work" \
   bash -lc 'cd /work && python3 -B -m validation.check_measured_mxtf --source /capture --build "$1" --output "$2"' \
   testbench "$d" "$r/data"
 ```
+
+### Periodic Trigger-synchronized replay of measured files
+
+Independent byte-stream producers can advance at very different trigger rates
+when the layers have different occupancy or pre-trigger payload sizes. For
+large measured runs, choose the new replay mode (builder options unchanged):
+
+```bash
+python3 -Bu -m mosaixReplayer.mxcr_filesink send "$sender_cfg" \
+  --trigger-synchronized --chunk-size 32768 --hwm 1 \
+  --timeout-ms 120000 --end-marker
+```
+
+The Replayer scans each original mixed MXCR stream up to its next increasing
+Trigger ID. It sends the original byte ranges for the smallest pending ID from
+all layers containing that ID before proceeding to the next ID. Missing IDs
+are not fabricated. File headers, pre-trigger records, duplicate triggers,
+DATA, HEARTBEAT, READOUT_STATUS and trailing bytes are preserved in file order.
+Trigger ID regression or a source without any trigger is rejected explicitly.
+A Window16 wrap does not affect the ordering. Original files are not edited.
+No normal end marker is emitted until all transmitted bytes pass size and
+SHA-256 verification. The existing independent/scheduled mode is unchanged;
+this new mode does not accept `--data-only`, schedule indexes or `--speed`
+overrides. The reported common/incomplete rounds describe sender-side
+progress, not TF publication. A PUSH send is still enqueue-only, not a
+receiver acknowledgement; keep HWM small and verify Builder/EICrecon EOS.
+Long gaps, counter resets, or prolonged downstream stalls may still cause
+Builder errors. This mode does not repair malformed DATA or window reversals.

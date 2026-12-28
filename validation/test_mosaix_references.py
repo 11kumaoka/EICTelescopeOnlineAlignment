@@ -47,6 +47,29 @@ class References(unittest.TestCase):
             with self.assertRaises(ValueError):
                 layer_sets(invalid)
 
+    def test_endpoint_selection_settings(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp)/'alignment.json'
+            def parse(**options):
+                config = dict(schema='mosaix-layer-rigid-v1', mode='yz', fixed_layers=[0, 5])
+                path.write_text(json.dumps({**config, **options}))
+                return settings(path)
+            self.assertEqual(parse(), {})
+            self.assertEqual(parse(require_endpoints=False), {})
+            any_five = parse(min_layers=5)
+            self.assertEqual(any_five, dict(min_layers=5))
+            self.assertEqual(parse(min_layers=5, require_endpoints=False), any_five)
+            both = parse(min_layers=5, fixed_layers=[5, 0], require_endpoints=True)
+            self.assertEqual(both, dict(min_layers=5, require_endpoints=True))
+            self.assertEqual(model(both), model(any_five))
+            for bad in (dict(), dict(min_layers=6), dict(min_layers=5, fixed_layers=[1, 4]),
+                        dict(min_layers=5, active_layers=[0, 1, 2, 3, 5])):
+                with self.assertRaises(ValueError):
+                    parse(require_endpoints=True, **bad)
+            for invalid in (0, 1, 'true', None):
+                with self.assertRaises(ValueError):
+                    parse(min_layers=5, require_endpoints=invalid)
+
     def test_invalid(self):
         for bad in ([0,0],[1],[],[0,1,2],[0,6],[True,2],[0,1.5],[-1,0]):
             with self.assertRaises(ValueError):

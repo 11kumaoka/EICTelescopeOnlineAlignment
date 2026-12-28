@@ -98,6 +98,7 @@ class _Layer:
     issues: set = field(default_factory=set)
     enabled_tiles: frozenset = frozenset(range(12))
     gtas: tuple = tuple(range(12))
+    previous_window16: dict = field(default_factory=dict)
 
 
 def layer_ids(values):
@@ -109,7 +110,8 @@ def layer_ids(values):
 
 
 class DirectTFBuilder:
-    def __init__(self, policy, mappings, audit, run=0, *, active_layers=range(6)):
+    def __init__(self, policy, mappings, audit, run=0, *, active_layers=range(6),
+                 skip_reversed_stf=False):
         if type(run) is not int or not 0 <= run < 2**32:
             raise ValueError('run must be uint32')
         self.active = layer_ids(active_layers)
@@ -126,6 +128,32 @@ class DirectTFBuilder:
         self.count = 0
         self.buffered_packets = 0
         self.stats = Counter()
+        self.skip_reversed_stf = skip_reversed_stf
+        self.reversed_stfs = {}
+
+    def _reversed(self, layer, record):
+        # Match the existing MXCR audit: compare only like packet types
+        # within the same GTA, in the original receipt order. Equal IDs
+        # and the normal 65535 -> 0 wrap are not reversals.
+        state = self.layers[layer]
+        key = record.kind, record.tile_raw
+        previous = state.previous_window16.get(key)
+        state.previous_window16[key] = record.window16
+        if previous is None or (record.window16 - previous) % MODULUS < MODULUS // 2:
+            return False
+        first = state.latest_id
+        if first < 0:
+            return False
+        if first not in self.reversed_stfs and len(self.reversed_stfs) >= self.policy.max_buffered:
+            raise ValueError('Too many reversed STF intervals awaiting synchronization')
+        self.reversed_stfs.setdefault(first, set()).add(layer)
+        self.report(layer, 'window_counter_regression_or_ambiguous_gap',
+                    trigger_id=first, offset=record.offset, gta=record.tile_raw,
+                    record_kind=record.kind, previous=previous, current=record.window16,
+                    modular_delta=(record.window16 - previous) % MODULUS)
+        # Do not let the offending record leak into an older TF even if
+        # its Window16 would otherwise resolve to that earlier interval.
+        return True
 
     def _reporter(self, layer):
         return lambda reason, **fields: self.report(layer, reason, **fields)
@@ -182,6 +210,10 @@ class DirectTFBuilder:
         if record.kind in (3, 4):
             self.audit(dict(kind='heartbeat' if record.kind == 3 else 'readout_status',
                             layer=layer, offset=record.offset, raw=record.raw.hex()))
+        if self.skip_reversed_stf and record.kind in (1, 4) and self._reversed(layer, record):
+            if record.kind == 1:
+                decode(record, verify_checksum=True, profile='plane0-20261217')
+            return
         if record.kind == 2 and record.trigger_id <= state.latest_id:
             reason = 'duplicate_trigger' if record.trigger_id == state.latest_id else 'trigger_id_regression'
             self.report(layer, reason, trigger_id=record.trigger_id, offset=record.offset)
@@ -304,9 +336,13 @@ class DirectTFBuilder:
             else:
                 break
             self.boundaries.popleft()
-            yield self._frame(first, begins, ends, reason, pending), closed_at
+            parent = self._frame(first, begins, ends, reason, pending)
+            if parent is not None:
+                yield parent, closed_at
 
     def _frame(self, first, begins, ends, reason, pending):
+        reversed_layers = self.reversed_stfs.pop(first, set())
+        dropped_hits = {}
         layers = {}
         any_hits, any_late, all_explicit = False, False, True
         for (i, state), begin, end in zip(self.layers.items(), begins, ends):
@@ -326,6 +362,9 @@ class DirectTFBuilder:
                     self.report(i, 'pre_sync_window' if absolute < state.window_shift else 'skipped_window',
                                 window=absolute, hits=window.hits + window.late_hits)
                     continue
+                if reversed_layers:
+                    dropped_hits[i] = dropped_hits.get(i, 0) + len(window.hits) + len(window.late_hits)
+                    continue
                 relative = absolute - state.window_shift
                 found.append(dict(absolute_window=absolute, relative_window=relative,
                                   data_packets=len(window.packets),
@@ -337,7 +376,7 @@ class DirectTFBuilder:
                 any_late |= bool(window.late_hits)
             all_explicit &= len(found) == end - begin
             state.frontier = end
-            if begin < end:
+            if begin < end and not reversed_layers:
                 if state.closed_ranges and state.closed_ranges[-1][1] == begin:
                     state.closed_ranges[-1] = (state.closed_ranges[-1][0], end)
                 else:
@@ -345,6 +384,14 @@ class DirectTFBuilder:
             layers[name] = dict(window_begin=begin, window_end=end, first_trigger_window=state.window_shift,
                                 clock_hz=hz, sync_interval_cycles=cycles, calibration_offset_ps=0,
                                 issues=issues, windows=found)
+        if reversed_layers:
+            self.stats['skipped_reversed_stf'] += 1
+            self.audit(dict(kind='skipped_reversed_stf', trigger_ids=[first, first + 1],
+                            reversed_layers=sorted(reversed_layers), dropped_layers=list(self.active),
+                            dropped_hits={i: dropped_hits.get(i, 0) for i in self.active},
+                            window_begins=begins, window_ends=ends))
+            # Do not consume the dense transmitted frame index or EOS count.
+            return None
         frame = dict(index=self.count, trigger_ids=[first, first + 1], layers=layers,
                      has_late_data=any_late, occupancy='nonempty' if any_hits else
                      'empty' if all_explicit and reason == 'grace' else 'unknown',
@@ -367,6 +414,9 @@ class DirectTFBuilder:
                             windows=windows, layers=sorted(set(self.active) - windows.keys())))
 
     def finish(self):
+        for first, layers in sorted(self.reversed_stfs.items()):
+            self.audit(dict(kind='reversed_stf_without_emittable_interval', trigger_id=first,
+                            reversed_layers=sorted(layers)))
         if self.previous is not None:
             trigger, windows = self.previous
             self.stats['unclosed_final_tf'] += 1

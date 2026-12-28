@@ -45,7 +45,8 @@
       <div id="layers"></div>
       <label id="plane06-control" hidden>Tracking / Alignment
         <select name="plane06Mode">
-          <option value="any5">6層追跡・任意の5層以上で補正</option>
+          <option value="any5">6層追跡・任意の5層以上を採用</option>
+          <option value="endpoints">6層追跡・5層以上を採用（両端 L0・L5 必須）</option>
           <option value="exclude">5層追跡・P06はHit監視のみ</option>
           <option value="all6">6層追跡・全6層必須</option>
         </select>
@@ -59,13 +60,20 @@
       <label class="switch"><input name="clustering" type="checkbox">Clustering</label>
       <label>Max raw hits / TF（0 で無効）<input name="max_raw_hits_per_tf" type="number" min="0" max="2147483647" required></label>
       <label class="wide">Pixel mask<select name="pixel_mask_file"><option value="">無効</option></select></label>
-      <label>Unfolder · Min hits<input name="hits" type="number" min="3" max="6" required></label>
-      <label>Search window<input name="window" type="number" min="0" required></label>
+      <label>Event identification<select name="event_identification"><option value="time">Time cluster</option><option value="track">Track candidate</option></select></label>
+      <label>Time search ± (ns)<input name="search_time_ns" type="number" min="0" step="any" required></label>
+      <label>Coincident layers<input name="min_coincident_layers" type="number" min="3" max="6" required></label>
+      <label>Recovery layers<input name="recovery_min_layers" type="number" min="3" max="6" required></label>
+      <label>Recovery Z residual (mm)<input name="recovery_max_residual_z_mm" type="number" min="0" step="any" required></label>
+      <label>Seed · Min hits<input name="hits" type="number" min="3" max="6" required></label>
+      <label>Track mode · Search window<input name="window" type="number" min="0" required></label>
       <label>Tracking · χ² cut<input name="cut" type="number" min="0" step="any" required></label>
       <label>Alignment · Batch size<input name="batch" type="number" min="1" required></label>
       <label class="switch"><input name="diagnostics" type="checkbox">Mille diagnostics</label>
       <label>Monitoring · Ref. layer<select name="reference"></select></label>
       <label class="switch"><input name="snapshots" type="checkbox">Snapshots</label>
+      <label class="switch wide"><input name="builder_acquisition" type="checkbox">Builder の取得時刻を使用（同じ Run の builder/acquisition.jsonl が必要）</label>
+      <label class="switch wide"><input name="fit_only" type="checkbox">Fit only（Run終了・検証成功後にPedeで完全バッチの補正量を計算。Geometry v0固定）</label>
     </div>
   </section>
   <p>Configure で設定を確定します。EICrecon の起動は次の画面で行います。</p>

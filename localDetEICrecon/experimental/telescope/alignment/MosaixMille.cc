@@ -107,6 +107,7 @@ class MosaixMilleProcessor final : public JEventProcessor {
     if (!eos && stamp-state.lastUpdate < 50000000) return;
     state.lastUpdate = stamp;
     auto n = state.current.events.size();
+    if (identity.value("require_endpoints", false)) state.rejected.try_emplace("missingEndpoint", 0);
     versioned::replaceJson(directory / ("v"+std::to_string(version)+".stats.json"),
         {{"run_number",*run},{"version",version},{"resolved_tracks",state.resolved},
          {"accepted_tracks",state.count},{"acceptance",state.resolved ? double(state.count)/state.resolved : 0.},
@@ -192,6 +193,7 @@ class MosaixMilleProcessor final : public JEventProcessor {
         throw std::runtime_error("Inconsistent MOSAIX track, measurement or surface");
     }
     if (states.size() < identity.value("min_layers", activeLayers.size()) || track.nOutliers() != 0 ||
+        (identity.value("require_endpoints", false) && (!states.count(0) || !states.count(5))) ||
         !std::all_of(states.begin(), states.end(), [&](const auto& entry) {
           return std::find(activeLayers.begin(), activeLayers.end(), entry.first) != activeLayers.end();
         }))
@@ -335,6 +337,7 @@ public:
           case AlignmentDecision::Outlier: ++state.rejected["outlier"]; break;
           case AlignmentDecision::InvalidState: ++state.rejected["invalidState"]; break;
           case AlignmentDecision::DuplicateLayer: ++state.rejected["duplicateLayer"]; break;
+          case AlignmentDecision::MissingEndpoint: ++state.rejected["missingEndpoint"]; break;
         }
       }
     }

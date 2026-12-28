@@ -37,7 +37,18 @@ function chi2History(run, choose) {
   const caption = element('div', undefined, 'track-note');
   caption.textContent = 'ACTS χ² · Fitted sets only · Iteration 0 = initial geometry · Dashed lines mark geometry changes';
   if (unavailable) caption.textContent += ' · Missing track data for ' + format(unavailable) + ' fitted sets';
-  if (!sets.length) caption.textContent += ' · Waiting for a complete set';
+  if (!sets.length) {
+    const latest = run.versions.at(-1);
+    const tail = latest?.rows.at(-1);
+    const counts = latest ? format(tail?.count ?? 0) + ' / ' + format(latest.size) + ' alignment tracks' : '';
+    caption.textContent += tail?.status === 'incomplete'
+      ? ' · Incomplete set at run end · ' + counts + ' · No fit for this set'
+      : ' · Waiting for a complete set · ' + counts;
+  } else if (!sums.length && !unavailable) {
+    const count = status => sets.filter(s => s.row.status === status).length;
+    caption.textContent += ' · No fitted sets yet · ' + ['pending', 'fitting', 'failed']
+      .filter(status => count(status)).map(status => fitLabels[status] + ' ' + format(count(status))).join(' · ');
+  }
   section.append(caption);
   const line = (label, points) => [{label, points, color:'#007976'}];
   section.append(versionChart('Mean χ² per track', line('Mean χ²', means), run.versions.at(-1).version,

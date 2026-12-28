@@ -20,6 +20,7 @@ NLOHMANN_JSON_SERIALIZE_ENUM(AlignmentDecision, {
     {AlignmentDecision::Accepted, "accepted"},
     {AlignmentDecision::MeasurementCount, "measurementCount"},
     {AlignmentDecision::DuplicateLayer, "duplicateLayer"},
+    {AlignmentDecision::MissingEndpoint, "missingEndpoint"},
     {AlignmentDecision::Outlier, "outlier"},
     {AlignmentDecision::InvalidState, "invalidState"},
 })

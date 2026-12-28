@@ -2,11 +2,12 @@
 import argparse
 from collections import Counter
 import json
+import math
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from calibration.alignment.mosaix import LABELS
+from calibration.alignment.mosaix import model, unit
 from calibration.alignment.mosaix_approval import read
 from research_common import digest
 
@@ -53,16 +54,21 @@ def layers(result, output):
                  cumulative_mm=output['cumulative_mm'][str(i)] if output else None)
             for i in range(6)]
     if result['status'] in ('fitted', 'fitted_with_warnings'):
+        labels = model(result.get('identity', {}))
         estimates = result['estimates']
-        require(len(estimates) == len(LABELS) and {e['label'] for e in estimates} == LABELS.keys(),
+        require(len(estimates) == len(labels) and {e['label'] for e in estimates} == labels.keys(),
                 'fit labels')
         for e in estimates:
-            layer, axis = LABELS[e['label']]
-            require((layer, axis, 'mm') == (e['layer'], e['axis'], e['unit']) and e['error'] > 0,
+            layer, axis = labels[e['label']]
+            require((layer, axis, unit(axis)) == (e['layer'], e['axis'], e['unit'])
+                    and all(type(e[k]) in (int, float) and math.isfinite(e[k]) for k in ('value', 'error'))
+                    and e['error'] > 0,
                     'fit estimate')
-            j = 'XYZ'.index(axis)
-            rows[layer]['translation_mm'][j] = e['value']
-            rows[layer]['translation_error_mm'][j] = e['error']
+            j = 'XYZ'.index(axis[-1].upper())
+            value, error = (('rotation_rad', 'rotation_error_rad') if e['unit'] == 'rad'
+                            else ('translation_mm', 'translation_error_mm'))
+            rows[layer][value][j] = e['value']
+            rows[layer][error][j] = e['error']
     return rows
 
 

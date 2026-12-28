@@ -74,7 +74,8 @@ inline nlohmann::json mosaixSettings(const std::string& path) {
   const auto mode = config.at("mode").get<std::string>();
   mosaixModel(mode);
   if (config.at("schema")!="mosaix-layer-rigid-v1" || !config.contains("fixed_layers") ||
-      config.size()!=3u+config.contains("target_layers")+config.contains("active_layers")+config.contains("min_layers"))
+      config.size()!=3u+config.contains("target_layers")+config.contains("active_layers")+
+                     config.contains("min_layers")+config.contains("require_endpoints"))
     throw std::invalid_argument("Invalid MOSAIX alignment configuration");
   auto targets = mosaixTargets(config);
   auto fixed = mosaixLayers(config.at("fixed_layers"));
@@ -84,6 +85,15 @@ inline nlohmann::json mosaixSettings(const std::string& path) {
         mosaixActiveLayers(config).size() != 6)
       throw std::invalid_argument("min_layers requires five of six MOSAIX layers");
     fields["min_layers"] = 5;
+  }
+  if (config.contains("require_endpoints")) {
+    if (!config.at("require_endpoints").is_boolean())
+      throw std::invalid_argument("require_endpoints must be boolean");
+    if (config.at("require_endpoints").get<bool>()) {
+      if (!fields.contains("min_layers") || fixed != std::vector<int>{0,5})
+        throw std::invalid_argument("require_endpoints requires min_layers=5 with fixed layers 0 and 5");
+      fields["require_endpoints"] = true;
+    }
   }
   if (mode!="yz") fields["mode"]=mode;
   // Keep the historical identity byte-for-byte for existing runs.

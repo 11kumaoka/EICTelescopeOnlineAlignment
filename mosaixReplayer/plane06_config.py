@@ -9,14 +9,21 @@ from .mxcr import read_header
 from .mxtf import check_width
 
 
-def prepare(directory, number, reference, *, track_plane06=None):
+def prepare(directory, number, reference, *, track_plane06=None, require_endpoints=False,
+            fit_only=False, tracks_per_batch=None):
     if type(number) is not int or not 1 <= number < 2**31:
         raise ValueError('Invalid Run Number')
+    if require_endpoints and track_plane06 is not None:
+        raise ValueError('Endpoint selection requires five of six tracking layers')
+    if tracks_per_batch is not None and (type(tracks_per_batch) is not int
+                                         or not 1 <= tracks_per_batch < 2**31):
+        raise ValueError('Invalid accepted track count per batch')
     for name in ('planes.json', 'run.json'):
         if (directory / name).exists():
             raise FileExistsError(directory / name)
     geometry = directory / 'geometry.json'
-    if load_config(geometry).get('daq_planes') != list(PLANE06):
+    order = load_config(geometry).get('daq_planes', [])
+    if sorted(order) != sorted(PLANE06):
         raise ValueError('Expected Plane 06 geometry')
     rows = json.loads((directory / 'wiring.json').read_text())
     if not isinstance(rows, list) or any(not isinstance(row, dict) or
@@ -24,7 +31,7 @@ def prepare(directory, number, reference, *, track_plane06=None):
         raise ValueError('Expected one row per DAQ plane')
     if sorted(row['plane'] for row in rows) != sorted(PLANE06):
         raise ValueError('Expected exactly planes 00, 01, 02, 06, 03, 04')
-    plan = dict(daq_planes=list(PLANE06), active_layers=list(range(6)), sources=[], layers=[])
+    plan = dict(daq_planes=order, active_layers=list(range(6)), sources=[], layers=[])
     paths = set()
     for row in rows:
         plane = row['plane']
@@ -62,10 +69,16 @@ def prepare(directory, number, reference, *, track_plane06=None):
     # Keep Plane 06 in readout and monitoring, including as a possible reference.
     if track_plane06 is None:
         config['alignment']['min_layers'] = 5
+        if require_endpoints:
+            config['alignment']['require_endpoints'] = True
     elif not track_plane06:
-        config['tracking']['layers'] = [i for i, plane in enumerate(PLANE06) if plane != 6]
+        config['tracking']['layers'] = [i for i, plane in enumerate(order) if plane != 6]
+    if fit_only:
+        config['alignment']['fit_only'] = True
+    if tracks_per_batch is not None:
+        config['alignment']['accepted_tracks_per_batch'] = tracks_per_batch
     config['geometry']['config'] = str(geometry)
-    config['monitoring'].update(reference_layer=PLANE06.index(reference), builder_acquisition=True)
+    config['monitoring'].update(reference_layer=order.index(reference), builder_acquisition=True)
     for name, value in [('planes', plan), ('run', config)]:
         with (directory / (name + '.json')).open('x') as stream:
             print(json.dumps(value, indent=2), file=stream)
@@ -81,9 +94,15 @@ if __name__ == '__main__':
                        help='Require all six layers for alignment instead of any five')
     modes.add_argument('--monitor-only-plane06', dest='track_plane06', action='store_false',
                        help='Exclude Plane 06 from tracking and alignment')
+    modes.add_argument('--require-endpoints', action='store_true',
+                       help='Require five or six measurements including L0 and L5')
+    parser.add_argument('--fit-only', action='store_true',
+                        help='Fit verified complete batches after the run without changing geometry')
+    parser.add_argument('--tracks-per-batch', type=int, help='Accepted alignment tracks per batch')
     args = parser.parse_args()
     try:
         prepare(args.directory.resolve(), args.run_number, args.reference_plane,
-                track_plane06=args.track_plane06)
+                track_plane06=args.track_plane06, require_endpoints=args.require_endpoints,
+                fit_only=args.fit_only, tracks_per_batch=args.tracks_per_batch)
     except (ValueError, OSError, KeyError, TypeError) as error:
         parser.error(str(error))

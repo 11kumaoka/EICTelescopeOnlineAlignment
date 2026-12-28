@@ -31,7 +31,10 @@ def stop_sender(process):
 
 
 def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Policy(),
-            idle_ms=10000, mxtf_ready=None, active_layers=range(6), hit_options=None, profile_stream=False, daq_planes=None):
+            idle_ms=10000, mxtf_ready=None, active_layers=range(6), hit_options=None, profile_stream=False,
+            daq_planes=None, skip_reversed_stf=False):
+    if skip_reversed_stf and hit_options is not None:
+        raise ValueError('Skipping reversed STF requires periodic-trigger synchronization')
     width_ps = None
     if mxtf_ready is not None:
         ready = json.loads(mxtf_ready.read_text())
@@ -64,7 +67,8 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
                 raise ValueError('Hit correlation requires MXTF output')
             builder = HitPipeline(hit_options['rows'], width_ps, report, hit_options)
         else:
-            builder = DirectTFBuilder(policy, mappings, report, run=run, active_layers=active)
+            builder = DirectTFBuilder(policy, mappings, report, run=run, active_layers=active,
+                                      skip_reversed_stf=skip_reversed_stf)
             parser = {i: MixedStreamDecoder() for i in active}
         sender_log = stack.enter_context((output / 'sender.log').open('x'))
         command = [str(sender), downstream, str(run)]
@@ -181,6 +185,8 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
                       elapsed_s=(end - (first_rx or started)) / 1e9,
                       first_receive_ns=first_rx, transport_eos_ns=end,
                       builder_peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if skip_reversed_stf:
+            result['skipped_reversed_stf'] = stats['skipped_reversed_stf']
         result[f'{encoding.lower()}_sender_peak_rss_kib'] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
         if width_ps is not None:
             result.update(payload_encoding='mxtf-flatbuffers', integration_window_ps=width_ps)
@@ -210,6 +216,9 @@ def main():
     parser.add_argument('--profile-stream', action='store_true', help='Journal MXTF projections and ACK times')
     parser.add_argument('--sync-mode', choices=('periodic-trigger', 'hit-correlation'),
                         default='periodic-trigger')
+    parser.add_argument('--skip-reversed-stf', action='store_true',
+                        help='In periodic-trigger mode, skip the STF for all active layers if any layer '
+                             'has a reversed or ambiguous per-GTA Window16 transition')
     parser.add_argument('--reference-layer', type=int, default=0)
     parser.add_argument('--calibration-min-pairs', type=int, default=20)
     parser.add_argument('--calibration-buffer-ms', type=int, default=100)
@@ -220,6 +229,8 @@ def main():
     parser.add_argument('--hit-lag-windows', type=int, default=4)
     parser.add_argument('--tf-width-us', type=int, default=600)
     args = parser.parse_args()
+    if args.skip_reversed_stf and args.sync_mode != 'periodic-trigger':
+        parser.error('--skip-reversed-stf requires --sync-mode periodic-trigger')
     if args.profile_stream and not args.mxtf_sender:
         parser.error('--profile-stream requires MXTF')
     if bool(args.mxtf_sender) != bool(args.mxtf_ready):
@@ -248,7 +259,7 @@ def main():
                          downstream=args.output_endpoint, run=args.run_number, active_layers=active,
                          policy=Policy(args.wait_ms, args.progress_windows, args.timeout_ms,
                                        args.counter_lag_windows), idle_ms=args.idle_ms, hit_options=hit, profile_stream=args.profile_stream,
-                         daq_planes=config.get('daq_planes'))
+                         daq_planes=config.get('daq_planes'), skip_reversed_stf=args.skip_reversed_stf)
         print(json.dumps(result))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, zmq.ZMQError) as error:
         parser.exit(1, f'{error}\n')

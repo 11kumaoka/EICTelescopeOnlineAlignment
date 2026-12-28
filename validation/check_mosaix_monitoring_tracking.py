@@ -63,6 +63,10 @@ def replay(build, provider, root, kind, workers, monitor, *, extra=(), send=None
     if kind == "mxtf":
         run_mxtf(build, out, workers, plugins, params, env, send=send)
     else:
+        # This fixed ETFB comparison expects two candidate children in TF 2
+        # and a three-layer child in TF 3. Keep it as a legacy regression.
+        if not any(p.startswith("-PMosaixTimeframeSplitter:event_identification=") for p in params):
+            params.append("-PMosaixTimeframeSplitter:event_identification=track")
         run(root / "export", out, build, threads=workers, audit_parent=False,
             extra_plugins=plugins, extra_parameters=params, eicrecon_env=env)
     return out

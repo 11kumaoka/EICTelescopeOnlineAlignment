@@ -122,7 +122,8 @@ def assess(args, job):
         checks['independent_solution'] = False
         values, normal = independent_solution(
             job/'mille.dat', list(model(fit['identity'])), fit['accepted_tracks'], True,
-            len(fit['identity'].get('active_layers', range(6))), fit['identity'].get('min_layers'))
+            len(fit['identity'].get('active_layers', range(6))), fit['identity'].get('min_layers'),
+            fit['identity'].get('require_endpoints', False))
         errors = pede_errors(normal, fit['identity'])
         if not np.isfinite(values).all() or not np.isfinite(errors).all():
             raise ValueError('Non-finite independent solution')

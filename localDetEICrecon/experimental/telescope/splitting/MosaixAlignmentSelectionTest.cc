@@ -25,13 +25,14 @@ struct Track {
   const auto& trackStatesReversed() const { return states; }
 };
 
-void check(const std::vector<Track>& tracks, const std::vector<D>& expected, unsigned mask = 0x3f, unsigned minimum = 0) {
+void check(const std::vector<Track>& tracks, const std::vector<D>& expected, unsigned mask = 0x3f,
+           unsigned minimum = 0, bool requireEndpoints = false) {
   std::vector<D> actual;
   for (const auto& track : tracks) {
     actual.push_back(alignmentDecision(track, [](State state) -> std::optional<unsigned> {
       if (state.layer < 0) return std::nullopt;
       return state.layer;
-    }, mask, minimum));
+    }, mask, minimum, requireEndpoints));
   }
   if (actual != expected) throw std::runtime_error("Unexpected MOSAIX selection");
 }
@@ -61,11 +62,16 @@ int main() {
     Track partial{{}, 5};
     for (int layer = 0; layer < 6; ++layer)
       if (layer != missing) partial.states.push_back({layer});
+    check({partial}, {D::MeasurementCount});
+    check({partial}, {missing == 0 || missing == 5 ? D::MissingEndpoint : D::Accepted}, 63, 5, true);
     check({partial}, {D::Accepted}, 63, 5);
   }
   const Track four{{{0}, {1}, {2}, {3}}, 4};
   check({full, four, duplicateFive, flagged},
         {D::Accepted, D::MeasurementCount, D::DuplicateLayer, D::Outlier}, 63, 5);
+  check({full, four, duplicateFive, flagged, reported, broken},
+        {D::Accepted, D::MeasurementCount, D::DuplicateLayer, D::Outlier, D::Outlier,
+         D::InvalidState}, 63, 5, true);
   check({five, full, wrongFive, duplicateFive},
         {D::Accepted, D::MeasurementCount, D::DuplicateLayer, D::DuplicateLayer}, 0x1f);
 }

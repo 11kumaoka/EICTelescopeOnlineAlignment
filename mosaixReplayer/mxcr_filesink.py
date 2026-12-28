@@ -1,7 +1,9 @@
 """Send intact MXCR files to FairMQ FileSink single-part PULL channels."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 import hashlib
+from itertools import chain
 import json
 import math
 import os
@@ -9,12 +11,13 @@ from pathlib import Path
 import signal
 import struct
 import subprocess
+import sys
 from threading import Barrier
 import time
 
 from research_common import digest
 from .plane_map import logical_rows
-from .mxcr import decode, read_header, records
+from .mxcr import decode, iter_records, read_header, records
 
 ENVELOPE = struct.Struct('<8sIHHQQqq256s')
 MAX_CHUNK = 1024 * 1024
@@ -113,13 +116,158 @@ def chunks(stream, row, size, chunk_size):
         raise ValueError('Unexpected trailing bytes during scheduled replay')
 
 
-def send(config, chunk_size, timeout_ms, hwm, data_only, speed=1., *, end_marker=False):
+def trigger_boundaries(stream, layer):
+    """Yield (increasing Trigger ID, byte end), preserving original byte ranges.
+
+    The header and all records before the first trigger belong to its first
+    range. Duplicate IDs remain in the following byte range (or the tail).
+    A backwards Trigger ID has no unambiguous shared epoch: fail explicitly.
+    Window16 wrap/regressions are not used to order the replay.
+    """
+    read_header(stream)
+    previous = None
+    for record in iter_records(stream):
+        if record.kind != 2:
+            continue
+        trigger_id = record.trigger_id
+        if previous is not None and trigger_id < previous:
+            raise ValueError(f'Layer {layer}: Trigger ID regression {previous} -> '
+                             f'{trigger_id} at offset {record.offset}')
+        if trigger_id != previous:
+            previous = trigger_id
+            yield trigger_id, stream.tell()
+
+
+def trigger_rounds(boundaries):
+    """Merge layer-local trigger ranges by ID, never by record/byte count.
+
+    Each round contains only layers with that ID. A missing ID is not invented:
+    the corresponding layer waits until its next actual trigger. Only one
+    lookahead boundary per layer is retained.
+    """
+    cursors = {layer: iter(values) for layer, values in boundaries.items()}
+    heads = {layer: next(cursor, None) for layer, cursor in cursors.items()}
+    missing = [layer for layer, head in heads.items() if head is None]
+    if missing:
+        raise ValueError(f'No Periodic Trigger in layers {missing}')
+    while any(head is not None for head in heads.values()):
+        trigger_id = min(head[0] for head in heads.values() if head is not None)
+        ends = {layer: head[1] for layer, head in heads.items()
+                if head is not None and head[0] == trigger_id}
+        yield trigger_id, ends
+        # The caller must finish sending the entire round before advancing.
+        for layer in ends:
+            heads[layer] = next(cursors[layer], None)
+
+
+def send_trigger_synchronized(rows, expected, chunk_size, timeout_ms, hwm, *, end_marker):
+    """Enqueue original byte ranges in shared Trigger-ID rounds.
+
+    Unlike the independent workers, no source can enqueue a later trigger
+    round before the current round's participating sources have enqueued their
+    complete ranges. PUSH/PULL still has no receiver-level acknowledgement.
+    """
+    import zmq
+
+    with zmq.Context() as context, ExitStack() as stack:
+        states = {}
+        boundaries = {}
+        for row, wanted in zip(rows, expected):
+            layer = row['layer']
+            scan = stack.enter_context(row['file'].open('rb'))
+            stream = stack.enter_context(row['file'].open('rb'))
+            sock = stack.enter_context(context.socket(zmq.PUSH))
+            sock.sndhwm = hwm
+            sock.sndtimeo = timeout_ms
+            sock.linger = timeout_ms
+            sock.immediate = 1
+            getattr(sock, row['method'])(row['endpoint'])
+            states[layer] = dict(row=row, wanted=wanted, stream=stream, sock=sock,
+                                 sha=hashlib.sha256(), total=0, chunks=0, max_send_ns=0,
+                                 trigger_count=0, first_trigger_id=None, last_trigger_id=None)
+            boundaries[layer] = trigger_boundaries(scan, layer)
+
+        def enqueue(layer, end):
+            state = states[layer]
+            if not state['total'] <= end <= state['wanted']['bytes']:
+                raise ValueError(f'Layer {layer}: invalid trigger range end {end}')
+            while state['total'] < end:
+                length = min(chunk_size, end - state['total'])
+                data = state['stream'].read(length)
+                if len(data) != length:
+                    raise ValueError(f'Layer {layer}: source truncated during trigger replay')
+                before = time.monotonic_ns()
+                state['sock'].send(data)
+                state['max_send_ns'] = max(state['max_send_ns'], time.monotonic_ns() - before)
+                state['sha'].update(data)
+                state['total'] += length
+                state['chunks'] += 1
+
+        rounds = trigger_rounds(boundaries)
+        # Validate the presence of a trigger in every source before sending.
+        first = next(rounds)
+        for layer, state in states.items():
+            if not state['sock'].poll(timeout_ms, zmq.POLLOUT):
+                raise TimeoutError(f'Layer {layer}: no writable FileSink peer')
+        origin = time.monotonic_ns()
+        common = incomplete = 0
+        for trigger_id, ends in chain((first,), rounds):
+            for layer, end in ends.items():
+                enqueue(layer, end)
+                state = states[layer]
+                if state['trigger_count'] == 0:
+                    state['first_trigger_id'] = trigger_id
+                state['last_trigger_id'] = trigger_id
+                state['trigger_count'] += 1
+            if len(ends) == len(states):
+                common += 1
+            else:
+                incomplete += 1
+            if (common + incomplete) % 10000 == 0:
+                print(f'Trigger replay: ID {trigger_id}, common rounds {common}, '
+                      f'incomplete rounds {incomplete}', file=sys.stderr, flush=True)
+
+        # Send every byte after the last trigger, in bounded round-robin chunks.
+        tail_bytes = {layer: state['wanted']['bytes'] - state['total']
+                      for layer, state in states.items()}
+        while any(state['total'] < state['wanted']['bytes'] for state in states.values()):
+            for layer, state in states.items():
+                enqueue(layer, min(state['total'] + chunk_size, state['wanted']['bytes']))
+        for layer, state in states.items():
+            if (state['stream'].read(1) or state['total'] != state['wanted']['bytes']
+                    or state['sha'].hexdigest() != state['wanted']['sha256']):
+                raise ValueError(f'Layer {layer}: input changed during trigger replay')
+        # Do not advertise normal EOS until all sources have passed byte verification.
+        if end_marker:
+            for state in states.values():
+                state['sock'].send(b'')
+        elapsed = time.monotonic_ns() - origin
+        results = [dict(state['wanted'], **{k: state['row'][k] for k in ('layer', 'plane')
+                                           if k in state['row']}, chunks=state['chunks'],
+                        max_send_ns=state['max_send_ns'], enqueue_elapsed_ns=elapsed,
+                        trigger_count=state['trigger_count'],
+                        first_trigger_id=state['first_trigger_id'],
+                        last_trigger_id=state['last_trigger_id'], trailing_bytes=tail_bytes[layer])
+                   for layer, state in states.items()]
+    return dict(mode='periodic-trigger-synchronized', chunk_bytes=chunk_size,
+                sender_hwm=hwm, common_trigger_rounds=common,
+                incomplete_trigger_rounds=incomplete, sources=results,
+                completion='enqueued_only_verify_filesink_output')
+
+
+def send(config, chunk_size, timeout_ms, hwm, data_only, speed=1., *, end_marker=False,
+         trigger_synchronized=False):
     import zmq
 
     if not 1 <= chunk_size <= MAX_CHUNK or timeout_ms <= 0 or hwm <= 0 or not 0 < speed < math.inf:
         raise ValueError('Invalid chunk size, timeout or HWM')
     rows = load_sources(config)
+    if trigger_synchronized and (data_only or speed != 1. or any('index' in row for row in rows)):
+        raise ValueError('Trigger-synchronized replay requires mixed MXCR without schedule or speed override')
     expected = [inspect_source(row, data_only) for row in rows]
+    if trigger_synchronized:
+        return send_trigger_synchronized(rows, expected, chunk_size, timeout_ms, hwm,
+                                         end_marker=end_marker)
     for row, wanted in zip(rows, expected):
         if 'index' in row:
             if row.get('sha256') != wanted['sha256']:
@@ -300,6 +448,8 @@ def main():
     transmit.add_argument('--hwm', type=int, default=8)
     transmit.add_argument('--data-only', action='store_true')
     transmit.add_argument('--speed', type=float, default=1.)
+    transmit.add_argument('--trigger-synchronized', action='store_true',
+                          help='send all layers through each Periodic Trigger ID before advancing')
     transmit.add_argument('--end-marker', action='store_true',
                           help='send an empty transport message to a direct MXCR TF Builder')
     collect = commands.add_parser('capture')
@@ -315,7 +465,8 @@ def main():
     try:
         if args.command == 'send':
             result = send(args.config, args.chunk_size, args.timeout_ms, args.hwm, args.data_only,
-                          args.speed, end_marker=args.end_marker)
+                          args.speed, end_marker=args.end_marker,
+                          trigger_synchronized=args.trigger_synchronized)
         elif args.command == 'capture':
             result = capture(args.config, args.output, args.binary, args.timeout)
         else:
