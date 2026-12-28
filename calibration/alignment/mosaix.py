@@ -37,6 +37,9 @@ def layer_sets(identity):
     if identity.get('require_endpoints') and (type(identity.get('min_layers')) is not int
             or identity['min_layers'] != 5 or len(active) != 6 or fixed not in ((), (0, 5))):
         raise ValueError('require_endpoints requires min_layers=5 and both endpoints as references or no fixed layer')
+    limit = identity.get('max_outliers', 0)
+    if type(limit) is not int or limit not in (0, 1) or (limit and not identity.get('require_endpoints')):
+        raise ValueError('max_outliers=1 requires five of six layers including both endpoints')
     return fixed, targets
 
 
@@ -47,7 +50,7 @@ def settings(path):
         return {}
     if (config.get('schema') != 'mosaix-layer-rigid-v1' or 'fixed_layers' not in config
             or config.get('mode') not in MODES or set(config)-{
-                'schema','mode','fixed_layers','target_layers','active_layers','min_layers','require_endpoints'}):
+                'schema','mode','fixed_layers','target_layers','active_layers','min_layers','require_endpoints','max_outliers'}):
         raise ValueError('Invalid MOSAIX configuration')
     fixed, targets = layer_sets(config)
     fields = {} if config['mode'] == 'yz' and fixed else dict(mode=config['mode'])
@@ -58,6 +61,8 @@ def settings(path):
         fields['min_layers'] = 5
     if config.get('require_endpoints'):
         fields['require_endpoints'] = True
+    if config.get('max_outliers'):
+        fields['max_outliers'] = 1
     if 'active_layers' in config:
         fields['active_layers'] = sorted(config['active_layers'])
     if fixed != (0,5) or 'target_layers' in config or 'active_layers' in config:
@@ -69,6 +74,26 @@ def model(identity):
     axes = MODES[identity.get('mode', 'yz')]
     return {800001 + 100*layer + AXES.index(axis): (layer, axis)
             for layer in layer_sets(identity)[1] for axis in axes}
+
+
+def check_measurement_layers(event, block, mapping):
+    """Bind the recovery-mode journal to the physical layers in the sealed binary."""
+    used, excluded = event.get('used_layers'), event.get('excluded_layers')
+    if (not isinstance(used, list) or not isinstance(excluded, list)
+            or any(type(i) is not int or not 0 <= i < 6 for i in used + excluded)
+            or len(used) not in (5, 6) or used != sorted(set(used)) or used[0] != 0 or used[-1] != 5
+            or len(excluded) > 1 or set(used).intersection(excluded) or len(block) != 2*len(used)):
+        raise ValueError('Invalid MOSAIX measurement or outlier layers')
+    for value, sigma, local, columns in block:
+        if (not all(math.isfinite(x) for x in (value, sigma, *local.values(), *columns.values()))
+                or sigma <= 0 or any(k not in range(1, 5) for k in local)):
+            raise ValueError('Invalid MOSAIX recovery equation')
+    targets = {layer for layer, _ in mapping.values()}
+    for i, layer in enumerate(used):
+        keys = block[2*i][3].keys() | block[2*i+1][3].keys()
+        expected = {layer} if layer in targets else set()
+        if not keys <= mapping.keys() or {mapping[k][0] for k in keys} != expected:
+            raise ValueError('Mille row pair differs from selected MOSAIX layer')
 
 
 def fit_rank(identity):

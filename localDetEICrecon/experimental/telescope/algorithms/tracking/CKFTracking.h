@@ -28,6 +28,8 @@
 
 namespace eicrecon::telescope {
 
+struct MosaixCkfDiagnostics;
+
 using CKFTrackingAlgorithm = algorithms::Algorithm<
     algorithms::Input<edm4eic::TrackSeedCollection, edm4eic::Measurement2DCollection>,
     algorithms::Output<Acts::ConstVectorMultiTrajectory*, Acts::ConstVectorTrackContainer*>>;
@@ -52,6 +54,8 @@ public:
   void init() final;
   void process(const Input&, const Output&) const final;
   void process(const Input&, const Output&, const Acts::GeometryContext&) const;
+  void process(const Input&, const Output&, const Acts::GeometryContext*,
+               MosaixCkfDiagnostics*) const;
 
 private:
   std::shared_ptr<const Acts::Logger> m_acts_logger{nullptr};

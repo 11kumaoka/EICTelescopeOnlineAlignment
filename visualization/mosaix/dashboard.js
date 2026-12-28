@@ -954,3 +954,4 @@ startFits();
 startGeometry();
 startStatistics();
 startEvents();
+startTrackingDiagnostics();

@@ -204,7 +204,7 @@ def evaluate(folder, args, active, candidate, stream, clean, n, *, target=None):
         frozen = settings(path)
         if digest(path) != identity['alignment_config_sha256'] or any(
                 frozen.get(k) != identity.get(k) for k in (
-                    'mode','fixed_layers','target_layers','active_layers','min_layers','require_endpoints')):
+                    'mode','fixed_layers','target_layers','active_layers','min_layers','require_endpoints','max_outliers')):
             raise ValueError('Changed Holdout alignment configuration')
         extra = [prefix+str(path.resolve())]
     active_layers = identity.get('active_layers', list(range(6)))

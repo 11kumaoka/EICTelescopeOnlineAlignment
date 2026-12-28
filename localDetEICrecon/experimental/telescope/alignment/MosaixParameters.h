@@ -102,7 +102,7 @@ inline nlohmann::json mosaixSettings(const std::string& path) {
   mosaixModel(mode);
   if (config.at("schema")!="mosaix-layer-rigid-v1" || !config.contains("fixed_layers") ||
       config.size()!=3u+config.contains("target_layers")+config.contains("active_layers")+
-                     config.contains("min_layers")+config.contains("require_endpoints"))
+                     config.contains("min_layers")+config.contains("require_endpoints")+config.contains("max_outliers"))
     throw std::invalid_argument("Invalid MOSAIX alignment configuration");
   auto targets = mosaixTargets(config);
   auto fixed = mosaixFixedLayers(config);
@@ -121,6 +121,13 @@ inline nlohmann::json mosaixSettings(const std::string& path) {
         throw std::invalid_argument("require_endpoints requires min_layers=5 and both endpoints as references or no fixed layer");
       fields["require_endpoints"] = true;
     }
+  }
+  if (config.contains("max_outliers")) {
+    const auto& limit = config.at("max_outliers");
+    if (!limit.is_number_integer() || (limit != 0 && limit != 1) ||
+        (limit == 1 && !fields.contains("require_endpoints")))
+      throw std::invalid_argument("max_outliers=1 requires five of six layers including both endpoints");
+    if (limit == 1) fields["max_outliers"] = 1;
   }
   if (mode!="yz" || fixed.empty()) fields["mode"]=mode;
   // Keep the historical identity byte-for-byte for existing runs.

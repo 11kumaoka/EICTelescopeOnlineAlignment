@@ -87,6 +87,8 @@ def _paired(doc, binary, mapping, delta):
     per_tf = defaultdict(list)
     total = np.zeros((len(mapping), len(mapping)))
     for block, event in zip(records(binary), doc['events'], strict=True):
+        if doc['identity'].get('max_outliers'):
+            mosaix.check_measurement_layers(event, block, mapping)
         if len(block) != 2*len(active):
             if doc['identity'].get('min_layers') == 5 and len(active) == 6 and len(block) == 10:
                 continue

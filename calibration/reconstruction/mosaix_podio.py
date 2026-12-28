@@ -77,4 +77,10 @@ def verify_frame(frame, meta, child, audit):
         indices = [relation(m, meas) for m in track.getMeasurements()]
         assert sorted(indices) == sorted(s['measurement'] for s in row['states'])
         assert sorted(relation(meas.at(j).getHits(0), rec) for j in indices) == sorted(row['hitIndices'])
+        if row.get('outlierIndices') and audit["alignmentDecisions"][i] == "accepted":
+            # Recovery never promotes the excluded point into Track.measurements.
+            excluded = [relation(m.getHits(0), rec) for m in traj.getOutliers_deprecated()]
+            assert traj.getNOutliers() == row['outliers'] == len(excluded) == 1
+            assert sorted(excluded) == sorted(row['outlierIndices'])
+            assert not set(excluded).intersection(row['hitIndices'])
     return cols

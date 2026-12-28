@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MosaixCandidatePaths.h"
+#include "MosaixRecovery.h"
 
 #include <edm4eic/TrackParametersCollection.h>
 #include <edm4eic/TrackSeedCollection.h>
@@ -12,7 +13,6 @@
 #include <cmath>
 #include <map>
 #include <stdexcept>
-#include <set>
 #include <vector>
 
 namespace eicrecon::telescope::splitting {
@@ -92,9 +92,7 @@ public:
 
     // Distinct directional paths can share hits. Seed an identical path
     // only once, even when it occurs in several forward/backward matches.
-    std::set<std::vector<size_t>> seen;
     auto emit = [&](const std::vector<size_t>& path) {
-      if (!seen.insert(path).second) return;
       HitGroup group;
       for (const auto i : path) {
         const auto layer = paths.layers.at(i);
@@ -106,7 +104,7 @@ public:
     };
     if (!paths.seedSearch) {
       emit(paths.forward);
-      emit(paths.backward);
+      if (paths.backward!=paths.forward) emit(paths.backward);
       return;
     }
 
@@ -120,10 +118,12 @@ public:
       const double start = hit.getTime();
       points.push_back({i, paths.layers[i], p.x, p.y, p.z, start, start + hit.getTimeError()});
     }
-    for (const auto& track : TrackCandidateFinder::find(points, *paths.seedSearch, true)) {
-      emit(track.forwardHitIds);
-      emit(track.backwardHitIds);
-    }
+    bool recover = false;
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+    recover = paths.activeLayerMask==0x3f && MosaixRecovery::configured().extraSeeds;
+#endif
+    for (const auto& path : TrackCandidateFinder::seedPaths(points, *paths.seedSearch, recover))
+      emit(path);
   }
 };
 

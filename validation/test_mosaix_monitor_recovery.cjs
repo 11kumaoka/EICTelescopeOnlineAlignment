@@ -6,7 +6,11 @@ const test = require('node:test');
 const vm = require('node:vm');
 
 class Node {
+  constructor(text='', value) { this.textContent = text; this._value = value; }
+  get value() { return this._value ?? this.children[this.selectedIndex]?.value ?? ''; }
+  set value(value) { this._value = value; }
   children = [];
+  attrs = {};
   dataset = {};
   style = {setProperty() {}};
   listeners = [];
@@ -15,13 +19,16 @@ class Node {
   textContent = '';
   get childElementCount() { return this.children.length; }
   get options() { return this.children; }
-  querySelector(name) { return this.parts[name] ??= new Node(); }
+  querySelector(name) {
+    const defaults = {'#tracking-points':'outlier','#tracking-residual':'radius','#tracking-layer':''};
+    return this.parts[name] ??= new Node('',defaults[name]);
+  }
   closest(name) { return this.querySelector(name); }
   replaceChildren(...items) { this.children = items; }
   prepend(...items) { this.children.unshift(...items); }
   append(...items) { this.children.push(...items); }
   add(item) { this.append(item); }
-  setAttribute() {}
+  setAttribute(key, val) { this.attrs[key] = val; }
   addEventListener(_, fn) { this.listeners.push(fn); }
 }
 
@@ -33,6 +40,7 @@ async function dashboard(archive = false) {
   get('interval').value = '2';
   const data = {
     '/latest.json':404,
+    '/tracking.json':null,
     '/fits.json':{enabled:true, runs:[]},
     '/geometry.json':{enabled:true, runs:[]},
     '/statistics.json':[{session:'statistics-sample', samples:[{run_id:'run93',run_number:93,
@@ -56,7 +64,7 @@ async function dashboard(archive = false) {
     }
   });
   const run = src => vm.runInContext(src,context);
-  for (const file of ['alignment','fits','geometry','statistics','events','subtf','dashboard'])
+  for (const file of ['alignment','fits','geometry','statistics','events','tracking','subtf','dashboard'])
     run(fs.readFileSync(path.join(__dirname,'../visualization/mosaix',file+'.js'),'utf8'));
   await new Promise(setImmediate);
   const select = async view => {
@@ -70,7 +78,7 @@ async function dashboard(archive = false) {
 
 test('unseen tabs retain results during disconnect and clear stale warnings on identical recovery',async()=>{
   const {get,data,select,warnings,timers} = await dashboard();
-  assert.equal([...timers.values()].filter(t=>t===30000).length,4);
+  assert.equal([...timers.values()].filter(t=>t===30000).length,5);
   for (const [view,feeds] of [['events',['events']],['alignment',['fits','geometry']],['statistics',['statistics']]]) {
     const previous = feeds.map(feed=>get(feed).children[0]);
     assert.ok(previous.every(Boolean));
@@ -147,7 +155,73 @@ test('archive loads each feed on demand once, with no live polling or mask chang
   assert.equal(get('toggle').hidden,true);
   assert.equal(run('canApplyMask({live:true})'),false);
   assert.deepEqual(calls,['/latest.json']);
-  for (const view of ['events','alignment','statistics','events','alignment']) await select(view);
-  assert.deepEqual(calls,['/latest.json','/events.json','/fits.json','/geometry.json','/statistics.json']);
+  for (const view of ['events','alignment','statistics','tracks','events','alignment']) await select(view);
+  assert.deepEqual(calls,['/latest.json','/events.json','/fits.json','/geometry.json','/statistics.json','/tracking.json']);
   assert.equal(timers.size,0);
+});
+
+const textOf = node => [node.textContent, ...node.children.map(textOf)].join(' ');
+
+test('dual event views and zoom keep one event, with predicted and displayed residuals distinct',async()=>{
+  const {get,data,select,warnings} = await dashboard();
+  const panel = get('events'), first = data['/events.json'].events[0];
+  first.tracks.push({position:[0,0,0],momentum:[1,0,0],seed:1,direction:'backward',
+    chi2:1,ndf:2,alignment:'accepted',measurementChi2:[1],outlierChi2:[20],
+    clusters:[{index:2,layer:0,position:[0,0,0],residualUm:[0,0]}],outlierCount:1,
+    outlierClusters:[{index:4,layer:1,position:[1,-.0906,.03],residualUm:[-90.6,30]}]});
+  first.attempts=[{seed:1,direction:'backward',status:'accepted',measurements:1,outliers:1,
+    nonSourceStates:[{traversal:0,hole:true,insideBounds:false,surfaceId:'9987'}],
+    states:[{traversal:1,insideBounds:true,predictedLocalMM:[1,2],innovationCovarianceMM2:[[.0004,0],[0,.0001]],measurement:4,cluster:4,outlier:true,chi2:20,residualMM:[.078,.05],sigmaMM:[.02,.01]}]}];
+  first.clusters=2;
+  const other=data['/events.json'].events[1];
+  Object.assign(other,{stage:'ckf',seedCount:2,ckfCount:0,attempts:[{seed:0,direction:'forward',
+    status:'tooFewMeasurements',measurements:2,outliers:2}]});
+  await select('events');
+  assert.equal(warnings('events'),'');
+  const part = k=>panel.children[0].querySelector(k);
+  assert.match(textOf(part('.event-details')),/Alignment · Accepted/);
+  assert.match(textOf(part('.event-details')),/Δ\(78.0, 50.0\) σ\(20.0, 10.0\)/);
+  assert.match(textOf(part('.event-details')),/Hole · Outside tile.*Inside tile/);
+  assert.match(textOf(part('.event-details')),/-90.6/);
+  assert.match(part('#event-y').attrs['aria-label'],/X and Y/);
+  assert.match(part('#event-z').attrs['aria-label'],/X and Z/);
+  assert.match(part('#event-dy').attrs['aria-label'],/±100/);
+  part('.event-zoom button').onclick();
+  assert.match(part('#event-dy').attrs['aria-label'],/±25/);
+  part('#event-xz').onclick();
+  assert.equal(part('#event-y').attrs.style,'display:none');
+  part('#event-both').onclick();
+  assert.equal(part('#event-y').attrs.style,'');
+  part('#event-next').onclick();
+  assert.equal(part('.event-zoom').hidden,true);
+  assert.match(textOf(part('.event-details')),/Too few measurements/);
+  assert.match(textOf(part('.event-info')),/Seeds 2 → CKF tracks 0/);
+});
+
+test('tracks diagnostics separate versions, point types, stages and preserve filters',async()=>{
+  const {data,get,select,warnings} = await dashboard();
+  const group=get('tracking-diagnostics');
+  const item={n:1,chi2:[0,1],dy:[1,0],dz:[0,1],radius:[1,0]};
+  const empty={n:0,chi2:[0,0],dy:[0,0],dz:[0,0],radius:[0,0]};
+  const group0={events:24,tracks:3,noTrack:{noSeed:21},attempts:{},decisions:{accepted:1},
+    acceptedWithOutliers:1,withOutliers:1,layers:[{used:item,outlier:empty},{used:item,outlier:item}]};
+  data['/tracking.json']={versions:{0:group0},edges:{chi2:[15],dy:[0],dz:[0],radius:[10]}};
+  await select('tracks');
+  assert.equal(warnings('tracks'),'');
+  const card=group.children[0], part=k=>card.querySelector(k);
+  assert.match(textOf(part('.tracking-charts')),/1 points/);
+  assert.match(textOf(part('tbody')),/50.0%/);
+  assert.match(textOf(part('.tracking-reasons div')),/No seed formed · 21/);
+  part('#tracking-points').value='used';
+  part('#tracking-points').onchange();
+  assert.match(textOf(part('.tracking-charts')),/2 points/);
+  part('#tracking-version').selectedIndex=1;
+  part('#tracking-version').onchange();
+  data['/tracking.json'].versions[1]={...group0,events:6};
+  await select('tracks');
+  assert.match(textOf(part('.count')),/24 events/);
+  assert.match(textOf(part('.tracking-charts')),/2 points/);
+  part('#tracking-version').selectedIndex=0;
+  part('#tracking-version').onchange();
+  assert.match(textOf(part('.count')),/6 events/);
 });

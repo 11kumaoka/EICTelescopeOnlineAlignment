@@ -2,6 +2,13 @@
 // Copyright (C) 2022 - 2025 Whitney Armstrong, Wouter Deconinck, Dmitry Romanov, Shujie Li, Dmitry Kalinkin
 
 #include "CKFTracking.h"
+#include "MosaixCkfDiagnostics.h"
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+#include "../../splitting/MosaixRecovery.h"
+#include <edm4eic/TrackerHitCollection.h>
+#endif
+#include <cmath>
+#include <stdexcept>
 
 #include <Acts/Definitions/Algebra.hpp>
 #include <Acts/Definitions/Common.hpp>
@@ -48,6 +55,7 @@
 #include <Acts/Propagator/Propagator.hpp>
 #include <Acts/Propagator/PropagatorOptions.hpp>
 #include <Acts/Propagator/StandardAborters.hpp>
+#include <Acts/Surfaces/BoundaryTolerance.hpp>
 #include <Acts/Surfaces/PerigeeSurface.hpp>
 #include <Acts/Surfaces/Surface.hpp>
 #include <Acts/TrackFinding/TrackStateCreator.hpp>
@@ -128,11 +136,72 @@ private:
   ActsExamples::GeometryIdMultiset<ActsExamples::IndexSourceLink> m_orderedSourceLinks;
 };
 
+// Capture the innovation before smoothing, including rejected candidates.
+// Indices address MosaixMeasurements (one per RecHit). "states" is ordered
+// in traversal order, with no interpolation for unvisited surfaces.
+void inspectBranch(const ActsExamples::TrackContainer::TrackProxy& track,
+                   eicrecon::telescope::MosaixCkfDiagnostics::Attempt& attempt) {
+  attempt.measurements = track.nMeasurements();
+  attempt.outliers = track.nOutliers();
+  std::size_t count = 0;
+  for (const auto state : track.trackStatesReversed()) {
+    const auto index = count++;
+    auto inspectSurface = [&](auto& visit) {
+      visit.traversal = index;
+      if (!state.hasReferenceSurface()) return;
+      const auto& surface = state.referenceSurface();
+      visit.surfaceId = std::to_string(surface.geometryId().value());
+      if (!state.hasPredicted()) return;
+      const Acts::Vector2 local = state.predicted().head<2>();
+      if (!local.allFinite()) return;
+      visit.predictedLocalMM = std::array<double,2>{local[0], local[1]};
+      visit.insideBounds = surface.insideBounds(local, Acts::BoundaryTolerance::None());
+    };
+    if (!state.hasUncalibratedSourceLink()) {
+      auto& visit = attempt.nonSourceStates.emplace_back();
+      inspectSurface(visit);
+      visit.hole = state.typeFlags().isHole();
+      continue;
+    }
+    if (!state.typeFlags().isMeasurement() && !state.typeFlags().isOutlier()) continue;
+    const auto link = state.getUncalibratedSourceLink().get<ActsExamples::IndexSourceLink>();
+    auto& hit = attempt.states.emplace_back();
+    inspectSurface(hit);
+    hit.measurement = link.index();
+    hit.chi2 = state.chi2();
+    hit.outlier = state.typeFlags().isOutlier();
+    if (state.hasPredicted() && state.hasCalibrated() && state.calibratedSize()==2) {
+      const auto H = state.projectorSubspaceHelper<2>().projector();
+      const Acts::Vector2 r = state.calibrated<2>() - H * state.predicted();
+      const Acts::SquareMatrix2 cov = state.calibratedCovariance<2>() +
+          H * state.predictedCovariance() * H.transpose();
+      if (r.allFinite()) hit.residualMM = std::array<double,2>{r[0], r[1]};
+      if (cov.allFinite())
+        hit.innovationCovarianceMM2 = std::array<std::array<double,2>,2>{{
+            {cov(0,0), cov(0,1)}, {cov(1,0), cov(1,1)}}};
+      if (cov.allFinite() && cov(0,0)>0. && cov(1,1)>0.)
+        hit.sigmaMM = std::array<double,2>{std::sqrt(cov(0,0)), std::sqrt(cov(1,1))};
+    }
+  }
+  auto traversalOrder = [count](auto& visits) {
+    std::reverse(visits.begin(), visits.end());
+    for (auto& visit : visits) visit.traversal = count - 1 - visit.traversal;
+  };
+  traversalOrder(attempt.states);
+  traversalOrder(attempt.nonSourceStates);
+}
+
 } // anonymous namespace
 
 namespace eicrecon::telescope {
 
 using namespace Acts::UnitLiterals;
+
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+std::shared_ptr<::eicrecon::CKFTracking::CKFTrackingFunction> makeMosaixAllSurfaces(
+    std::shared_ptr<const Acts::TrackingGeometry>,
+    std::shared_ptr<const Acts::MagneticFieldProvider>, const Acts::Logger&);
+#endif
 
 void CKFTracking::init() {
   m_acts_logger = Acts::getDefaultLogger(
@@ -146,8 +215,13 @@ void CKFTracking::init() {
         .numMeasurementsCutOff = {m_cfg.numMeasurementsCutOff.begin(),
                                   m_cfg.numMeasurementsCutOff.end()}}},
   };
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+  m_trackFinderFunc = makeMosaixAllSurfaces(
+      m_geoSvc->trackingGeometry(), m_geoSvc->getFieldProvider(), acts_logger());
+#else
   m_trackFinderFunc = eicrecon::CKFTracking::makeCKFTrackingFunction(
       m_geoSvc->trackingGeometry(), m_geoSvc->getFieldProvider(), acts_logger());
+#endif
 }
 
 void CKFTracking::process(const Input& input, const Output& output) const {
@@ -156,8 +230,17 @@ void CKFTracking::process(const Input& input, const Output& output) const {
 
 void CKFTracking::process(const Input& input, const Output& output,
                      const Acts::GeometryContext& gctx) const {
+  process(input, output, &gctx, nullptr);
+}
+
+void CKFTracking::process(const Input& input, const Output& output,
+                          const Acts::GeometryContext* context, MosaixCkfDiagnostics* audit) const {
+  const auto& gctx = context ? *context : m_geoSvc->getActsGeometryContext();
   const auto [init_trk_seeds, meas2Ds]      = input;
   auto [output_track_states, output_tracks] = output;
+
+  if (audit) audit->seedCount = init_trk_seeds->size();
+  const bool capture = audit && audit->capture;
 
   // If measurements or initial track parameters are empty, create empty output containers
   if (meas2Ds->empty() || init_trk_seeds->empty()) {
@@ -168,6 +251,10 @@ void CKFTracking::process(const Input& input, const Output& output,
   }
 
   ActsExamples::TrackParametersContainer acts_init_trk_params;
+  ActsExamples::TrackParametersContainer backwardSeeds;
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+  const bool tryBackward = audit && MosaixRecovery::configured().backward;
+#endif
   for (const auto& track_seed : *init_trk_seeds) {
 
     const auto& track_parameter = track_seed.getParams();
@@ -199,7 +286,31 @@ void CKFTracking::process(const Input& input, const Output& output,
     auto pSurface = Acts::Surface::makeShared<const Acts::PerigeeSurface>(Acts::Vector3(track_seed.getPerigee().x, track_seed.getPerigee().y, track_seed.getPerigee().z));
 
     // Create parameters
-    acts_init_trk_params.emplace_back(pSurface, params, cov, (m_cfg.electronHypothesis ? Acts::ParticleHypothesis::electron() : Acts::ParticleHypothesis::pion()));
+    const auto particle = m_cfg.electronHypothesis ? Acts::ParticleHypothesis::electron()
+                                                  : Acts::ParticleHypothesis::pion();
+    acts_init_trk_params.emplace_back(pSurface, params, cov, particle);
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+    if (tryBackward) {
+      // Use the SAME seed line, loose initial uncertainties and physical +X
+      // momentum/charge. Only propagation is reversed. No forward fit result
+      // enters this independent pass. Reference time is defined at the
+      // original upstream perigee, to which both results are extrapolated.
+      const auto& initial = acts_init_trk_params.back();
+      const Acts::Vector3 start = initial.position(gctx);
+      const Acts::Vector3 dir = initial.direction();
+      double lastX = start.x();
+      for (const auto hit : track_seed.getHits())
+        lastX = std::max(lastX, static_cast<double>(hit.getPosition().x));
+      const double path = mosaixDownstreamPath(start.x(), lastX, dir.x());
+      const Acts::Vector3 end = start + path * dir;
+      auto surface = Acts::Surface::makeShared<const Acts::PerigeeSurface>(end);
+      auto downstream = params;
+      // ACTS natural units: time is a length, c=1.
+      downstream(Acts::eBoundTime) += path *
+          std::hypot(1., particle.mass() * params(Acts::eBoundQOverP));
+      backwardSeeds.emplace_back(surface, downstream, cov, particle);
+    }
+#endif
   }
 
   // Each output uses the same reference surface as its input seed.
@@ -266,62 +377,101 @@ void CKFTracking::process(const Input& input, const Output& output,
   acts_tracks.addColumn<unsigned int>("seed");
   acts_tracks_temp.addColumn<unsigned int>("seed");
   Acts::ProxyAccessor<unsigned int> seedNumber("seed");
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+  // Keep filter/smoothing transport Jacobians in their native order. The
+  // direction marker survives the ACTS deep copies and ambiguity solver.
+  acts_tracks.addColumn<unsigned int>("mosaixBackward");
+  acts_tracks_temp.addColumn<unsigned int>("mosaixBackward");
+  Acts::ProxyAccessor<unsigned int> backwardFlag("mosaixBackward");
+#endif
 
-  // Loop over seeds
-  for (std::size_t iseed = 0; iseed < acts_init_trk_params.size(); ++iseed) {
+  // Run the original seed order to completion before appending reverse
+  // branches. Preserve every baseline candidate and its seed index.
+  MosaixPassMatches matches;
+  auto runPass = [&](const ActsExamples::TrackParametersContainer& starts, bool backward) {
+    options.propagatorPlainOptions.direction = backward ? Acts::Direction::Backward()
+                                                       : Acts::Direction::Forward();
+    for (std::size_t iseed = 0; iseed < starts.size(); ++iseed) {
+      acts_tracks_temp.clear();
+      auto result = (*m_trackFinderFunc)(starts.at(iseed), options, acts_tracks_temp);
+      if (!result.ok()) {
+        debug("Track finding failed for seed {} with error {}", iseed, result.error().message());
+        if (capture) audit->attempts.push_back(
+            {iseed, backward, "finderError", 0, 0, {}, result.error().message()});
+        continue;
+      }
+      if (capture && result.value().empty())
+        audit->attempts.push_back({iseed, backward, "noCandidate", 0, 0, {}, {}});
 
-    // Clear trackContainerTemp and trackStateContainerTemp
-    acts_tracks_temp.clear();
+      for (auto& track : result.value()) {
+        MosaixCkfDiagnostics::Attempt* branch = nullptr;
+        if (capture) {
+          audit->attempts.push_back({iseed, backward, "accepted", 0, 0, {}, {}});
+          branch = &audit->attempts.back();
+          inspectBranch(track, *branch);
+        }
+        auto lastMeasurement = Acts::findLastMeasurementState(track);
+        if (!lastMeasurement.ok()) {
+          if (branch) branch->status = "noMeasurement";
+          debug("Track {} for seed {} has no valid measurements, skipping", track.index(), iseed);
+          continue;
+        }
+        if (track.nMeasurements() < m_cfg.numMeasurementsMin) {
+          if (branch) branch->status = "tooFewMeasurements";
+          trace("Track {} for seed {} has fewer measurements than minimum of {}, skipping",
+                track.index(), iseed, m_cfg.numMeasurementsMin);
+          continue;
+        }
+        auto smoothingResult = Acts::smoothTrack(gctx, track, acts_logger());
+        if (!smoothingResult.ok()) {
+          if (branch) {
+            branch->status = "smoothingFailed";
+            branch->error = smoothingResult.error().message();
+          }
+          debug("Smoothing for seed {} and track {} failed with error {}", iseed, track.index(),
+                smoothingResult.error().message());
+          continue;
+        }
+        auto extrapolationResult = Acts::extrapolateTrackToReferenceSurface(
+            track, acts_init_trk_params.at(iseed).referenceSurface(), extrapolator,
+            extrapolationOptions, Acts::TrackExtrapolationStrategy::firstOrLast, acts_logger());
+        if (!extrapolationResult.ok()) {
+          if (branch) {
+            branch->status = "extrapolationFailed";
+            branch->error = extrapolationResult.error().message();
+          }
+          debug("Extrapolation for seed {} and track {} failed with error {}", iseed, track.index(),
+                extrapolationResult.error().message());
+          continue;
+        }
 
-    // Run track finding for this seed
-    auto result = (*m_trackFinderFunc)(acts_init_trk_params.at(iseed), options, acts_tracks_temp);
-
-    if (!result.ok()) {
-      debug("Track finding failed for seed {} with error {}", iseed, result.error().message());
-      continue;
+        if (!backwardSeeds.empty()) {
+          std::vector<std::size_t> ids, excluded;
+          for (const auto state : track.trackStatesReversed()) {
+            if (!state.typeFlags().isOutlier() && !state.typeFlags().isMeasurement()) continue;
+            if (!state.hasUncalibratedSourceLink())
+              throw std::runtime_error("Missing MOSAIX source link in bidirectional fit");
+            auto& group = state.typeFlags().isOutlier() ? excluded : ids;
+            group.push_back(state.getUncalibratedSourceLink().get<ActsExamples::IndexSourceLink>().index());
+          }
+          if (ids.size()!=track.nMeasurements() || excluded.size()!=track.nOutliers())
+            throw std::runtime_error("Inconsistent MOSAIX measurements in bidirectional fit");
+          if (matches.duplicate(std::move(ids), std::move(excluded), backward)) {
+            if (branch) branch->status = "duplicate";
+            continue;
+          }
+        }
+        seedNumber(track) = iseed;
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+        backwardFlag(track) = backward ? 1u : 0u;
+#endif
+        auto acts_tracks_proxy = acts_tracks.makeTrack();
+        acts_tracks_proxy.copyFrom(track);
+      }
     }
-
-    // Set seed number for all found tracks
-    auto& tracksForSeed = result.value();
-    for (auto& track : tracksForSeed) {
-      // Check if track has at least one valid (non-outlier) measurement
-      // (this check avoids errors inside smoothing and extrapolation)
-      auto lastMeasurement = Acts::findLastMeasurementState(track);
-      if (!lastMeasurement.ok()) {
-        debug("Track {} for seed {} has no valid measurements, skipping", track.index(), iseed);
-        continue;
-      }
-
-      if (track.nMeasurements() < m_cfg.numMeasurementsMin) {
-        trace("Track {} for seed {} has fewer measurements than minimum of {}, skipping",
-              track.index(), iseed, m_cfg.numMeasurementsMin);
-        continue;
-      }
-
-      auto smoothingResult = Acts::smoothTrack(gctx, track, acts_logger());
-      if (!smoothingResult.ok()) {
-        debug("Smoothing for seed {} and track {} failed with error {}", iseed, track.index(),
-              smoothingResult.error().message());
-        continue;
-      }
-
-      auto extrapolationResult = Acts::extrapolateTrackToReferenceSurface(
-          track, acts_init_trk_params.at(iseed).referenceSurface(), extrapolator, extrapolationOptions,
-          Acts::TrackExtrapolationStrategy::firstOrLast, acts_logger());
-
-      if (!extrapolationResult.ok()) {
-        debug("Extrapolation for seed {} and track {} failed with error {}", iseed, track.index(),
-              extrapolationResult.error().message());
-        continue;
-      }
-
-      seedNumber(track) = iseed;
-
-      // Copy accepted track into main track container
-      auto acts_tracks_proxy = acts_tracks.makeTrack();
-      acts_tracks_proxy.copyFrom(track);
-    }
-  }
+  };
+  runPass(acts_init_trk_params, false);
+  if (!backwardSeeds.empty()) runPass(backwardSeeds, true);
 
   // Allocate new const containers and assign pointers to outputs
   *output_track_states = new Acts::ConstVectorMultiTrajectory(std::move(*trackStateContainer));

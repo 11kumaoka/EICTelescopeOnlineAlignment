@@ -25,11 +25,13 @@ from visualization.mosaix.fit_monitor import monitor
 from visualization.mosaix.geometry_monitor import geometry_monitor
 from visualization.mosaix.statistics_monitor import statistics_monitor
 from visualization.mosaix.event_monitor import event_monitor
+from visualization.mosaix.tracking_monitor import tracking_monitor
 
 HERE = Path(__file__).resolve().parent
 BUNDLE = HERE.parents[1] / "external/jsroot-7.10.1/jsroot.js"
 SHA256 = "9b249e68171cea7018377f195670ddf559aeb45144e1df190e7059d5e167dda8"
 ASSETS = {
+    "/tracking.js": (HERE / "tracking.js", "text/javascript"),
     "/events.js": (HERE / "events.js", "text/javascript"),
     "/events.css": (HERE / "events.css", "text/css"),
     "/subtf.js": (HERE / "subtf.js", "text/javascript"),
@@ -80,7 +82,7 @@ def run_planes(root):
 
 
 MASK_LOCK = threading.Lock()
-FEEDS = ("/events.json", "/subtf.json", "/fits.json", "/geometry.json", "/statistics.json")
+FEEDS = ("/events.json", "/tracking.json", "/subtf.json", "/fits.json", "/geometry.json", "/statistics.json")
 
 
 def terminal_state(root):
@@ -98,6 +100,8 @@ def terminal_state(root):
 
 
 def feed(route, directory, runs, windows):
+    if route == "/tracking.json":
+        return tracking_monitor(directory.parent)
     if route == "/events.json":
         return event_monitor(directory.parent)
     if route == "/subtf.json":

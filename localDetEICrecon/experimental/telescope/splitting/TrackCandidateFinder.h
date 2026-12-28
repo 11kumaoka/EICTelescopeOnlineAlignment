@@ -42,6 +42,15 @@ struct TrackCandidateFinder {
   // A child already selected in time only needs the spatial seed search.
   static PhysicsEventMap find(const std::vector<Hit>& hits, const ConfigT& config,
                               bool spatialOnly = false);
+
+  // Spatial search for one time-selected child. Preserve the original seed
+  // order, then optionally append new six-layer paths from the second choice.
+  static std::vector<std::vector<size_t>> seedPaths(const std::vector<Hit>& hits,
+                                                    const ConfigT& config, bool recover);
+
+private:
+  static PhysicsEventMap findCandidates(const std::vector<Hit>&, const ConfigT&,
+                                        bool spatialOnly, bool secondChoice);
 };
 
 } // namespace eicrecon::telescope::splitting

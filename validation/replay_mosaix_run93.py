@@ -4,6 +4,10 @@
 Launch from the checkout that contains result/run000093 with the verified
 baseline and local dependencies. The host uses the pinned Linux container.
 Use --check for a host-only configuration and raw-input check.
+Use --profile recovery for the Run 93 measured layout, additional seeds,
+both CKF directions and controlled single-outlier five-point fits.
+Use --freeze to record v0 only, without Pede or online geometry publication.
+Use --coarse-from DIR to estimate a fresh pre-fit from a static measured run.
 If replay fails, the monitor stays open on interactive terminals. A read-only
 monitor.html is also saved next to web.log if a closed snapshot is available.
 """
@@ -95,26 +99,50 @@ def validate_inputs():
     print("Verified Run 93, six MXCR files, geometry, mask, tracking provider and JSROOT.", flush=True)
 
 
-def prepare(folder):
+PROFILES = {"standard":"0", "navigation":"0", "layers":"0", "geometry":"0",
+            "seeds":"seeds", "backward":"backward", "combined":"1", "recovery":"1"}
+
+
+def prepare(folder, profile="standard", coarse_from=None, freeze=False):
     from calibration import mosaix_run_control as rc
     ORIGINAL = source()
     BASE = ORIGINAL.parents[1]
-    for name in ("geometry.json", "pixel_mask.json"):
-        shutil.copyfile(ORIGINAL/name, folder/name)
+    with_shape = profile not in ("standard","navigation")
+    if with_shape:
+        from calibration.alignment import mosaix_bootstrap
+        check(profile != "layers" or coarse_from, "The layers-only study requires --coarse-from")
+        stats = (mosaix_bootstrap.prepare(coarse_from, ORIGINAL, folder, use_shape=profile!="layers")
+                 if coarse_from else mosaix_bootstrap.preset(ORIGINAL, folder))
+        print("Initial relative alignment", stats["layer_applied"], "central gap (µm)",
+              round(stats["gaps_um"][2],2), "validation", stats["holdout_final"], flush=True)
+    else:
+        check(not coarse_from, "Use a geometry or recovery profile with --coarse-from")
+        shutil.copyfile(ORIGINAL/"geometry.json", folder/"geometry.json")
+    shutil.copyfile(ORIGINAL/"pixel_mask.json",folder/"pixel_mask.json")
     shutil.copyfile(BASE/"planes.json", folder/"planes.json")
     c = read(ORIGINAL/"manifest.json")["config"]
     c["geometry"]["config"] = str(folder/"geometry.json")
     c["pixel_mask_file"] = str(folder/"pixel_mask.json")
     c["output_directory"] = str(folder/"runs")
     c["alignment"].update(min_layers=5, require_endpoints=True, accepted_tracks_per_batch=SIZE,
-                          fit_only=False, online=True, mode="xyzrxyz", fixed_layers=[])
+                          fit_only=False, online=not freeze, mode="xyzrxyz", fixed_layers=[])
+    if profile != "standard":
+        c["tracking"]["recovery"] = PROFILES[profile]
+    if profile=="recovery":
+        c["alignment"]["max_outliers"] = 1
     check(c["run_number"] == 93 and c["geometry"]["pose"] == "corrected" and
           c["endpoint"] == "tcp://127.0.0.1:5556" and c["monitoring"]["builder_acquisition"]
           and c["monitoring"]["snapshots"], "Unexpected run configuration")
+    check(c["tracking"]["chi2_cut_off"] == 15, "Run 93 comparison requires chi2 < 15")
     rc._validate(c)
     save(folder/"run.json", c)
     save(folder/"workflow.json", dict(source_run=ORIGINAL.name, tracks=SIZE,
-                                      skip_reversed_stf=True, apply_geometry="quality_approved",
+                                      skip_reversed_stf=True, apply_geometry="frozen" if freeze else "quality_approved",
+                                      profile=profile, tracking_mode=PROFILES[profile],
+                                      navigator=("Acts::Navigator" if profile=="standard" else "Acts::TryAllNavigator"),
+                                      alignment_derivative_check=profile!="standard", chi2_cut_off=15,
+                                      initial_geometry_sha256=sha(folder/"geometry.json"),
+                                      max_outliers=c["alignment"].get("max_outliers",0),
                                       mode="xyzrxyz", fixed_layers=[]))
     return c
 
@@ -154,26 +182,57 @@ def inside(folder):
     from mosaixReplayer.mxcr_filesink import load_sources
     import zmq  # Check the transport before starting the receiver.
     prefix()
+    workflow = read(folder/"workflow.json")
+    profile = workflow["profile"]
+    check(PROFILES[profile] == workflow["tracking_mode"] and
+          sha(folder/"geometry.json") == workflow["initial_geometry_sha256"],
+          "Replay configuration changed")
+    search = profile!="standard"
+    mode = PROFILES[profile]
+    os.environ.pop("MOSAIX_RECOVERY_TRACKING",None)
     check([s["plane"] for s in load_sources(folder/"planes.json")] == ORDER, "Wrong wiring")
     print("Building C++ and running CTest...", flush=True)
     sp.run(["cmake","-S","localDetEICrecon/experimental/telescope","-B","build/step1",
-            "-DCMAKE_BUILD_TYPE=Release","-DBUILD_TESTING=ON"] +
+            "-DCMAKE_BUILD_TYPE=Release","-DBUILD_TESTING=ON","-DMOSAIX_RUN93_FULL_SEARCH="+("ON" if search else "OFF")] +
            ["-DTELESCOPE_BUILD_"+key+"=ON" for key in ("MOSAIX_SPLITTING","MOSAIX_MONITORING",
             "MILLE_PROBE","STREAMING_SERIALIZATION","ZMQ_EVENT_SOURCE","ZMQ_TRANSPORT")], check=True)
+    # The local CKF wrapper includes the installed header with the same name.
+    # Check the generated search path before compiling the rest of the project.
+    flags = Path("build/step1/CMakeFiles/MosaixTracking.dir/flags.make")
+    if flags.is_file():
+        root = Path("localDetEICrecon/experimental/telescope").resolve()
+        check("-I" + str(root) not in flags.read_text().split(),
+              "Local telescope root shadows the installed CKFTracking.h")
+    sp.run(["cmake","--build","build/step1","--target","MosaixTracking","-j2"], check=True)
     sp.run(["cmake","--build","build/step1","-j2"], check=True)
     sp.run(["ctest","--test-dir","build/step1","--output-on-failure"], check=True)
     for lib in ("MosaixTracking.so", "MosaixMille.so"):
         check(b"require_endpoints" in (Path("build/step1")/lib).read_bytes(), "Old plugin: "+lib)
+    if search:
+        check(b"nonFiniteDerivative" in Path("build/step1/MosaixTracking.so").read_bytes(),
+          "Rebuild MosaixTracking with the Run 93 derivative check")
     sp.run(PYTHON + ["-m", "unittest", "validation.test_mosaix_gauge",
-                      "validation.test_measured_quality", "validation.test_mosaix_measured_online"],
+                      "validation.test_measured_quality", "validation.test_mosaix_measured_online",
+                      "validation.test_mosaix_single_outlier", "validation.test_mosaix_bootstrap",
+                      "validation.test_run93_diagnostics", "validation.test_mosaix_tracking_monitor"],
            env=dict(os.environ, MOSAIX_PEDE_TEST_OUTPUT=str((folder/"pede-preflight").resolve())),
            check=True)
+    if search:
+        from validation.run93_navigation import probe, compare
+        if profile == "recovery":
+            from validation.run93_five_point import probe as five_point_probe
+            five_point_probe(folder, ORIGINAL)
+        os.environ["MOSAIX_RECOVERY_TRACKING"] = mode
+        probe(folder, ORIGINAL, backward=mode in ("1","backward"))
     saved = rc.configure(folder/"run.json")
     config = saved["manifest"]["config"]
+    frozen = workflow["apply_geometry"] == "frozen"
+    check(config["alignment"]["online"] == (not frozen), "Geometry publication mode changed")
     out, rid = config["output_directory"], saved["run_id"]
     run = Path(out)/rid
-    check(sha(run/"geometry.xml") == read(ORIGINAL/"manifest.json")["sha256"]["geometry.xml"],
-          "Geometry differs from original run")
+    validate_geometry(folder,run,ORIGINAL,profile)
+    if profile in ("standard","navigation"):
+        check(sha(run/"geometry.xml")==sha(ORIGINAL/"geometry.xml"),"Original XML changed")
     print("New run:", run, flush=True)
     save(folder/"configured.json", saved)
     processes = []
@@ -196,6 +255,7 @@ def inside(folder):
                 check(owner.poll() is None and time.monotonic()<limit, "Not ready: "+str(path))
                 time.sleep(.5)
 
+        started = time.monotonic()
         control = start("control", CONTROL+["start",out,rid])
         try:
             wait_for(run/"ready.json", control)
@@ -207,7 +267,8 @@ def inside(folder):
             wait_for(run/"builder/ready.json", builder)
             start("replay", PYTHON+["-m","mosaixReplayer.mxcr_filesink","send",str(folder/"planes.json"),
                 "--trigger-synchronized","--chunk-size","32768","--hwm","1","--timeout-ms","120000","--end-marker"])
-            print("Run 93 · 50 accepted tracks per fit · measured feedback · all six layers", flush=True)
+            print("Run 93 · 50 accepted tracks per batch · all six layers",
+                  "· fixed geometry v0" if frozen else "· measured feedback", flush=True)
             tick = 0
             while any(p.poll() is None for _, p in processes):
                 healthy()
@@ -222,7 +283,13 @@ def inside(folder):
             healthy()
             report = read(run/"verification.json")
             transport = read(run/"builder/summary.json")
-            feedback = read(run/"online_alignment.json")
+            elapsed = time.monotonic() - started
+            if frozen:
+                check(not (run/"online_alignment.json").exists() and report["geometry_version"]==0
+                      and not (run/"mailbox").exists(), "Unexpected geometry update during comparison")
+                feedback = dict(version=0,state="frozen",batches=report["complete_batches"],fits=0)
+            else:
+                feedback = read(run/"online_alignment.json")
             check(read(run/"state.json")["state"]=="completed" and report["passed"]
                   and report["alignment_verified"] and transport["clean_input"]
                   and transport["frames"] == report["timeframes"]
@@ -230,19 +297,24 @@ def inside(folder):
                   and report["geometry_version"] == feedback["version"]
                   and report["selected"] == feedback["batches"]*SIZE + report["partial_tracks"],
                   "Check verification.json and transport logs")
+            if search:
+                compare(run, profile)
             removed = check_intervals(run/"builder", 100000, transport["frames"],
                                       transport["skipped_reversed_stf"])
             events = event_monitor(run)
             fits = run_data(run)
             check(events and events["events"] and fits, "Missing Monitoring data")
             rows = [r for group in fits["versions"] for r in group["rows"] if r["count"] == SIZE]
-            summary = dict(timeframes=report["timeframes"], resolved=report["tracks"],
+            summary = dict(profile=profile, replay_seconds=elapsed, timeframes=report["timeframes"], resolved=report["tracks"],
                            selected=report["selected"], partial=report["partial_tracks"],
                            excluded_trigger_ids=removed, feedback=feedback,
                            geometry=report["geometry_version"], event_display=len(events["events"]),
                            versions=fits["versions"])
             save(folder/"summary.json",summary)
             print("Verified", {k:v for k,v in summary.items() if k!="versions"}, flush=True)
+            if frozen:
+                check(len(rows)==report["complete_batches"], "Missing frozen batches")
+                return
             check(rows and len(rows) == feedback["batches"] and
                   all(r["status"] in ("fitted","fitted_with_warnings") and
                       r.get("chi2_sum") is not None and len(r["estimates"]) == 36 for r in rows),
@@ -283,7 +355,8 @@ def monitor(folder,run):
 def finish_replay(folder, run, server, returncode):
     if returncode:
         message = "Run failed. Check the console and " + str(folder.resolve())
-        print(message, file=sys.stderr, flush=True)
+        if server and server.poll() is None:
+            print(message, file=sys.stderr, flush=True)
         if run is not None and (run/"snapshots/latest.json").is_file():
             try:
                 from visualization.mosaix.archive import export
@@ -306,6 +379,27 @@ def finish_replay(folder, run, server, returncode):
         raise RuntimeError(message)
 
 
+def validate_geometry(folder, run, original, profile):
+    from geometry.mosaix import Geometry
+    from io import BytesIO
+    config = read(folder/"geometry.json")
+    alignment = read(run/"alignment.json")
+    check(read(run/"manifest.json")["config"]["tracking"].get("recovery","0")==PROFILES[profile],
+          "Tracking mode mismatch")
+    check(alignment["require_endpoints"] and alignment["fixed_layers"]==[]
+          and alignment.get("max_outliers",0)==int(profile=="recovery")
+          and read(run/"geometry.json")==config, "Frozen geometry or selection mismatch")
+    if profile in ("standard","navigation"):
+        check(sha(run/"geometry.json")==sha(original/"geometry.json"), "Baseline mismatch")
+    else:
+        check(read(folder/"bootstrap.json")["geometry_sha256"]==sha(original/"geometry.json"),
+              "Changed bootstrap source")
+    xml = BytesIO()
+    Geometry(config,pose="corrected").compact(acts_metadata=True).write(
+        xml,encoding="utf-8",xml_declaration=True)
+    check(xml.getvalue()==(run/"geometry.xml").read_bytes(),"Unexpected XML change")
+
+
 def host(args):
     os.chdir(args.repo.resolve())
     sys.path.insert(0,str(Path.cwd()))
@@ -315,30 +409,18 @@ def host(args):
         from calibration import mosaix_run_control as rc
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp).resolve()
-            c = prepare(path)
+            c = prepare(path,args.profile,args.coarse_from,args.freeze)
             saved = rc.configure(path/"run.json")
             run = Path(c["output_directory"])/saved["run_id"]
             rc._validate_frozen(run, saved)
-            check(read(run/"alignment.json")["require_endpoints"] and
-                  sha(run/"geometry.json")==read(ORIGINAL/"manifest.json")["sha256"]["geometry.json"],
-                  "Frozen geometry or selection mismatch")
-            if sha(run/"geometry.xml") != sha(ORIGINAL/"geometry.xml"):
-                # Host libm can differ in the last bit. Enforce an exact XML hash again
-                # in the pinned Linux environment before the receiver is launched.
-                import math, re
-                left=(run/"geometry.xml").read_text().split('"')
-                right=(ORIGINAL/"geometry.xml").read_text().split('"')
-                check(len(left)==len(right) and all(a==b or
-                    (i%2 and re.fullmatch(r"[-+.eE0-9]+",a) and
-                     math.isclose(float(a),float(b),rel_tol=1e-14,abs_tol=1e-30))
-                    for i,(a,b) in enumerate(zip(left,right))), "Unexpected XML change")
-                print("Host XML differs only by rounding. Docker requires an exact match.")
+            validate_geometry(path,run,ORIGINAL,args.profile)
             print("Configuration check OK, no acquisition started.",c["alignment"])
         return
-    check(sp.check_output(["docker","version","--format","{{.Server.Version}}"],text=True).strip(),
-          "Docker daemon not available")
-    folder = Path(tempfile.mkdtemp(prefix="online-",dir=str(HERE))).resolve().relative_to(Path.cwd())
-    prepare(folder)
+    docker = sp.run(["docker","version","--format","{{.Server.Version}}"], text=True, stdout=sp.PIPE)
+    check(docker.returncode == 0 and docker.stdout.strip(),
+          "Cannot reach Docker. No replay started or data changed.")
+    folder = Path(tempfile.mkdtemp(prefix=args.profile+"-",dir=str(HERE))).resolve().relative_to(Path.cwd())
+    prepare(folder,args.profile,args.coarse_from,args.freeze)
     env = dict(os.environ, MILLEPEDE_PREFIX="/work/external/current")
     for key in ("TESTBENCH_CONTAINER","TESTBENCH_IMAGE","TESTBENCH_PLATFORM"):
         env.pop(key,None)
@@ -350,10 +432,26 @@ def host(args):
     try:
         while proc.poll() is None:
             ready=list((folder/"runs").glob("run-93-*/builder/ready.json"))
-            if server is None and len(ready)==1:
+            if server is None and len(ready)==1 and not args.no_monitor:
                 run=ready[0].parents[1]
                 server=monitor(folder,run)
             time.sleep(1)
+        reference = args.compare_with or args.coarse_from
+        if not proc.returncode:
+            run = run or folder/"runs"/read(folder/"configured.json")["run_id"]
+            if args.no_monitor or server is None or server.poll() is not None:
+                from visualization.mosaix.archive import export
+                export(run, (folder/"monitor.html").resolve())
+            if reference:
+                from validation.run93_diagnostics import compare
+                try:
+                    comparison = compare(reference,run)
+                    save(folder/"tracking-comparison.json",comparison)
+                    print("Compared with",reference,"·",folder/"tracking-comparison.json",flush=True)
+                except (ValueError,KeyError,OSError,IndexError,TypeError) as error:
+                    if args.no_monitor:
+                        raise
+                    print("Tracking comparison failed:",error,file=sys.stderr,flush=True)
         finish_replay(folder,run,server,proc.returncode)
     except KeyboardInterrupt:
         if proc.poll() is None:
@@ -371,6 +469,11 @@ if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo",type=Path,default=Path.cwd())
     parser.add_argument("--check",action="store_true")
+    parser.add_argument("--profile",choices=PROFILES,default="standard")
+    parser.add_argument("--no-monitor",action="store_true",help="Complete non-interactively and archive the monitor")
+    parser.add_argument("--freeze",action="store_true",help="Keep v0 and record Mille batches without feedback")
+    parser.add_argument("--compare-with",type=Path,help="Run with the same event keys for track-level comparisons")
+    parser.add_argument("--coarse-from",type=Path,help="Verified constant-v0 source run folder")
     parser.add_argument("--inside",type=Path,help=argparse.SUPPRESS)
     args=parser.parse_args()
     try:

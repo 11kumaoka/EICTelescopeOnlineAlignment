@@ -1,9 +1,12 @@
 'use strict';
 
-// Draw in global X–Z. The fitted direction, not a line joining the circles,
-// determines the track. The circles are the measured cluster centroids.
-function drawEvent(svg, planes, event) {
+// Project the fitted direction and the measured cluster centroids independently.
+const eventColor = i => ['#df520e','#008575','#8737ad','#ad2758'][i%4];
+function drawEvent(svg, planes, event, axis = 2) {
   svg.replaceChildren();
+  const vertical = axis === 2 ? 'Z' : 'Y';
+  const bounds = plane => axis === 2 ? plane.spans : plane.ySpans;
+  svg.setAttribute('aria-label', 'Event display in global X and '+vertical);
   function shape(tag, attrs, text, parent = svg) {
     const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
     for (const [key, value] of Object.entries(attrs)) node.setAttribute(key, value);
@@ -17,13 +20,13 @@ function drawEvent(svg, planes, event) {
   const xs = planes.map(p => p.x);
   const pad = (Math.max(...xs) - Math.min(...xs)) * .05;
   const left = Math.min(...xs) - pad, right = Math.max(...xs) + pad;
-  const height = Math.ceil(Math.max(...planes.flatMap(p => p.spans.flat().map(Math.abs))));
+  const height = Math.ceil(Math.max(...planes.flatMap(p => bounds(p).flat().map(Math.abs))));
   const X = x => 90 + (x - left) * 1188 / (right - left);
-  const Z = z => 286 - z * 220 / height;
+  const V = v => 286 - v * 220 / height;
   for (let i = -5; i <= 5; ++i) {
     const z = i * height / 5;
-    line(90,Z(z),1278,Z(z),i ? '#e2eaf0' : '#92a9bc');
-    label(62,Z(z)+5,z);
+    line(90,V(z),1278,V(z),i ? '#e2eaf0' : '#92a9bc');
+    label(62,V(z)+5,+z.toFixed(2));
   }
   for (let i = 0; i <= 11; ++i) {
     const x = left + i * (right - left) / 11;
@@ -31,34 +34,168 @@ function drawEvent(svg, planes, event) {
     label(X(x),528,+x.toFixed(1));
   }
   label(684,558,'Beam axis · Global X [mm]','strong');
-  shape('text', {transform:'translate(22 286) rotate(-90)',class:'strong'}, 'Vertical · Global Z [mm]');
-  planes.forEach(({x,spans}, layer) => {
+  shape('text', {transform:'translate(22 286) rotate(-90)',class:'strong'}, 'Vertical · Global '+vertical+' [mm]');
+  planes.forEach((plane, layer) => {
+    const x = plane.x;
     label(X(x),28,layerLabel(layer),'strong');
     label(X(x),49,x.toFixed(2)+' mm');
-    for (const [lo,hi] of spans) line(X(x),Z(lo),X(x),Z(hi),'#b7cedf',9);
+    for (const [lo,hi] of bounds(plane)) line(X(x),V(lo),X(x),V(hi),'#b7cedf',9);
   });
   const defs = shape('defs', {});
-  const clip = shape('clipPath', {id:'event-frame'}, undefined, defs);
+  const clip = shape('clipPath', {id:'event-frame-'+axis}, undefined, defs);
   shape('rect', {x:90,y:66,width:1188,height:440}, undefined, clip);
-  const points = shape('g', {'clip-path':'url(#event-frame)'});
-  function dot(pos, r, stroke, fill, title) {
-    const circle = shape('circle', {cx:X(pos[0]),cy:Z(pos[2]),r,stroke,fill}, undefined, points);
-    shape('title', {}, title+' · X, Y, Z [mm]  '+pos.map(v=>v.toFixed(4)).join(', '), circle);
+  const points = shape('g', {'clip-path':'url(#event-frame-'+axis+')'});
+  function describe(node, title, pos) {
+    shape('title', {}, title+' · X, Y, Z [mm]  '+pos.map(v=>v.toFixed(4)).join(', '), node);
   }
-  const colors = ['#df520e','#008575','#8737ad','#ad2758'];
-  const color = i => colors[i % colors.length];
-  event.tracks.forEach(({position:[x,,z],momentum:[px,,pz]}, i) => {
-    const scale = Math.max(Math.abs(px), Math.abs(pz));
+  function dot(pos, r, stroke, fill, title) {
+    const circle = shape('circle', {cx:X(pos[0]),cy:V(pos[axis]),r,stroke,fill}, undefined, points);
+    describe(circle, title, pos);
+  }
+  function marker(c, excluded, title) {
+    const x = X(c.position[0]), y = V(c.position[axis]), r = excluded ? 8 : 6;
+    const node = shape('rect', {x:x-r,y:y-r,width:2*r,height:2*r,fill:'none',
+      stroke:excluded?'#ac1663':'#47596f','stroke-width':excluded?2.4:1.5,
+      transform:'rotate('+(excluded?45:0)+' '+x+' '+y+')'}, undefined, points);
+    describe(node, title+' · L'+c.layer+' · Cluster '+c.index, c.position);
+  }
+  event.tracks.forEach(({position,momentum}, i) => {
+    const x=position[0], v=position[axis], px=momentum[0], pv=momentum[axis];
+    const scale = Math.max(Math.abs(px), Math.abs(pv));
     if (!scale) return;
-    const dx = px / scale * (right-left+2*height), dz = pz / scale * (right-left+2*height);
-    shape('line', {x1:X(x-dx),y1:Z(z-dz),x2:X(x+dx),y2:Z(z+dz),
-                   stroke:color(i),'stroke-width':2.4}, undefined, points);
+    const dx = px / scale * (right-left+2*height), dv = pv / scale * (right-left+2*height);
+    shape('line', {x1:X(x-dx),y1:V(v-dv),x2:X(x+dx),y2:V(v+dv),
+                   stroke:eventColor(i),'stroke-width':2.4}, undefined, points);
   });
   event.raw.forEach((p,i) => dot(p,4.2,'white','#006bff','Raw hit '+i));
+  for (const c of event.otherClusters || []) marker(c, false, 'Other cluster');
   event.tracks.forEach((track,i) => {
+    for (const c of track.outlierClusters || []) marker(c, true, 'Track '+(i+1)+' · Outlier');
     for (const c of track.clusters)
-      dot(c.position,9,color(i),'none','Track '+(i+1)+' · Cluster '+c.index);
+      dot(c.position,9,eventColor(i),'none','Track '+(i+1)+' · Cluster '+c.index);
   });
+}
+
+const eventReasons = {
+  accepted:'Accepted', outlier:'Excluded · Outlier', missingEndpoint:'Excluded · Missing endpoint',
+  measurementCount:'Excluded · Measurement count', duplicateLayer:'Excluded · Duplicate layer',
+  invalidState:'Excluded · Invalid state', nonFiniteDerivative:'Excluded · Non-finite derivative',
+  ambiguity:'No track survived ambiguity resolution', noSeed:'No seed formed',
+  ckf:'Seeds found, no CKF output', seedOrCkf:'No CKF output · Seed information unavailable',
+  unknown:'No resolved track · Stage unavailable', unavailable:'Not recorded',
+  finderError:'Track finding failed', noCandidate:'No candidate', noMeasurement:'No usable measurement',
+  tooFewMeasurements:'Too few measurements', smoothingFailed:'Smoothing failed',
+  extrapolationFailed:'Extrapolation failed', duplicate:'Duplicate'
+};
+
+function eventReason(key) {
+  return Object.hasOwn(eventReasons, key) ? eventReasons[key] : (key || 'Not recorded');
+}
+
+function clusterRows(track) {
+  const entries = (clusters, values, outlier) => (clusters || []).map((c,i)=>
+    ({...c, chi2:values?.[i], outlier}));
+  return [...entries(track.clusters,track.measurementChi2,false),
+          ...entries(track.outlierClusters,track.outlierChi2,true)].sort((a,b)=>a.layer-b.layer);
+}
+
+function residualPlot(svg, tracks, axis, limit) {
+  svg.replaceChildren();
+  const shape = (tag, attrs, text, parent=svg) => {
+    const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+    for (const [k,v] of Object.entries(attrs)) n.setAttribute(k,v);
+    if (text !== undefined) n.textContent = text;
+    parent.append(n);
+    return n;
+  };
+  const X = layer=>90+layer*100, Y = v=>100-66*Math.max(-1,Math.min(1,v/limit));
+  const label = 'Δ'+(axis ? 'Z' : 'Y')+' [µm]';
+  svg.setAttribute('aria-label',label+' by layer, range ±'+limit);
+  shape('text',{x:74,y:19,class:'strong'},label);
+  for (const value of [limit,0,-limit]) {
+    shape('line',{x1:62,y1:Y(value),x2:615,y2:Y(value),stroke:value?'#e1e8ef':'#869eb0'});
+    shape('text',{x:31,y:Y(value)+5},value);
+  }
+  for (let l=0;l<6;++l) shape('text',{x:X(l),y:190},'L'+l);
+  tracks.forEach((track,i)=>{
+    for (const row of clusterRows(track)) {
+      const d = row.residualUm?.[axis];
+      if (!Number.isFinite(d)) continue;
+      const x = X(row.layer)+Math.min(11,60/tracks.length)*(i-(tracks.length-1)/2);
+      const y = Y(d), stroke = row.outlier ? '#ac1663' : eventColor(i);
+      shape('line',{x1:x,x2:x,y1:Y(0),y2:y,stroke,'stroke-width':1.5});
+      const node = Math.abs(d)>limit ?
+        shape('path',{d:'M'+x+' '+y+'l-6 '+Math.sign(d)*9+'h12Z',fill:stroke}) :
+        row.outlier ? shape('rect',{x:x-5,y:y-5,width:10,height:10,fill:'#fff0f6',stroke,
+          'stroke-width':2,transform:'rotate(45 '+x+' '+y+')'}) :
+          shape('circle',{cx:x,cy:y,r:5,stroke,fill:'white'});
+      shape('title',{},'Track '+(i+1)+' · Cluster #'+row.index+' · '+label+' '+d.toFixed(2),node);
+    }
+  });
+}
+
+function showTrackDetails(panel, event, cutoff) {
+  panel.replaceChildren();
+  if (!event.tracks.length)
+    panel.append(element('b',eventReason(event.stage || 'unknown'),'event-excluded'));
+  for (const [i,track] of event.tracks.entries()) {
+    const title = element('div',undefined,'event-track-detail');
+    const name = element('b','Track '+(i+1)+(track.seed == null ? '' : ' · Seed #'+track.seed)+
+      (track.direction ? ' · '+track.direction : ''));
+    name.style.color = eventColor(i);
+    title.append(name, element('span','χ² / NDF = '+track.chi2.toFixed(2)+' / '+track.ndf),
+      element('span','Alignment · '+eventReason(track.alignment),track.alignment === 'accepted' ? 'event-accepted':''));
+    if (Number.isFinite(cutoff)) title.append(element('span','Per-cluster χ² < '+cutoff));
+    panel.append(title);
+    const table = element('table'), head = element('tr');
+    for (const key of ['Layer','Cluster','Tile','Window','Fit','Y [mm]','Z [mm]','ΔY [µm]','ΔZ [µm]','CKF χ²'])
+      head.append(element('th', key));
+    table.append(head);
+    const number = (v,d=2)=>Number.isFinite(v) ? v.toFixed(d) : '—';
+    for (const c of clusterRows(track)) {
+      const row = element('tr',undefined,c.outlier ? 'event-excluded' : '');
+      for (const value of [layerLabel(c.layer),'#'+c.index,c.tile ?? '—',c.window ?? '—',c.outlier?'Outlier':'Used',
+        number(c.position[1],4),number(c.position[2],4),number(c.residualUm?.[0],1),number(c.residualUm?.[1],1),number(c.chi2)])
+        row.append(element('td',value));
+      table.append(row);
+    }
+    panel.append(table);
+  }
+  if (event.attempts?.length) {
+    const details = element('details');
+    details.open = !event.tracks.length;
+    const clusters = [...event.otherClusters, ...event.tracks.flatMap(clusterRows)];
+    const lookup = new Map(clusters.map(c=>[c.index,c.layer]));
+    details.append(element('summary','CKF attempts ('+event.attempts.length+') · Local prediction residuals and σ in µm · Before ambiguity resolution'));
+    for (const a of event.attempts) {
+      const item = element('div',undefined,'event-track-detail');
+      item.append(element('b','Seed #'+a.seed+' · '+a.direction),element('span',eventReason(a.status)),
+        element('span',a.measurements+' used · '+a.outliers+' outliers'));
+      if (a.error) item.append(element('span',a.error));
+      const visits = [...(a.states || []), ...(a.nonSourceStates || [])];
+      visits.sort((s,t)=>(s.traversal??0)-(t.traversal??0));
+      for (const s of visits) {
+        const chi = Number.isFinite(s.chi2) ? s.chi2.toFixed(2) : '—';
+        const point = lookup.has(s.cluster) ? 'L'+lookup.get(s.cluster)+' #'+s.cluster : 'Measurement #'+s.measurement;
+        const pair = a=>a.map(v=>Number.isFinite(v) ? (v*1000).toFixed(1) : '—').join(', ');
+        const dr = s.residualMM ? ' Δ('+pair(s.residualMM)+')' : '';
+        const sigma = s.sigmaMM ? ' σ('+pair(s.sigmaMM)+')' : '';
+        const bounds = typeof s.insideBounds==='boolean' ? (s.insideBounds?' · Inside tile':' · Outside tile') : '';
+        const title = s.measurement==null ? (s.hole?'Hole':'No measurement') :
+          point+(s.outlier?' Outlier':'')+' χ² '+chi+dr+sigma;
+        const row = element('span',title+bounds,s.outlier?'event-excluded':'');
+        const extra = [];
+        if (s.surfaceId) extra.push('Surface '+s.surfaceId);
+        if (s.predictedLocalMM) extra.push('Predicted local ('+pair(s.predictedLocalMM)+') µm');
+        if (s.innovationCovarianceMM2) extra.push('Covariance (µm²) '+
+          s.innovationCovarianceMM2.map(v=>'['+v.map(x=>(1e6*x).toFixed(2)).join(', ')+']').join(' '));
+        if (extra.length) row.title = extra.join(' · ');
+        item.append(row);
+      }
+      details.append(item);
+    }
+    panel.append(details);
+  }
 }
 
 function startEvents() {
@@ -69,20 +206,50 @@ function startEvents() {
       <button id="event-back">‹ Previous</button><select aria-label="Physics event"></select>
       <button id="event-next">Next ›</button>
       <button id="event-track">Latest with track</button><button id="event-last">Latest event</button>
+      <div class="event-projection" role="group" aria-label="Projection">
+        <button id="event-both" aria-pressed="true">Both</button>
+        <button id="event-xy" aria-pressed="false">X–Y</button>
+        <button id="event-xz" aria-pressed="false">X–Z</button>
+      </div>
       <strong></strong>
     </div>
     <div class="event-key">
       <span>Active sensor</span><span>Raw hit</span><span>Track</span><span>Cluster used in fit</span>
+      <span>Outlier</span><span>Other cluster</span>
       <b>Beam direction +X →</b>
     </div>
-    <svg viewBox="0 0 1320 570" role="img" aria-label="Event display in global X and Z"></svg>
+    <div class="event-planes">
+      <svg id="event-y" viewBox="0 0 1320 570" role="img"></svg>
+      <svg id="event-z" viewBox="0 0 1320 570" role="img"></svg>
+    </div>
     <div class="event-info"></div>
-    <div class="event-note">Sensor thickness exaggerated · Hover over hits and clusters for coordinates in mm.</div>`;
+    <div class="event-zoom">
+      <div class="event-track-detail"><b>Residual from displayed line [µm]</b>
+        <button aria-label="Change residual range"></button>
+        <span>Cluster minus extrapolated position · Triangles exceed range · CKF χ² uses the prediction at that layer</span>
+      </div>
+      <div class="event-planes"><svg id="event-dy" viewBox="0 0 640 202" role="img"></svg>
+        <svg id="event-dz" viewBox="0 0 640 202" role="img"></svg></div>
+    </div>
+    <div class="event-details"></div>
+    <div class="event-note">★ Run 93 examples stay in the list · Hover for coordinates · Sensor thickness exaggerated · Run distributions in Tracks</div>`;
   const find = selector => card.querySelector(selector);
   const pick = find('select'), previous = find('#event-back'), next = find('#event-next');
   const tracked = find('#event-track'), latest = find('#event-last');
   const key = e => [e.run,e.tf,e.event].join('/');
-  let data, mode = 'track', selected;
+  const xz = find('#event-xz'), xy = find('#event-xy'), both = find('#event-both');
+  const zoom = find('.event-zoom button'), ranges = [0,25,50,100,200,500];
+  let data, mode = 'track', selected, axis = 0, range = 0;
+  function residuals(e) {
+    const values = e.tracks.flatMap(t=>clusterRows(t).flatMap(c=>c.residualUm || []));
+    find('.event-zoom').hidden = !values.length;
+    if (!values.length) return;
+    const max = Math.max(...values.map(Math.abs),1);
+    const limit = ranges[range] || ranges.find(v=>v>=max) || Math.ceil(max/100)*100;
+    zoom.textContent = (range ? '' : 'Auto ')+'±'+limit+' µm ↻';
+    residualPlot(find('#event-dy'),e.tracks,0,limit);
+    residualPlot(find('#event-dz'),e.tracks,1,limit);
+  }
   function show(i) {
     const e = data.events[i];
     selected = key(e);
@@ -91,18 +258,28 @@ function startEvents() {
     next.disabled = i === data.events.length - 1;
     tracked.setAttribute('aria-pressed', mode === 'track');
     latest.setAttribute('aria-pressed', mode === 'latest');
+    both.setAttribute('aria-pressed', axis === 0);
+    xy.setAttribute('aria-pressed', axis === 1);
+    xz.setAttribute('aria-pressed', axis === 2);
     const used = new Set(e.tracks.flatMap(t => t.clusters.map(c => c.index)));
+    const excluded = e.tracks.reduce((n,t)=>n+(t.outlierCount||0),0);
+    const missing = excluded - e.tracks.flatMap(t=>t.outlierClusters||[]).length;
     find('strong').textContent = e.raw.length+' hits · '+e.clusters+' clusters · '+
-      e.tracks.length+(e.tracks.length === 1 ? ' track' : ' tracks')+' · '+used.size+' used';
-    drawEvent(find('svg'), data.planes[e.version], e);
+      e.tracks.length+(e.tracks.length === 1 ? ' track' : ' tracks')+' · '+used.size+' used · '+
+      excluded+(excluded === 1 ? ' outlier' : ' outliers')+
+      (missing ? '' : ' · '+e.otherClusters.length+' other');
+    for (const [a,name] of [[1,'y'],[2,'z']]) {
+      const svg = find('#event-'+name);
+      svg.setAttribute('style',axis && a!==axis ? 'display:none' : '');
+      if (!axis || axis===a) drawEvent(svg, data.planes[e.version], e, a);
+    }
+    find('.event-planes').className = 'event-planes'+(axis?' event-single':'');
     const info = find('.event-info');
-    info.replaceChildren(element('b','Run '+e.run+' · Geometry v'+e.version));
-    if (!e.tracks.length) info.append(element('span','No resolved tracks in this event.'));
-    e.tracks.forEach((t,i) => {
-      const layers = t.clusters.map(c=>c.layer).sort((a,b)=>a-b).map(l=>'L'+l);
-      info.append(element('span','Track '+(i+1)+' · χ² / NDF = '+t.chi2.toFixed(2)+' / '+t.ndf+
-        ' · Layers used: '+layers.join(', ')));
-    });
+    info.replaceChildren(element('b','Run '+e.run+' · Geometry v'+e.version),
+      element('span','Seeds '+(e.seedCount ?? '—')+' → CKF tracks '+(e.ckfCount ?? '—')+' → Resolved '+e.tracks.length));
+    if (missing) info.append(element('span','Outlier IDs unavailable in this run. Other clusters may include outliers.'));
+    residuals(e);
+    showTrackDetails(find('.event-details'),e,data.cutoff);
   }
   function follow() {
     const index = data.events.findLastIndex(e=>e.tracks.length);
@@ -120,6 +297,10 @@ function startEvents() {
   next.onclick = () => choose(pick.selectedIndex+1);
   tracked.onclick = () => { mode = 'track'; follow(); };
   latest.onclick = () => { mode = 'latest'; follow(); };
+  xz.onclick = () => { axis = 2; show(pick.selectedIndex); };
+  both.onclick = () => { axis = 0; show(pick.selectedIndex); };
+  zoom.onclick = () => { range = (range+1)%ranges.length; residuals(data.events[pick.selectedIndex]); };
+  xy.onclick = () => { axis = 1; show(pick.selectedIndex); };
   function render(result) {
     if (!result?.events.length) {
       panel.textContent = result ? 'Waiting for matching physics events and tracks…' :
@@ -128,7 +309,7 @@ function startEvents() {
     }
     data = result;
     pick.replaceChildren(...data.events.map(e =>
-      new Option('TF '+e.tf+' / Event '+e.event+(e.tracks.length ? ' ●' : ''), key(e))));
+      new Option((e.example ? '★ ' : '')+'TF '+e.tf+' / Event '+e.event+(e.tracks.length ? ' ●' : ''), key(e))));
     follow();
     if (!card.isConnected) panel.replaceChildren(card);
   }

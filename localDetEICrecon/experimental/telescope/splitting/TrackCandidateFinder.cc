@@ -74,7 +74,8 @@ std::vector<size_t> intersection(const std::vector<size_t>& a, const std::vector
 }
 
 std::vector<std::vector<size_t>> search(const std::vector<std::vector<const Hit*>>& hitsByLayer,
-                                       const Config& cfg, bool forward, bool spatialOnly) {
+                                       const Config& cfg, bool forward, bool spatialOnly,
+                                       bool secondChoice) {
   std::set<std::vector<size_t>> paths;
   std::vector<double> maxWindowWidth(cfg.nLayers,0.);
   for(size_t layer=0;layer<cfg.nLayers;++layer)
@@ -84,29 +85,43 @@ std::vector<std::vector<size_t>> search(const std::vector<std::vector<const Hit*
   const int first = forward ? 0 : int(cfg.nLayers)-1;
   for (int layer=first; layer>=0 && layer<int(cfg.nLayers); layer+=step) {
     for (const auto* anchor : hitsByLayer[layer]) {
-      Path path{anchor};
-      for (int next=layer+step; next>=0 && next<int(cfg.nLayers); next+=step) {
-        const Hit* best=nullptr;
-        double bestDist=std::numeric_limits<double>::infinity();
-        // Hits sorted by window start; restrict to time neighborhood before
-        // computing the geometric residual.
-        const auto& layerHits = hitsByLayer[next];
-        const double span=spatialOnly ? std::numeric_limits<double>::infinity() : double(cfg.searchWindowRange)*std::max(
-            maxWindowWidth[next],anchor->windowEnd-anchor->windowStart)+1e-6;
-        const auto lower=std::lower_bound(layerHits.begin(),layerHits.end(),
-          anchor->windowStart-span,
-          [](const Hit* hit,double t){return hit->windowStart<t;});
-        for(auto it=lower;it!=layerHits.end() && (*it)->windowStart<=anchor->windowStart+span;++it) {
-          const auto* hit=*it;
-          if (!spatialOnly && !timeCompatible(*anchor,*hit,cfg)) continue;
-          const auto d=distance(path,*hit,cfg);
-          if (std::isfinite(d) && (d<bestDist || (d==bestDist && best && hit->hitId<best->hitId))) {
-            best=hit; bestDist=d;
+      auto extend = [&](bool alternative) {
+        Path path{anchor};
+        for (int next=layer+step; next>=0 && next<int(cfg.nLayers); next+=step) {
+          const Hit* best=nullptr;
+          const Hit* runnerUp=nullptr;
+          double runnerUpDist=std::numeric_limits<double>::infinity();
+          double bestDist=std::numeric_limits<double>::infinity();
+          // Hits sorted by window start; restrict to time neighborhood before
+          // computing the geometric residual.
+          const auto& layerHits = hitsByLayer[next];
+          const double span=spatialOnly ? std::numeric_limits<double>::infinity() : double(cfg.searchWindowRange)*std::max(
+              maxWindowWidth[next],anchor->windowEnd-anchor->windowStart)+1e-6;
+          const auto lower=std::lower_bound(layerHits.begin(),layerHits.end(),
+            anchor->windowStart-span,
+            [](const Hit* hit,double t){return hit->windowStart<t;});
+          for(auto it=lower;it!=layerHits.end() && (*it)->windowStart<=anchor->windowStart+span;++it) {
+            const auto* hit=*it;
+            if (!spatialOnly && !timeCompatible(*anchor,*hit,cfg)) continue;
+            const auto d=distance(path,*hit,cfg);
+            if (!std::isfinite(d)) continue;
+            if (!best || std::tie(d,hit->hitId)<std::tie(bestDist,best->hitId)) {
+              runnerUp=best; runnerUpDist=bestDist;
+              best=hit; bestDist=d;
+            } else if (!runnerUp || std::tie(d,hit->hitId)<std::tie(runnerUpDist,runnerUp->hitId)) {
+              runnerUp=hit; runnerUpDist=d;
+            }
           }
+          if (alternative && path.size()==1 && best) {
+            if (!runnerUp) return;
+            best=runnerUp;
+          }
+          if(best) path.push_back(best);
         }
-        if(best) path.push_back(best);
-      }
-      if(path.size()>=cfg.minTrackHits) paths.insert(ids(path));
+        if(path.size()>=cfg.minTrackHits) paths.insert(ids(path));
+      };
+      extend(false);
+      if (secondChoice) extend(true);
     }
   }
   return {paths.begin(),paths.end()};
@@ -229,6 +244,30 @@ TrackCandidateFinder::PhysicsEventMap TrackCandidateFinder::findTimeClusters(
 
 TrackCandidateFinder::PhysicsEventMap TrackCandidateFinder::find(const std::vector<Hit>& hits,
                                                                  const ConfigT& cfg, bool spatialOnly) {
+  return findCandidates(hits, cfg, spatialOnly, false);
+}
+
+std::vector<std::vector<size_t>> TrackCandidateFinder::seedPaths(
+    const std::vector<Hit>& hits, const ConfigT& cfg, bool recover) {
+  std::vector<std::vector<size_t>> seeds;
+  std::set<std::vector<size_t>> seen;
+  auto collect = [&](bool secondChoice) {
+    // Deduplicate independently in each search. Replacing the original
+    // search would lose good paths during the shared-core suppression.
+    for (const auto& candidate : findCandidates(hits, cfg, true, secondChoice)) {
+      for (const auto* path : {&candidate.forwardHitIds, &candidate.backwardHitIds}) {
+        if (secondChoice && path->size()!=6) continue;
+        if (seen.insert(*path).second) seeds.push_back(*path);
+      }
+    }
+  };
+  collect(false);
+  if (recover && cfg.nLayers==6 && hits.size()>=6) collect(true);
+  return seeds;
+}
+
+TrackCandidateFinder::PhysicsEventMap TrackCandidateFinder::findCandidates(
+    const std::vector<Hit>& hits, const ConfigT& cfg, bool spatialOnly, bool secondChoice) {
   const auto byId = validate(hits, cfg);
   std::vector<Path> hitsByLayer(cfg.nLayers);
   for (const auto& hit : hits) hitsByLayer[hit.layer].push_back(&hit);
@@ -236,8 +275,8 @@ TrackCandidateFinder::PhysicsEventMap TrackCandidateFinder::find(const std::vect
     std::sort(layer.begin(),layer.end(),[](const Hit* a,const Hit* b){
       return std::tie(a->windowStart,a->hitId)<std::tie(b->windowStart,b->hitId);
     });
-  const auto forward=search(hitsByLayer,cfg,true,spatialOnly);
-  const auto backward=search(hitsByLayer,cfg,false,spatialOnly);
+  const auto forward=search(hitsByLayer,cfg,true,spatialOnly,secondChoice);
+  const auto backward=search(hitsByLayer,cfg,false,spatialOnly,secondChoice);
   std::unordered_map<size_t,std::vector<size_t>> backIndex;
   for(size_t i=0;i<backward.size();++i) for(auto id:backward[i]) backIndex[id].push_back(i);
   PhysicsEventMap candidates;

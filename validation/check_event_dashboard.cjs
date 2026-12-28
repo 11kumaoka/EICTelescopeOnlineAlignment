@@ -26,10 +26,21 @@ async function check(run, screenshot) {
     const id = e => [e.run,e.tf,e.event].join('/');
     const choice = page.locator('#events select');
     assert.equal(await choice.inputValue(),id(current));
-    assert.equal(await page.locator('#events circle[fill="#006bff"]').count(),current.raw.length);
-    assert.equal(await page.locator('#events circle[fill=none]').count(),
-      current.tracks.flatMap(t=>t.clusters).length);
-    assert.equal(await page.locator('#events g line').count(),current.tracks.length);
+    for (const axis of ['y','z']) {
+      const projection = page.locator('#event-'+axis);
+      assert(await projection.isVisible());
+      assert.equal(await projection.locator('circle[fill="#006bff"]').count(),current.raw.length);
+      assert.equal(await projection.locator('circle[fill=none]').count(),
+        current.tracks.flatMap(t=>t.clusters).length);
+      assert.equal(await projection.locator('g line').count(),current.tracks.length);
+      assert(await page.locator('#event-d'+axis).isVisible());
+    }
+    await page.click('#event-xy');
+    assert(await page.locator('#event-z').isHidden());
+    await page.click('#event-xz');
+    assert(await page.locator('#event-y').isHidden());
+    await page.click('#event-both');
+    assert.equal(await page.locator('#events .event-details table').count(),current.tracks.length);
     assert(await page.isHidden('#refresh'));
     await page.mouse.move(0,0);
     await page.screenshot({path:screenshot,fullPage:true});

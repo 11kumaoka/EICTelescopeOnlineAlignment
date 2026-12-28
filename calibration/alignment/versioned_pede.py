@@ -191,6 +191,10 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
                                              or metadata["parent_version"] != version):
         raise ValueError("MOSAIX binary or parent changed since sealing")
     identity = metadata.get("identity", {})
+    if mosaix and identity.get("max_outliers"):
+        from calibration.alignment.mosaix import check_measurement_layers
+        for block, event in zip(records(binary), events, strict=True):
+            check_measurement_layers(event, block, mapping)
     free = mosaix and identity.get("fixed_layers") == []
     projection = None
     options = {}

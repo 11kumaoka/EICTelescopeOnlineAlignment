@@ -1,4 +1,6 @@
 #include "TrackCandidateFinder.h"
+#include "MosaixRecovery.h"
+#include "../algorithms/tracking/MosaixCkfDiagnostics.h"
 #include <algorithm>
 #include <iostream>
 #include <stdexcept>
@@ -135,6 +137,64 @@ int main() {
     check(reversed.size()==2 && reversed[0].hitIds==r[0].hitIds && reversed[1].hitIds==r[1].hitIds,
           "time ordering independent of collection order");
     pass("overlapping windows and two distinct peaks");
+  }
+  {
+    using Recovery = eicrecon::telescope::MosaixRecovery;
+    check(!Recovery::parse("").extraSeeds && !Recovery::parse("0").backward, "default baseline");
+    check(Recovery::parse("1").extraSeeds && Recovery::parse("1").backward, "full recovery");
+    check(Recovery::parse("seeds").extraSeeds && !Recovery::parse("seeds").backward, "seed trial");
+    check(!Recovery::parse("backward").extraSeeds && Recovery::parse("backward").backward, "reverse trial");
+    bool invalid = false;
+    try { Recovery::parse("yes"); } catch (const std::invalid_argument&) { invalid = true; }
+    check(invalid, "reject unknown trial");
+    pass("Run 93 ablation controls");
+  }
+  {
+    // Measured TF 10339 / Event 0, positions rounded to 1 µm. The reverse
+    // first hop prefers #16. Keeping #17 as well restores the six-hit line.
+    const double x[] = {250.,280.470,316.435,375.282,413.671,450.};
+    std::vector<Hit> points;
+    auto add=[&](size_t l,double y,double z,int w) {
+      points.push_back({points.size(),l,x[l],y,z,w*50000.,(w+1)*50000.});
+    };
+    add(0,-.299,2.634,4); add(0,-4.840,-3.383,5); add(0,-6.596,-7.189,5);
+    add(0,-7.052,-2.780,5); add(0,9.815,-1.656,6); add(0,.595,-3.809,6);
+    add(0,-3.837,-2.156,6); add(1,-2.895,-4.329,4); add(1,2.130,-3.291,5);
+    add(1,2.062,-3.207,5); add(1,2.054,-3.263,5); add(2,-2.405,-1.711,5);
+    add(2,3.942,-2.690,5); add(2,3.783,-2.606,5); add(3,6.620,-1.562,5);
+    add(3,6.854,-1.742,5); add(4,8.753,-1.140,5); add(4,8.481,-.869,5);
+    add(5,9.632,-5.650,4); add(5,10.544,-.554,6); add(5,10.225,-.221,6);
+    const std::vector<size_t> expected{5,10,13,14,17,20};
+    check(Finder::seedPaths(points,cfg,false).empty(), "Run 93 baseline");
+    auto paths = Finder::seedPaths(points,cfg,true);
+    check(std::count(paths.begin(),paths.end(),expected)==1, "missing alternative seed");
+    for (const auto& path:paths) check(path.size()==6,"only add six-layer seeds");
+    std::reverse(points.begin(),points.end());
+    check(Finder::seedPaths(points,cfg,true)==paths, "recovery permutation");
+    for (size_t l=0;l<6;++l) points.push_back(hit(100+l,l,40.));
+    const auto base=Finder::seedPaths(points,cfg,false);
+    const auto extended=Finder::seedPaths(points,cfg,true);
+    check(!base.empty() && extended.size()>base.size() &&
+          std::equal(base.begin(),base.end(),extended.begin()), "preserve original seed order");
+    pass("TF 10339 additive second-choice recovery");
+  }
+  {
+    using namespace eicrecon::telescope;
+    const double v = .997;
+    const double length = mosaixDownstreamPath(249.,450.,v);
+    check(std::abs(249.+length*v-451.)<1.e-9,"reverse start plane");
+    bool invalid = false;
+    try { mosaixDownstreamPath(249.,450.,-v); }
+    catch (const std::runtime_error&) { invalid=true; }
+    check(invalid,"reverse propagation must keep momentum +X");
+    MosaixPassMatches matches;
+    check(!matches.duplicate({3,2,1,0},{5,4},false), "first forward");
+    check(!matches.duplicate({3,2,1,0},{5,4},false), "retain baseline forward alternatives");
+    check(matches.duplicate({0,1,2,3},{4,5},true), "reverse exact duplicate");
+    check(matches.duplicate({2,3,4,5},{0,1},true), "complementary 4+2 duplicate");
+    check(!matches.duplicate({1,2,3,4,5},{0},true), "allow stronger reverse candidate");
+    check(!matches.duplicate({1,6,7,9},{},true), "allow distinct reverse candidate");
+    pass("reverse endpoint and direction-independent duplicate handling");
   }
   std::cout<<"MOSAIX_TRACK_CANDIDATE_TEST_OK "<<passed<<'\n';
 }

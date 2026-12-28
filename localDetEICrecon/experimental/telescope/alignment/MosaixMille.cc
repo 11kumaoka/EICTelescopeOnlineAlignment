@@ -10,7 +10,7 @@
 #include "../splitting/MosaixCandidatePaths.h"
 #include <chrono>
 #include <optional>
-#include "NativeMilleModel.h"
+#include "MosaixFitReference.h"
 #include "MosaixCellID.h"
 
 #include <ActsExamples/EventData/IndexSourceLink.hpp>
@@ -185,30 +185,38 @@ class MosaixMilleProcessor final : public JEventProcessor {
     const auto converter = algorithms::GeoSvc::instance().cellIDPositionConverter();
     // Use the first active layer as the common local reference, independent of trajectory storage order.
     std::map<int, ActsExamples::ConstTrackStateProxy> states;
-    for (const auto state : track.trackStatesReversed()) {
-      if (!state.typeFlags().isMeasurement()) continue;
-      const auto link = state.getUncalibratedSourceLink().template get<ActsExamples::IndexSourceLink>();
+    std::vector<int> excluded;
+    unsigned requiredMask = 0;
+    for (int layer : activeLayers) requiredMask |= 1u << layer;
+    const auto maxOutliers = identity.value("max_outliers", 0u);
+    // Check the copied trajectory independently against the same immutable policy.
+    const auto decision = alignmentDecision(track, [&](const ActsExamples::ConstTrackStateProxy& state)
+        -> std::optional<unsigned> {
+      if (!state.hasUncalibratedSourceLink() || !state.hasReferenceSurface()) return std::nullopt;
+      const auto link = state.getUncalibratedSourceLink().get<ActsExamples::IndexSourceLink>();
       const auto measurement = measurements.at(link.index());
+      if (measurement.getHits().size() != 1) return std::nullopt;
       const auto cell = measurement.getHits()[0].getCellID();
       const auto* volume = converter->findContext(cell);
       if (!volume) throw std::runtime_error("Missing MOSAIX volume");
       const auto& sensor = sensors.at(volume->identifier);
       if (sensor.surface != &state.referenceSurface() ||
           link.geometryId() != sensor.surface->geometryId() ||
-          measurement.getSurface() != link.geometryId().value() ||
-          !states.emplace(sensor.layer, state).second)
+          measurement.getSurface() != link.geometryId().value())
         throw std::runtime_error("Inconsistent MOSAIX track, measurement or surface");
-    }
-    if (states.size() < identity.value("min_layers", activeLayers.size()) || track.nOutliers() != 0 ||
-        (identity.value("require_endpoints", false) && (!states.count(0) || !states.count(5))) ||
-        !std::all_of(states.begin(), states.end(), [&](const auto& entry) {
-          return std::find(activeLayers.begin(), activeLayers.end(), entry.first) != activeLayers.end();
-        }))
+      if (state.typeFlags().isOutlier()) excluded.push_back(sensor.layer);
+      else if (!states.emplace(sensor.layer, state).second) return std::nullopt;
+      return sensor.layer;
+    }, requiredMask, identity.value("min_layers", 0u), identity.value("require_endpoints", false), maxOutliers);
+    if (decision != AlignmentDecision::Accepted)
       throw std::runtime_error("Invalid MOSAIX alignment selection / active_layers configuration");
-    // A missing upstream hit changes the local reference, never the fixed geometry.
-    const auto& first = states.begin()->second;
-    Acts::BoundTrackParameters reference(first.referenceSurface().getSharedPtr(), first.smoothed(),
-                                         first.smoothedCovariance(), track.particleHypothesis());
+    if (maxOutliers) {
+      std::vector<int> used;
+      for (const auto& item : states) used.push_back(item.first);
+      report["used_layers"] = used;
+      report["excluded_layers"] = excluded;
+    }
+    const auto reference = mosaixFitReference(track, states, gctx);
     if (diagnostics) report["reference"] = matrix(reference.parameters().head<4>());
     std::vector<Row> rows;
     for (const auto& [layer, state] : states) {
@@ -345,6 +353,7 @@ public:
           case AlignmentDecision::InvalidState: ++state.rejected["invalidState"]; break;
           case AlignmentDecision::DuplicateLayer: ++state.rejected["duplicateLayer"]; break;
           case AlignmentDecision::MissingEndpoint: ++state.rejected["missingEndpoint"]; break;
+          case AlignmentDecision::NonFiniteDerivative: ++state.rejected["nonFiniteDerivative"]; break;
         }
       }
     }
@@ -404,6 +413,10 @@ public:
             {"event_number",entry["event"]},{"track_index",track.index()},{"podio_track_index",index},
             {"version",context->version},{"input_sequence",context->sequence},
             {"record",current.events.size()},{"committed_unix_ns",report["committed_unix_ns"]}});
+        if (identity.value("max_outliers", 0u)) {
+          current.events.back()["used_layers"] = report.at("used_layers");
+          current.events.back()["excluded_layers"] = report.at("excluded_layers");
+        }
         if (current.events.size() == batchSize) seal(context->version, state);
       }
 #endif

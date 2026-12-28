@@ -1,6 +1,6 @@
 """Read back a closed MOSAIX run in a separate ROOT process."""
 from collections import Counter
-from contextlib import closing
+from contextlib import closing, nullcontext
 import hashlib
 import json
 import os
@@ -83,9 +83,28 @@ def monitoring(run, manifest, count, events, tracks, audit):
                     pass
 
 
-def journal_records(folder, audit, size):
+def selected_layers(child, selected):
+    """Reconstruct physical layer membership from the original child hit indices."""
+    def layers(indices, count):
+        hits = child["hits"]
+        require(type(count) is int and count == len(indices) and
+                all(type(i) is int and 0 <= i < len(hits) for i in indices), "Alignment hit indices")
+        values = [hits[i]["layer"] for i in indices]
+        require(all(type(v) is int and 0 <= v < 6 for v in values), "Alignment layer indices")
+        return sorted(values)
+
+    used = layers(selected["hitIndices"], selected["measurements"])
+    excluded = layers(selected["outlierIndices"], selected["outliers"])
+    require(len(used) in (5, 6) and used == sorted(set(used)) and used[0] == 0 and used[-1] == 5
+            and len(excluded) <= 1 and all(layer in range(1, 5) and layer not in used for layer in excluded),
+            "Invalid five-of-six alignment selection")
+    return {"used_layers": used, "excluded_layers": excluded}
+
+
+def journal_records(folder, audit, size, recover=False):
     counters = Counter()
-    with (folder / "events.jsonl").open() as journal, (folder.parent / "tracks.jsonl").open("rb") as fitted:
+    child_file = (folder.parent / "children.jsonl").open("rb") if recover else nullcontext()
+    with child_file as children, (folder / "events.jsonl").open() as journal, (folder.parent / "tracks.jsonl").open("rb") as fitted:
         for line in journal:
             row = json.loads(line)
             audit.check_run(row["run"])
@@ -93,11 +112,17 @@ def journal_records(folder, audit, size):
             audit.child("mille", row["sequence"], row["tf"], row["event"], selected=len(row["tracks"]))
             # Progress-aware journals use resolved PODIO indices, not selection order.
             # Older journals and receipts have neither of these extra fields.
+            if recover:
+                require("resolved_tracks" in row, "Missing recovery journal")
             if "resolved_tracks" in row:
-                pos, = audit.db.execute("SELECT track_pos FROM physics WHERE seq=? AND idx=?",
-                                        (row["sequence"], row["event"])).fetchone()
+                pos, child_pos = audit.db.execute("SELECT track_pos, child_pos FROM physics WHERE seq=? AND idx=?",
+                                                  (row["sequence"], row["event"])).fetchone()
                 fitted.seek(pos)
-                decisions = json.loads(fitted.readline())["alignmentDecisions"]
+                reference = json.loads(fitted.readline())
+                decisions = reference["alignmentDecisions"]
+                if recover and row["tracks"]:
+                    children.seek(child_pos)
+                    child = json.loads(children.readline())
                 require(row["resolved_tracks"] == len(decisions) and
                         [t["podio_track_index"] for t in row["tracks"]] ==
                         [i for i, d in enumerate(decisions) if d == "accepted"], "Mille PODIO track identity")
@@ -111,6 +136,10 @@ def journal_records(folder, audit, size):
                            committed_unix_ns=track["committed_unix_ns"], record=local)
                 if "resolved_tracks" in row:
                     identity["podio_track_index"] = track["podio_track_index"]
+                if recover:
+                    policy = selected_layers(child, reference["resolvedTracks"][track["podio_track_index"]])
+                    require(all(track[k] == v for k, v in policy.items()), "Mille layer identity")
+                    identity.update(policy)
                 yield identity
                 counters[row["version"]] += 1
 
@@ -219,7 +248,9 @@ def alignment(run, manifest, audit, tracks, selected):
     # Worker completion may interleave versions. Compare each ordered journal with
     # its own receipts while keeping at most one batch in memory per active version.
     pending = {}
-    with closing(journal_records(folder, audit, size)) as journal:
+    recover = config["alignment"].get("max_outliers", 0)
+    recovered = 0
+    with closing(journal_records(folder, audit, size, recover)) as journal:
         for record in journal:
             v = record["version"]
             ordinal, local = divmod(pending.get(v, (0, None))[0], size)
@@ -240,6 +271,8 @@ def alignment(run, manifest, audit, tracks, selected):
                         and receipt["version"] == receipt["parent_version"] == v
                         and receipt["identity"].get("require_endpoints", False)
                         is config["alignment"].get("require_endpoints", False)
+                        and type(receipt["identity"].get("max_outliers", 0)) is int
+                        and receipt["identity"].get("max_outliers", 0) == recover
                         and (receipt["identity"].get("min_layers") == 5)
                         == (config["alignment"].get("min_layers") == 5)
                         and receipt["identity"]["base_geometry_sha256"] == manifest["sha256"]["geometry.xml"]
@@ -249,9 +282,14 @@ def alignment(run, manifest, audit, tracks, selected):
                             [run.name, config["run_number"], snapshots[v], ordinal])
                         and receipt["accepted_tracks"] == len(receipt["events"]) == count
                         and receipt["binary_sha256"] == _digest(binary), f"Mille batch {stem}")
+                if recover:
+                    from calibration.alignment.mosaix import check_measurement_layers, model
+                    mapping = model(receipt["identity"])
                 decoded_count = 0
                 for decoded in records(binary):
                     require(bool(decoded), f"Empty Mille record {stem}")
+                    if recover:
+                        check_measurement_layers(receipt["events"][decoded_count], decoded, mapping)
                     decoded_count += 1
                 require(decoded_count == count, f"Mille binary {stem}")
                 if online:
@@ -266,12 +304,16 @@ def alignment(run, manifest, audit, tracks, selected):
             else:
                 entries = pending[v][1]
             require(record == entries[local], "Mille record in batch")
+            recovered += bool(record.get("excluded_layers"))
             pending[v] = (ordinal*size+local+1, entries)
     require(all(pending.get(v, (0,))[0] == used for v, (_, _, used) in audit.by_version.items()),
             "Missing Mille journal records")
     audit.check_output("mille")
     require(set(folder.glob("*-batch-*")) == expected, "Unexpected Mille batch files")
-    return dict(selected=selected, complete_batches=full, partial_tracks=tail)
+    totals = dict(selected=selected, complete_batches=full, partial_tracks=tail)
+    if recover:
+        totals["selected_with_outlier"] = recovered
+    return totals
 
 
 def verify(run, report, automatic=False):

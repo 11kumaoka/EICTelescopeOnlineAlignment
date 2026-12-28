@@ -26,13 +26,13 @@ struct Track {
 };
 
 void check(const std::vector<Track>& tracks, const std::vector<D>& expected, unsigned mask = 0x3f,
-           unsigned minimum = 0, bool requireEndpoints = false) {
+           unsigned minimum = 0, bool requireEndpoints = false, unsigned maxOutliers = 0) {
   std::vector<D> actual;
   for (const auto& track : tracks) {
     actual.push_back(alignmentDecision(track, [](State state) -> std::optional<unsigned> {
       if (state.layer < 0) return std::nullopt;
       return state.layer;
-    }, mask, minimum, requireEndpoints));
+    }, mask, minimum, requireEndpoints, maxOutliers));
   }
   if (actual != expected) throw std::runtime_error("Unexpected MOSAIX selection");
 }
@@ -65,8 +65,29 @@ int main() {
     check({partial}, {D::MeasurementCount});
     check({partial}, {missing == 0 || missing == 5 ? D::MissingEndpoint : D::Accepted}, 63, 5, true);
     check({partial}, {D::Accepted}, 63, 5);
+    auto recovered = partial;
+    recovered.states.push_back({missing, true, false});
+    recovered.outliers = 1;
+    check({recovered}, {D::Outlier}, 63, 5, true);
+    check({recovered}, {D::Outlier}, 63, 5, false, 1);
+    check({recovered}, {D::Outlier}, 63, 0, true, 1);
+    check({recovered}, {D::Outlier}, 31, 5, true, 1);
+    check({recovered}, {missing == 0 || missing == 5 ? D::MissingEndpoint : D::Accepted}, 63, 5, true, 1);
+    recovered.states.back().layer = recovered.states.front().layer;
+    check({recovered}, {D::DuplicateLayer}, 63, 5, true, 1);
+    recovered.states.back().layer = -1;
+    check({recovered}, {D::InvalidState}, 63, 5, true, 1);
+    recovered.states.pop_back();
+    check({recovered}, {D::InvalidState}, 63, 5, true, 1);
   }
   const Track four{{{0}, {1}, {2}, {3}}, 4};
+  auto fourTwo = four;
+  fourTwo.outliers = 2;
+  fourTwo.states.push_back({4, true, false});
+  fourTwo.states.push_back({5, true, false});
+  check({full, four, fourTwo, duplicateFive, flagged, reported, broken},
+        {D::Accepted, D::MeasurementCount, D::Outlier, D::DuplicateLayer, D::InvalidState, D::Outlier,
+         D::InvalidState}, 63, 5, true, 1);
   check({full, four, duplicateFive, flagged},
         {D::Accepted, D::MeasurementCount, D::DuplicateLayer, D::Outlier}, 63, 5);
   check({full, four, duplicateFive, flagged, reported, broken},

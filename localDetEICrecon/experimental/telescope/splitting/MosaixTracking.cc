@@ -23,6 +23,7 @@ NLOHMANN_JSON_SERIALIZE_ENUM(AlignmentDecision, {
     {AlignmentDecision::MissingEndpoint, "missingEndpoint"},
     {AlignmentDecision::Outlier, "outlier"},
     {AlignmentDecision::InvalidState, "invalidState"},
+    {AlignmentDecision::NonFiniteDerivative, "nonFiniteDerivative"},
 })
 }
 
@@ -42,10 +43,30 @@ class MosaixTrackAudit final : public JEventProcessor {
         std::make_shared<Acts::ConstVectorMultiTrajectory>(*states));
     auto records = nlohmann::json::array();
     const Acts::ProxyAccessorBase<unsigned int, true> seedNumber("seed");
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+    const Acts::ProxyAccessorBase<unsigned int, true> backwardFlag("mosaixBackward");
+#endif
     for (const auto track : container) {
       auto indices = nlohmann::json::array();
+      auto measurementChi2 = nlohmann::json::array();
+      auto outlierIndices = nlohmann::json::array();
+      auto outlierChi2 = nlohmann::json::array();
       auto residuals = nlohmann::json::array();
       for (const auto state : track.trackStatesReversed()) {
+        if (state.typeFlags().isOutlier()) {
+          if (state.hasUncalibratedSourceLink()) {
+            const auto link = state.getUncalibratedSourceLink().get<ActsExamples::IndexSourceLink>();
+            const auto m = measurements->at(link.index());
+            if (m.getHits().size() != 1)
+              throw std::runtime_error("Ambiguous MOSAIX outlier measurement");
+            const auto id = m.getHits()[0].getObjectID();
+            if (id.index < 0 || hits->at(id.index).getObjectID() != id)
+              throw std::runtime_error("Invalid MOSAIX outlier hit");
+            outlierIndices.push_back(id.index);
+            outlierChi2.push_back(state.chi2());
+          }
+          continue;
+        }
         if (!state.typeFlags().isMeasurement()) continue;
         if (!state.hasSmoothed() || !state.hasUncalibratedSourceLink() || state.calibratedSize() != 2)
           throw std::runtime_error("Incomplete MOSAIX ACTS measurement state");
@@ -57,6 +78,7 @@ class MosaixTrackAudit final : public JEventProcessor {
         if (id.index < 0 || hits->at(id.index).getObjectID() != id)
           throw std::runtime_error("Invalid MOSAIX track hit");
         indices.push_back(id.index);
+        measurementChi2.push_back(state.chi2());
         // Biased local residual: the smoothed fit includes this measurement.
         const Acts::Vector2 residual = state.calibrated<2>() -
             state.projectorSubspaceHelper<2>().projector() * state.smoothed();
@@ -70,13 +92,18 @@ class MosaixTrackAudit final : public JEventProcessor {
       const auto p = track.parameters();
       records.push_back({{"measurements", track.nMeasurements()}, {"seed", seedNumber(track)},
                          {"hitIndices", indices}, {"ndf", track.nDoF()},
+                         {"measurementChi2", measurementChi2},
                          {"positionMM", {position.x(), position.y(), position.z()}},
                          {"momentumGeV", {v.x(), v.y(), v.z()}},
                          {"outliers", track.nOutliers()}, {"chi2", track.chi2()},
+                         {"outlierIndices", outlierIndices}, {"outlierChi2", outlierChi2},
                          {"boundParameters", {p[Acts::eBoundLoc0], p[Acts::eBoundLoc1],
                                               p[Acts::eBoundPhi], p[Acts::eBoundTheta],
                                               p[Acts::eBoundQOverP], p[Acts::eBoundTime]}},
                          {"states", std::move(residuals)}});
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+      records.back()["trackingDirection"] = backwardFlag(track) ? "backward" : "forward";
+#endif
     }
     return records;
   }
@@ -114,13 +141,64 @@ public:
       throw std::runtime_error("MOSAIX ACTS measurement conversion lost a hit");
     const auto* decisions = event->GetSingle<eicrecon::telescope::MosaixAlignmentDecisions>(
         "MosaixAlignmentDecisions");
-    const nlohmann::json record = {
+    nlohmann::json record = {
         {"alignmentDecisions", decisions->values},
         {"alignmentTracks", tracks(*event, "MosaixAlignmentActsStates", "MosaixAlignmentActsTracks", geometry)},
         {"tfID", metadata.at("tfID")}, {"eventID", metadata.at("eventID")},
         {"measurements", measurements->size()},
         {"tracks", tracks(*event, "MosaixActsStates", "MosaixActsTracks", geometry)},
         {"resolvedTracks", tracks(*event, "MosaixResolvedActsStates", "MosaixResolvedActsTracks", geometry)}};
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+    const auto* diagnostics = event->GetSingle<eicrecon::telescope::MosaixCkfDiagnostics>(
+        "MosaixCkfDiagnostics");
+    auto attempts = nlohmann::json::array();
+    const auto addSurface = [](nlohmann::json& item, const auto& visit) {
+      item["traversal"] = visit.traversal;
+      if (!visit.surfaceId.empty()) item["surfaceId"] = visit.surfaceId;
+      if (visit.predictedLocalMM) item["predictedLocalMM"] = *visit.predictedLocalMM;
+      if (visit.insideBounds.has_value()) item["insideBounds"] = *visit.insideBounds;
+    };
+    for (const auto& a : diagnostics->attempts) {
+      auto states = nlohmann::json::array();
+      for (const auto& state : a.states) {
+        nlohmann::json item{{"measurement",state.measurement},{"outlier",state.outlier},
+                            {"chi2",state.chi2}};
+        const auto measurement = measurements->at(state.measurement);
+        if (measurement.getHits().size()!=1)
+          throw std::runtime_error("Ambiguous MOSAIX diagnostic measurement");
+        const auto id = measurement.getHits()[0].getObjectID();
+        if (id.index<0 || hits->at(id.index).getObjectID()!=id)
+          throw std::runtime_error("Invalid MOSAIX diagnostic hit");
+        item["cluster"] = id.index;
+        addSurface(item, state);
+        if (state.residualMM) item["residualMM"] = *state.residualMM;
+        if (state.sigmaMM) item["sigmaMM"] = *state.sigmaMM;
+        if (state.innovationCovarianceMM2)
+          item["innovationCovarianceMM2"] = *state.innovationCovarianceMM2;
+        states.push_back(std::move(item));
+      }
+      auto nonSourceStates = nlohmann::json::array();
+      for (const auto& visit : a.nonSourceStates) {
+        nlohmann::json item{{"hole",visit.hole}};
+        addSurface(item, visit);
+        nonSourceStates.push_back(std::move(item));
+      }
+      nlohmann::json branch{{"seed",a.seed},{"direction",a.backward ? "backward" : "forward"},
+                            {"status",a.status},{"measurements",a.measurements},
+                            {"outliers",a.outliers},{"states",std::move(states)},
+                            {"nonSourceStates",std::move(nonSourceStates)}};
+      if (!a.error.empty()) branch["error"] = a.error;
+      attempts.push_back(std::move(branch));
+    }
+    record["trackingDiagnostics"] = {{"seedCount",diagnostics->seedCount},
+                                      {"attempts",std::move(attempts)}};
+#endif
+    for (const auto& failure : decisions->derivativeFailures) {
+      record["derivativeFailures"].push_back({
+          {"resolvedIndex", failure.resolvedIndex}, {"layer", failure.layer},
+          {"matrix", failure.matrix}, {"row", failure.row}, {"column", failure.column},
+          {"kind", failure.kind}});
+    }
     std::lock_guard lock(m_mutex);
     m_output << record.dump() << std::endl;
   }
@@ -136,7 +214,11 @@ extern "C" void InitPlugin(JApplication* app) {
       "MosaixMeasurements", {"MosaixRecHits", "TelescopeAlignment"}, {"MosaixMeasurements"}, app));
   app->Add(new JOmniFactoryGeneratorT<CKFTracking_factory>(
       "MosaixCKF", {"MosaixSeeds", "MosaixMeasurements", "TelescopeAlignment"},
-      {"MosaixActsStates", "MosaixActsTracks"}, {.electronHypothesis=true}, app));
+      {"MosaixActsStates", "MosaixActsTracks",
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+       "MosaixCkfDiagnostics",
+#endif
+      }, {.electronHypothesis=true}, app));
   app->Add(new JOmniFactoryGeneratorT<eicrecon::AmbiguitySolver_factory>(
       "MosaixAmbiguitySolver", {"MosaixActsStates", "MosaixActsTracks"},
       {"MosaixResolvedActsStates", "MosaixResolvedActsTracks"},
@@ -152,7 +234,11 @@ extern "C" void InitPlugin(JApplication* app) {
       }, app));
   app->Add(new JOmniFactoryGeneratorT<eicrecon::telescope::MosaixAlignmentTrackSelection_factory>(
       "MosaixAlignmentTrackSelection",
-      {"MosaixResolvedActsTracks", "MosaixResolvedActsStates", "MosaixMeasurements", "MosaixCandidatePaths"},
+      {"MosaixResolvedActsTracks", "MosaixResolvedActsStates", "MosaixMeasurements", "MosaixCandidatePaths",
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+       "TelescopeAlignment",
+#endif
+      },
       {"MosaixAlignmentActsTracks", "MosaixAlignmentActsStates", "MosaixAlignmentDecisions"}, app));
   std::string auditPath;
   app->SetDefaultParameter("mosaix_tracking_audit:output", auditPath, "Optional ACTS tracking audit JSONL");

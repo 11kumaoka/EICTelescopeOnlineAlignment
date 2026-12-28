@@ -15,6 +15,9 @@
 #include <vector>
 
 #include "../../algorithms/tracking/CKFTracking.h"
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+#include "../../algorithms/tracking/MosaixCkfDiagnostics.h"
+#endif
 #include "../../algorithms/tracking/CKFTrackingConfig.h"
 #include "extensions/jana/JOmniFactory.h"
 #include "services/geometry/acts/ACTSGeo_service.h"
@@ -31,6 +34,10 @@ private:
   PodioInput<edm4eic::Measurement2D> m_measurements_input{this};
   Output<Acts::ConstVectorMultiTrajectory> m_acts_trajectories_output{this};
   Output<Acts::ConstVectorTrackContainer> m_acts_tracks_output{this};
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+  Output<MosaixCkfDiagnostics> m_diagnostics{this};
+  bool m_capture = false;
+#endif
 
   ParameterRef<std::vector<double>> m_etaBins{this, "EtaBins", config().etaBins,
                                               "Eta Bins for ACTS CKF tracking reco"};
@@ -51,6 +58,11 @@ private:
 
 public:
   void Configure() {
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+    const auto manager = GetApplication()->GetJParameterManager();
+    m_capture = manager->Exists("mosaix_tracking_audit:output") &&
+                !manager->GetParameterValue<std::string>("mosaix_tracking_audit:output").empty();
+#endif
     m_algo = std::make_unique<AlgoT>(this->GetPrefix());
     m_algo->level(static_cast<algorithms::LogLevel>(logger()->level()));
     m_algo->applyConfig(config());
@@ -61,11 +73,19 @@ public:
     const AlgoT::Input input{m_seeds_input(), m_measurements_input()};
     const AlgoT::Output output{&m_acts_trajectories_output().emplace_back(),
                               &m_acts_tracks_output().emplace_back()};
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+    auto diagnostics = std::make_unique<MosaixCkfDiagnostics>();
+    diagnostics->capture = m_capture;
+    m_algo->process(input, output, m_alignment().empty() ? nullptr : &m_alignment().front()->geometry,
+                    diagnostics.get());
+    m_diagnostics().push_back(diagnostics.release());
+#else
     if (m_alignment().empty()) {
       m_algo->process(input, output);
     } else {
       m_algo->process(input, output, m_alignment().front()->geometry);
     }
+#endif
   }
 };
 

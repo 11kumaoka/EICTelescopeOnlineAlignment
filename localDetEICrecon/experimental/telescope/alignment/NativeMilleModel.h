@@ -9,10 +9,26 @@
 
 #include <algorithms/tracking/ActsGeometryProvider.h>
 #include <Eigen/Cholesky>
+#include <cmath>
 #include <stdexcept>
 namespace eicrecon::telescope {
 struct NonFiniteDerivative : std::runtime_error {
-  NonFiniteDerivative() : std::runtime_error("Non-finite native measurement derivatives") {}
+  const char* matrix;
+  int row, column;
+  const char* kind;
+  NonFiniteDerivative(const char* name, int r, int c, double value)
+      : std::runtime_error("Non-finite native measurement derivatives"),
+        matrix(name), row(r), column(c),
+        kind(std::isnan(value) ? "NaN" : (value < 0 ? "-Inf" : "+Inf")) {}
+
+  template <class Matrix>
+  static void check(const char* name, const Matrix& values) {
+    if (values.allFinite()) return;
+    for (int r = 0; r < values.rows(); ++r)
+      for (int c = 0; c < values.cols(); ++c)
+        if (!std::isfinite(values(r,c))) throw NonFiniteDerivative(name, r, c, values(r,c));
+    throw std::logic_error("Derivative matrix validity changed during inspection");
+  }
 };
 
 struct NativeEquation {

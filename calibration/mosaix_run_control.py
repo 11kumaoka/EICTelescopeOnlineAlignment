@@ -128,8 +128,13 @@ def _validate(c):
     _integer(c["unfolder"]["min_track_hits"], 3, len(layers))
     _integer(c["unfolder"]["search_window_range"], 0)
     tracking = c["tracking"]
+    recovery = isinstance(tracking, dict) and "recovery" in tracking
+    extra = " recovery" if recovery else ""
+    if recovery and (c["run_number"] != 93 or len(layers) != 6 or
+                     tracking["recovery"] not in ("0", "seeds", "backward", "1")):
+        raise ValueError("Expected an explicit Run 93 tracking mode with six layers")
     if isinstance(tracking, dict) and "layers" in tracking:
-        _fields(tracking, "chi2_cut_off layers")
+        _fields(tracking, "chi2_cut_off layers" + extra)
         selected = tracking["layers"]
         if (not isinstance(selected, list) or len(selected) < 4
                 or any(type(i) is not int or i not in layers for i in selected)
@@ -137,18 +142,21 @@ def _validate(c):
                 or c["unfolder"]["min_track_hits"] > len(selected)):
             raise ValueError("Tracking requires at least four distinct readout layers and enough hits")
     else:
-        _fields(tracking, "chi2_cut_off")
+        _fields(tracking, "chi2_cut_off" + extra)
     cut = c["tracking"]["chi2_cut_off"]
     if type(cut) not in (int, float) or not 0 < cut < math.inf:
         raise ValueError("Expected positive finite CKF cut")
     alignment = c["alignment"]
-    optional = ("min_layers", "require_endpoints", "fit_only", "online", "mode", "fixed_layers")
+    optional = ("min_layers", "require_endpoints", "max_outliers", "fit_only", "online", "mode", "fixed_layers")
     _fields(alignment, "accepted_tracks_per_batch diagnostics" +
             "".join(" " + key for key in optional if isinstance(alignment, dict) and key in alignment))
     if any(type(alignment.get(key, False)) is not bool for key in ("require_endpoints", "fit_only", "online")):
         raise ValueError("Expected boolean alignment switches")
     if alignment.get("require_endpoints") and alignment.get("min_layers") != 5:
         raise ValueError("require_endpoints requires min_layers=5")
+    _integer(alignment.get("max_outliers", 0), 0, 1)
+    if alignment.get("max_outliers") and not alignment.get("require_endpoints"):
+        raise ValueError("max_outliers=1 requires both endpoints")
     if "min_layers" in alignment:
         _integer(alignment["min_layers"], 5, 6)
         if len(tracking.get("layers", layers)) != 6:
@@ -444,6 +452,8 @@ def configure(config_file, *, reprocess_of=None):
                 model["min_layers"] = 5
                 if c["alignment"].get("require_endpoints"):
                     model["require_endpoints"] = True
+                if a.get("max_outliers"):
+                    model["max_outliers"] = 1
             _save(alignment, model)
             manifest["sha256"][alignment.name] = _digest(alignment)
         _save(run / "manifest.json", manifest)
@@ -734,6 +744,8 @@ def _supervise(run, state, manifest, log):
         _save(run / "runtime.json", runtime)
         env = environment(REPO / "build/step1")
         env["LD_PRELOAD"] = str(PROVIDER)
+        # Never inherit the direction/seed scan from a preceding run.
+        env["MOSAIX_RECOVERY_TRACKING"] = manifest["config"]["tracking"].get("recovery", "0")
         if not runtime["eicrecon"] or runtime["eicrecon"] != _read(run / "environment.json")["eicrecon"]:
             raise ValueError("EICrecon executable missing or changed")
         parameters = manifest["parameters"] | runtime["audit_parameters"]
