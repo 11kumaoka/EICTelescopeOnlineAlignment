@@ -383,8 +383,8 @@ uploads or remote resources are enabled.
   **Map range → Fit data** frames each hit map and correlation using the outer
   edges of its occupied bins. **Full sensor** also includes the active tile
   envelope from the run geometry (development geometry for missing or unsupported configurations). Empty plots
-  use the sensor envelope. Each axis has 2% padding at both ends within the
-  stored histogram range. Expanded views use the same zoom. ROOT binning and
+  use the sensor envelope. Each axis adds 10% of its fitted span at each end,
+  limited to the stored histogram range. Expanded views use the same zoom. ROOT binning and
   counts are unchanged.
 - **Correlations** compares layer pairs. The top row compares X and the bottom
   row compares Y. The horizontal axis uses the reference layer specified
@@ -1027,8 +1027,7 @@ Run 欄は ID、番号、起動ごとの UUID の先頭を表示する。更新�
 | --- | --- |
 | Received TF | TelescopeZmqEventSource が親 DATA を復号し Geometry を割り当てて JANA に渡すときに加算する。FIFO 内の未処理メッセージ、EOS、破損入力を除く。 |
 | Processed TF | 子処理が終了した親の MosaixMonitoring でヒストグラム更新まで完了した数。空 TF、子 0 件も含む。 |
-| Beam-hit windows | 処理済みの各 TF で RawHit がある相対 Window 番号の種類数を加算する。 |
-| Coincident windows | 同じ集合のうち 2 層以上のビットが立った Window 数。 |
+| Received and processed TFs per second | Received TF と Processed TF の毎秒の増加率を 2 本の線で表示する。 |
 | Per-layer hit windows | 各 Layer のビットが立った Window 数。非稼働層は N/A。 |
 | Physics event candidates | TimeframeSplitter で親ごとに候補マップ確定直後にそのサイズを 1 回加算する。 |
 | Reconstructed | MosaixMille の選別判定リストの長さ。曖昧性解消後の不採用 Track も含む。Mille 未使用時は trackEnabled の解決済み Track 統計を使う。 |
@@ -1042,6 +1041,11 @@ reconstructOnly では候補は N/A、Mille 未使用時の Alignment と
 versioned Batch 無効時の Remaining も N/A となる。
 
 ### Window と同期
+
+Statistics タブでは層別の Per-layer hit windows を表示する。
+全層の RawHit windows グラフと上部の Beam-hit windows、Coincident windows は表示しない。
+JSONL には引き続き、各 TF で RawHit がある Window 数を `beam`、
+そのうち 2 層以上に RawHit がある Window 数を `coincident` として累積記録する。
 
 MXTF の hit.window は共通の TF 内相対番号。周期トリガー方式では
 各層の初回トリガーからの相対位置を共通原点にそろえ、hit-correlation 方式では

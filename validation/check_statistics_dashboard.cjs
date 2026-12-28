@@ -55,25 +55,29 @@ fs.writeFileSync(active,lines[0]+'\n'+lines[1].slice(0,10));
     await panel.getByText('v1',{exact:true}).waitFor();
     const five = JSON.parse(lines.at(-1)).layers[5] === null;
     assert.deepEqual(await fields.allTextContents(),five ?
-      ['7,200','7,200','5,747','5,621',(492700/5246).toFixed(2)+'%','508','v1'] :
-      ['7,200','7,200','5,820','5,672',
-      (445300/5304).toFixed(2)+'%','843','v1']);
-    assert.equal(await panel.locator('svg').count(),6);
+      ['7,200','7,200',(492700/5246).toFixed(2)+'%','508','v1'] :
+      ['7,200','7,200',(445300/5304).toFixed(2)+'%','843','v1']);
+    assert.deepEqual(await panel.locator('dt').allTextContents(),
+      ['Received TF', 'Processed TF', 'Alignment accepted', 'Remaining tracks', 'Geometry']);
+    assert.deepEqual(await panel.locator('.version-chart > strong').allTextContents(),
+      ['Timeframes', 'Received and processed TFs per second', 'Per-layer hit windows',
+       'Physics event candidates & tracks', 'Geometry changes']);
+    assert.equal(await panel.locator('svg').count(),5);
     assert.match(await panel.textContent(),five ? /Reconstructed 5,246/ : /Reconstructed 5,304/);
     assert.match(await panel.textContent(),five ? /Alignment 4,927/ : /Alignment 4,453/);
     await page.mouse.move(0,0);
     await page.screenshot({path:path.join(output,'statistics.png'),fullPage:true});
-    const layer = panel.locator('.version-chart').nth(3);
+    const layer = panel.locator('.version-chart').filter({hasText:'Per-layer hit windows'});
     await layer.locator('button').first().click();
     if (five) assert.match(await panel.textContent(),/L5 N\/A/);
     assert.equal(await layer.locator('circle').count(),five ? 4 : 5);
     await layer.locator('button').first().click();
     await selector.selectOption({index:1});
-    assert.equal(await fields.nth(2).textContent(),'9,970');
+    assert.equal(await fields.nth(1).textContent(),'1,000');
     assert.match(await panel.textContent(),/L3 N\/A/);
     assert.match(await panel.textContent(),/L5 N\/A/);
     await page.waitForTimeout(1300);
-    assert.equal(await fields.nth(5).textContent(),'N/A');
+    assert.equal(await fields.nth(3).textContent(),'N/A');
     assert.equal(await page.getAttribute('#active','data-snapshot'),String(meta.snapshot_id));
     await page.click('[data-tab=tracks]');
     assert(await panel.isHidden());

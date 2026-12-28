@@ -90,7 +90,7 @@ function mapZoom(hist, spec) {
     }
   }
   return bounds.flatMap(([lo, hi]) => {
-    const margin = (hi - lo) * .02;
+    const margin = (hi - lo) * .10;
     return [lo - margin, hi + margin];
   });
 }
