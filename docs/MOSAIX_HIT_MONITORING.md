@@ -407,6 +407,21 @@ uploads or remote resources are enabled.
   occupancy. No mask is applied automatically. The ranking is stored under
   `hot_channels` in snapshot metadata and as a JSON TObjString in the final
   monitoring ROOT file. Older snapshots omit the table.
+- **Event display** projects child physics events onto global X (beam) and
+  Z (vertical). Blue dots are child raw pixel centres. Each resolved track is
+  drawn as a straight line from its fitted position and momentum. Open circles
+  mark the measured cluster centroids indexed by that track's `hitIndices`.
+  Sensor thickness is exaggerated for visibility. Hover to inspect X, Y, Z.
+  **Latest with track** follows the newest tracked event in the displayed
+  history, falling back to the latest event if none has a track. **Latest event**
+  includes events with no tracks. Previous, Next and the event selector keep a
+  manual selection until it leaves the history. Pause to hold it longer.
+  The view polls `/events.json` only while open, independently of ROOT publication.
+  It joins completed lines in `children.jsonl` and `tracks.jsonl` by TF and event
+  ID under the parent of `--snapshots`. It keeps up to 200 matched events from
+  the last 400 records (at most 8 MiB per journal). It uses `geometry.json`
+  for pixel pitch and `mille/vN.surfaces.json` for the event's tile transforms.
+  Runs without a Mille directory use nominal geometry for version zero.
 - Use the top-right icon on a plot for a larger JSROOT view. Drag to zoom
   and use the context menu for details. The dialog holds the current
   snapshot until closed. Pause polling to inspect plots across tabs.

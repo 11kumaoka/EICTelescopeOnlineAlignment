@@ -12,6 +12,8 @@
 <script defer src="/fits.js"></script>
 <script defer src="/geometry.js"></script>
 <script defer src="/statistics.js"></script>
+<link rel="stylesheet" href="/events.css">
+<script defer src="/events.js"></script>
 <link rel="stylesheet" href="/subtf.css">
 <script defer src="/subtf.js"></script>
 <script defer src="/dashboard.js"></script>
@@ -51,6 +53,7 @@
     <button data-tab="correlations" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M7 16h.5M11 13h.5M14 8h.5M18 6h.5M17 11h.5M10 17h.5"/></svg>Correlations</button>
     <button data-tab="quality" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M8 16V9m5 7V4m5 12v-5"/></svg>Data quality</button>
     <button data-tab="tracks" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 19L21 5M5 13v8m7-13v8m7-13v8"/></svg>Tracks</button>
+    <button data-tab="events" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M5 3v18M12 3v18M19 3v18M2 17L22 7"/></svg>Event display</button>
     <button data-tab="alignment" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M6 7l5 6 4-3 6 6M6 4v6m9-3v6m6 0v6"/></svg>Alignment</button>
     <button data-tab="statistics" aria-pressed="false"><svg viewBox="0 0 24 24"><path d="M3 3v18h18M6 15l5-7 4 4 6-8"/></svg>Statistics</button>
     <span id="timestamp"></span>
@@ -99,6 +102,7 @@
         </tr></thead><tbody></tbody></table>
       </div>
     </section>
+    <section id="events" aria-label="2D event display">Waiting for event data…</section>
     <section id="statistics"></section>
     <section id="fits" hidden></section>
     <section id="geometry" hidden></section>

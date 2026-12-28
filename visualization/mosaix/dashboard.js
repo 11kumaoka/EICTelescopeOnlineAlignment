@@ -870,3 +870,4 @@ refresh();
 startFits();
 startGeometry();
 startStatistics();
+startEvents();

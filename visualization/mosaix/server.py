@@ -24,11 +24,14 @@ from visualization.mosaix.subtf_monitor import WindowMonitor
 from visualization.mosaix.fit_monitor import monitor
 from visualization.mosaix.geometry_monitor import geometry_monitor
 from visualization.mosaix.statistics_monitor import statistics_monitor
+from visualization.mosaix.event_monitor import event_monitor
 
 HERE = Path(__file__).resolve().parent
 BUNDLE = HERE.parents[1] / "external/jsroot-7.10.1/jsroot.js"
 SHA256 = "9b249e68171cea7018377f195670ddf559aeb45144e1df190e7059d5e167dda8"
 ASSETS = {
+    "/events.js": (HERE / "events.js", "text/javascript"),
+    "/events.css": (HERE / "events.css", "text/css"),
     "/subtf.js": (HERE / "subtf.js", "text/javascript"),
     "/subtf.css": (HERE / "subtf.css", "text/css"),
     "/": (HERE / "index.html", "text/html; charset=utf-8"),
@@ -188,9 +191,11 @@ class Handler(BaseHTTPRequestHandler):
             if body:
                 self.wfile.write(payload)
             return
-        if route in ("/subtf.json", "/fits.json", "/geometry.json", "/statistics.json"):
+        if route in ("/events.json", "/subtf.json", "/fits.json", "/geometry.json", "/statistics.json"):
             try:
-                if route == "/subtf.json":
+                if route == "/events.json":
+                    data = event_monitor(self.directory.parent)
+                elif route == "/subtf.json":
                     data = self.windows.snapshot() if self.windows else None
                 elif route == "/statistics.json":
                     data = statistics_monitor([self.directory, *(p / "snapshots" for p in self.runs)])
@@ -198,7 +203,7 @@ class Handler(BaseHTTPRequestHandler):
                     project = monitor if route == "/fits.json" else geometry_monitor
                     data = project(self.runs)
                 payload = json.dumps(data, allow_nan=False).encode()
-            except (OSError, ValueError, KeyError, TypeError, OverflowError):
+            except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError):
                 return self.send_error(503, "Monitoring metadata unavailable or inconsistent")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")

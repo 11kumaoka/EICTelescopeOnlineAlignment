@@ -246,11 +246,12 @@ function versionChart(title, lines, last, inspect, {counts, batchSize, rollback,
 }
 
 // Worker results and applied geometry can each change after the last ROOT snapshot.
-function pollAlignment(url, panel, label, render, view = 'alignment') {
+function pollAlignment(url, panel, label, render, view = 'alignment', loadOnPause = false) {
   let last, timer, updating = false;
   async function poll() {
     clearTimeout(timer);
-    if (paused || plots.dataset.view !== view || updating) return;
+    if (plots.dataset.view !== view || updating) return;
+    if (paused && !(loadOnPause && last === undefined)) return;
     updating = true;
     try {
       const response = await fetch(url, {cache:'no-store'});
