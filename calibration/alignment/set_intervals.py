@@ -1,11 +1,24 @@
 """Join the acquisition journals without ever splitting a parent timeframe."""
 from contextlib import ExitStack
+from decimal import Decimal
 import hashlib
 import json
 from pathlib import Path
 import time
 
-from calibration.alignment.measured_online import set_windows
+
+def set_windows(seconds, integration_window_ps=50_000_000):
+    """Use the acquisition clock, not replay wall time, for the optional limit."""
+    if (type(integration_window_ps) is not int
+            or not 0 < integration_window_ps <= (2**64 - 1) // (2**32 - 1)):
+        raise ValueError("Invalid MXTF integration window in ps")
+    if type(seconds) not in (int, float) or not 0 < seconds < float("inf"):
+        raise ValueError("Expected a positive acquisition interval in seconds")
+    numerator, denominator = Decimal(str(seconds)).as_integer_ratio()
+    windows, remainder = divmod(numerator * 10**12, denominator * integration_window_ps)
+    if remainder or windows >= 2**64:
+        raise ValueError(f"Set duration must be a whole number of {integration_window_ps} ps windows")
+    return windows
 
 
 def read(path):
@@ -109,7 +122,8 @@ def intervals(run, tracks=100, seconds=None, *, finished=lambda: True):
     run = Path(run)
     manifest = read(run/"manifest.json")
     _require(type(tracks) is int and tracks > 0, "Invalid track limit")
-    windows = None if seconds is None else set_windows(seconds)
+    width = manifest["config"].get("integration_window_ps", 50_000_000)
+    windows = None if seconds is None else set_windows(seconds, width)
     row = None
     serial = 0
     for tf, tick, count, start, raw in _parents(run, manifest, finished):

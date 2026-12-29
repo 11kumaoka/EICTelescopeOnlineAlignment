@@ -27,6 +27,19 @@ if [[ -f $repo/.git ]]; then
   common=$(git -C "$repo" rev-parse --path-format=absolute --git-common-dir)
   docker_args+=(--mount "type=bind,source=$common,target=$common,readonly")
 fi
+# The MOSAIX launcher passes one read-only mount per input, or loopback-only live ports.
+index=0
+while [[ $1 == --mxcr-input || $1 == --mxcr-port ]]; do
+  if [[ $1 == --mxcr-input ]]; then
+    [[ $2 == /* && -f "$2" && $2 != *,* ]] || exit 2
+    docker_args+=(--mount "type=bind,source=$2,target=/mxcr/$index.mxcr,readonly")
+    index=$((index + 1))
+  else
+    [[ $2 =~ ^[0-9]{1,5}$ ]] || exit 2
+    docker_args+=(--publish "127.0.0.1:$2:$2")
+  fi
+  shift 2
+done
 exec docker "${docker_args[@]}" \
   -v "$repo:/work" -w /work/result/.environment "$image_ref" \
   bash -lc 'cd /work; exec "$@"' testbench "$@"

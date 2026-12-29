@@ -156,6 +156,37 @@ class SetReplayTest(unittest.TestCase):
         self.assertEqual(meta['geometryHash'], sr.geometry_hash(self.config))
         self.assertEqual((meta['initialCalibrationID'], meta['appliedCalibrationID']), ('from-5', 'cal-7'))
 
+    def test_six_measurements_and_custom_acquisition_parameters(self):
+        acquisition = dict(
+            integration_window_ps=25_000_000, clustering=False, max_raw_hits_per_tf=0,
+            tracking=dict(beam_q_over_p=.25, recovery='seeds'), alignment=dict(min_layers=6),
+            unfolder=dict(search_time_ns=1200, min_track_hits=4, search_window_range=2,
+                          event_identification='time', max_initial_slope=.2, max_residual=5.,
+                          recovery_min_layers=3, min_coincident_layers=4))
+        final = self.root/'custom'
+        stats = dict(events=1, resolved=1, tracks=1, accepted_digest='example')
+        with (patch.object(sr, 'reconstruct') as reconstruct, patch.object(sr, '_statistics', return_value=stats),
+              patch.object(sr.subprocess, 'run')):
+            sr.replay(final, self.source, self.config, self.mask, **self.kwargs, final=True,
+                      calibration_id='cal-7', acquisition=acquisition, seed_mm=2.5, preferred_mm=.75)
+        kwargs = reconstruct.call_args.kwargs
+        self.assertEqual((kwargs['recovery'], kwargs['integration_window_ps']), ('seeds', 25_000_000))
+        self.assertTrue(kwargs['enhanced_tracking'])
+        options = kwargs['extra']
+        self.assertIn('-PMosaixTimeframeSelection:max_raw_hits_per_tf=0', options)
+        self.assertIn('-PMosaixSplitting:MosaixSeeds:beamQOverP=0.25', options)
+        self.assertIn('-PMosaixSplitting:MosaixHitReconstruction:enableClustering=0', options)
+        self.assertIn('-PMosaixSplitting:MosaixHitReconstruction:timeResolution=25000.0', options)
+        for key, value in dict(acquisition['unfolder'], max_residual=2.5, preferred_seed_residual_mm=.75,
+                               timeResolution_MOSAIX=25000.).items():
+            self.assertIn(f'-PMosaixTimeframeSplitter:{key}={value}', options)
+        self.assertNotIn('-PMosaixTimeframeSplitter:max_residual=5.0', options)
+        self.assertEqual(acquisition['unfolder']['max_residual'], 5.)
+        alignment = json.loads((final/'alignment.json').read_text())
+        self.assertFalse({'min_layers', 'max_outliers', 'require_endpoints'} & alignment.keys())
+        meta = json.loads((final/'provenance.json').read_text())
+        self.assertEqual((meta['shortSeeds'], meta['tileRetry'], meta['integrationWindowPs']), (True, False, 25_000_000))
+
     def test_residual_projection_uses_corrected_tile_and_layer(self):
         self.config['flip_layers_x'] = [3]
         delta = [[0.] * 6 for _ in range(6)]
@@ -219,7 +250,7 @@ class SetReplayTest(unittest.TestCase):
             endpoint = launch.call_args.args[0][-1].removeprefix('mosaix-mxtf-ack:')
             path.write_text(json.dumps(dict(schema='telescope-zmq-source-ready-v1', protocol='ack-v3',
                                            payload_encoding='mxtf-flatbuffers', flatbuffer_identifier='MXTF',
-                                           advertised_endpoint=endpoint, run_number=93, integration_window_ps=50_000_000)))
+                                           advertised_endpoint=endpoint, run_number=93, integration_window_ps=25_000_000)))
             (self.root/'eos.json').write_text(json.dumps(dict(data_messages_emitted=2, eos_sequence=2)))
 
         with (patch.object(mosaix, 'environment', return_value={}),
@@ -228,12 +259,14 @@ class SetReplayTest(unittest.TestCase):
               patch.object(mosaix.subprocess, 'run')):
             launch.return_value.__enter__.return_value.wait.return_value = 0
             mosaix.reconstruct(self.root, self.root/'provider', self.root, self.source, 2, 10_000.,
-                               mxtf=True, run_number=93, run_id='run-93-test', write_podio=False, recovery='1')
+                               mxtf=True, run_number=93, run_id='run-93-test', write_podio=False, recovery='1',
+                               integration_window_ps=25_000_000)
         command = launch.call_args.args[0]
         self.assertEqual(launch.call_args.kwargs['env']['MOSAIX_RECOVERY_TRACKING'], '1')
         self.assertIn('-PMosaixTracking:MosaixCKF:Chi2CutOff=10000.0', command)
         self.assertIn('-Ptelescope_zmq_source:run_id=run-93-test', command)
         self.assertIn('-Ptelescope_zmq_source:alignment_first_sequence=2', command)
+        self.assertIn('-Ptelescope_zmq_source:integration_window_ps=25000000', command)
         self.assertFalse(any('podio' in arg or 'mailbox' in arg for arg in command))
 
     def test_variant_does_not_leak_into_final_replay(self):

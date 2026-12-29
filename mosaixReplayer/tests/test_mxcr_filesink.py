@@ -14,6 +14,48 @@ from mosaixReplayer.tests.test_mxcr import GOLDEN
 
 
 class FileSinkAdapterTests(unittest.TestCase):
+    def test_independent_sources_wait_for_clean_builder_receipt(self):
+        with TemporaryDirectory() as tmp, zmq.Context() as ctx, ThreadPoolExecutor() as pool:
+            root = Path(tmp)
+            summary = root / 'summary.json'
+            config = root / 'sources.json'
+            rows, peers = [], []
+            for layer in (0, 2):
+                peer = ctx.socket(zmq.PULL)
+                peer.rcvtimeo = 5000
+                port = peer.bind_to_random_port('tcp://127.0.0.1')
+                path = root / f'{layer}.mxcr'
+                path.write_bytes(header({'source': {'chip_name': 'example'}}) + GOLDEN * (1 + layer))
+                peers.append(peer)
+                rows.append(dict(layer=layer, chip='example', file=path.name, method='connect',
+                                 endpoint=f'tcp://127.0.0.1:{port}'))
+            config.write_text(json.dumps({'sources': rows}))
+
+            def replay(end=True):
+                return send(config, 37, 5000, 2, False, end_marker=end, builder_summary=summary)
+
+            try:
+                with self.assertRaisesRegex(ValueError, 'end markers'):
+                    replay(False)
+                for clean in (False, True):
+                    job = pool.submit(replay)
+                    for peer, row in zip(peers, rows):
+                        data = b''.join(iter(peer.recv, b''))
+                        self.assertEqual(data, (root / row['file']).read_bytes())
+                    self.assertFalse(job.done())
+                    summary.write_text(json.dumps({'clean_input': clean}))
+                    if clean:
+                        self.assertEqual(job.result()['completion'], 'builder_clean_input')
+                    else:
+                        with self.assertRaisesRegex(ValueError, 'incomplete MXCR'):
+                            job.result()
+                        summary.unlink()
+                with self.assertRaisesRegex(ValueError, 'fresh builder'):
+                    replay()
+            finally:
+                for peer in peers:
+                    peer.close()
+
     def test_source_fanout_and_envelope_restore(self):
         data = header({'source': {'chip_name': 'example'}}) + GOLDEN
         with TemporaryDirectory() as tmp, zmq.Context() as ctx, ThreadPoolExecutor(max_workers=6) as pool:

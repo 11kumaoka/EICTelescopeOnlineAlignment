@@ -281,7 +281,8 @@ def _verify_root(directory):
 
 def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, first_tf, count,
            iteration, calibration_id='', initial_id='', status='TRIAL', final=False, seed_mm=5.,
-           preferred_mm=1., cut=15., workers=1, build=None, provider=None, tracking_variant=None):
+           preferred_mm=1., cut=15., workers=1, build=None, provider=None, tracking_variant=None,
+           acquisition=None):
     """One set, one local snapshot (version 0), no mailbox or live geometry changes.
 
     The caller owns a fresh scratch directory and retains only the verified
@@ -304,25 +305,39 @@ def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, fir
     model = _corrected(geometry)
     model.compact(acts_metadata=True).write(
         directory / 'reconstruction.xml', encoding='utf-8', xml_declaration=True)
-    write_json(directory / 'alignment.json', dict(
-        schema='mosaix-layer-rigid-v1', active_layers=list(range(LAYERS)), target_layers=list(range(LAYERS)),
-        fixed_layers=[], min_layers=5, require_endpoints=True, max_outliers=1, mode='xyzrxyz'))
+    # The source manifest owns event and track selection. Older stand-alone
+    # replays have no acquisition config and retain their original defaults.
+    config = acquisition or {}
+    tracking = config.get('tracking', dict(recovery='1'))
+    recovery = tracking.get('recovery', '0')
+    width = config.get('integration_window_ps', 50_000_000)
+    hit_limit = config.get('max_raw_hits_per_tf', 1000 if acquisition is None else 0)
+    clustering = int(config.get('clustering', True))
+    unfolder = dict(config.get('unfolder', dict(event_identification='time', min_track_hits=3,
+                                                search_time_ns=50000, search_window_range=1)))
+    unfolder.update(max_residual=seed_mm, preferred_seed_residual_mm=preferred_mm,
+                    timeResolution_MOSAIX=width / 1000, tracking_layer_mask=63)
+    selection = config.get('alignment', dict(min_layers=5, require_endpoints=True, max_outliers=1))
+    alignment = dict(schema='mosaix-layer-rigid-v1', active_layers=list(range(LAYERS)),
+                     target_layers=list(range(LAYERS)), fixed_layers=[], mode='xyzrxyz')
+    # In the native alignment schema, omitting min_layers means all six.
+    if selection.get('min_layers', LAYERS) == 5:
+        alignment.update({key: selection[key] for key in ('min_layers', 'require_endpoints', 'max_outliers')
+                          if selection.get(key)})
+    write_json(directory / 'alignment.json', alignment)
     options = [
         '-Pmosaix_split_timeframes=1',
-        '-PMosaixSplitting:MosaixHitReconstruction:enableClustering=1',
+        f'-PMosaixSplitting:MosaixHitReconstruction:enableClustering={clustering}',
+        f'-PMosaixSplitting:MosaixHitReconstruction:timeResolution={width / 1000}',
         f'-PMosaixSplitting:MosaixHitReconstruction:pixel_mask_file={mask}',
         f'-PMosaixSplitting:alignmentConfig={directory}/alignment.json',
-        '-PMosaixTimeframeSelection:max_raw_hits_per_tf=1000',
-        '-PMosaixTimeframeSplitter:event_identification=time',
-        f'-PMosaixTimeframeSplitter:max_residual={seed_mm}',
-        f'-PMosaixTimeframeSplitter:preferred_seed_residual_mm={preferred_mm}',
-        '-PMosaixTimeframeSplitter:min_track_hits=3',
-        '-PMosaixTimeframeSplitter:search_time_ns=50000',
-        '-PMosaixTimeframeSplitter:search_window_range=1',
-        '-PMosaixTimeframeSplitter:tracking_layer_mask=63',
+        f'-PMosaixTimeframeSelection:max_raw_hits_per_tf={hit_limit}',
+        *[f'-PMosaixTimeframeSplitter:{k}={v}' for k, v in unfolder.items()],
         '-PMosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask=63',
         '-PMosaixMille:versioned=0',
     ]
+    if 'beam_q_over_p' in tracking:
+        options.append(f"-PMosaixSplitting:MosaixSeeds:beamQOverP={tracking['beam_q_over_p']}")
     if final and tracking_variant is not None:
         raise ValueError('Tracking comparisons cannot publish calibrations')
     if final:
@@ -331,7 +346,8 @@ def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, fir
                     geometryHash=geometry_hash(geometry), alignmentIteration=iteration, alignmentStatus=status,
                     sourceWireSHA256=digest(stream), maskSHA256=digest(mask), ckfChi2Cut=cut,
                     seedRadiusMM=seed_mm, preferredSeedRadiusMM=preferred_mm,
-                    shortSeeds=True, tileRetry=True)
+                    integrationWindowPs=width, recovery=recovery,
+                    shortSeeds=recovery in ('1', 'seeds'), tileRetry=recovery == '1')
         write_json(directory / 'provenance.json', spec)
         options.extend([f'-PMosaixTimeframeSplitter:set_provenance={directory}/provenance.json',
                         f'-PMosaixTimeframeSplitter:parent_audit={directory}/parents.jsonl'])
@@ -339,7 +355,8 @@ def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, fir
         local = Path(temp) / 'wire.jsonl'
         _rebase(Path(stream), local, first_tf, count)
         reconstruct(build, provider, directory, local, count, cut, workers=workers, extra=options,
-                    mxtf=True, run_id=run_id, run_number=run_number, recovery='1',
+                    mxtf=True, run_id=run_id, run_number=run_number, recovery=recovery,
+                    integration_window_ps=width,
                     write_podio=final, child_audit=final or tracking_variant is not None,
                     enhanced_tracking=True if tracking_variant is None else tracking_variant)
     stats = _statistics(directory, count, run_number,

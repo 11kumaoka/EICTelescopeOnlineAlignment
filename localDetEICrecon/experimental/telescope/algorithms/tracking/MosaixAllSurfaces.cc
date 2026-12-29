@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
-// Run 93 only. This translation unit is linked to MosaixTracking, never
+// This translation unit is linked to MosaixTracking, never
 // TelescopeTracking. The geometry provider, source links, field and cuts stay
 // unchanged. The independent probe runs through the same finder before replay.
 #include "MosaixNavigator.h"
@@ -67,21 +67,21 @@ std::shared_ptr<::eicrecon::CKFTracking::CKFTrackingFunction> makeMosaixAllSurfa
   geo->highestTrackingVolume()->visitVolumes([&](const Acts::TrackingVolume* volume) {
     if (!volume->confinedLayers()) {
       if (!volume->confinedVolumes())
-        throw std::runtime_error("Run93 navigator encountered a leaf volume without a layer array");
+        throw std::runtime_error("MOSAIX navigator encountered a leaf volume without a layer array");
       return;
     }
     for (const auto& layer : volume->confinedLayers()->arrayObjects()) {
       if (const auto* grid = layer->surfaceArray(); grid && !grid->surfaces().empty()) {
         if (grid->surfaces().size() != 12)
-          throw std::runtime_error("Run93 navigator expected 12 MOSAIX tiles per active layer");
+          throw std::runtime_error("MOSAIX navigator expected 12 MOSAIX tiles per active layer");
         ++layers;
         for (const auto* s : grid->surfaces()) sensors.insert(s);
       }
     }
   });
   if (layers != 6 || sensors.size() != 72)
-    throw std::runtime_error("Run93 navigator expected six planes with 72 distinct tile surfaces");
-  std::clog << "MOSAIX Run93 CKF: TryAllNavigator, 6 x 12 finite tile surfaces" << std::endl;
+    throw std::runtime_error("MOSAIX navigator expected six planes with 72 distinct tile surfaces");
+  std::clog << "MOSAIX CKF: TryAllNavigator, 6 x 12 finite tile surfaces" << std::endl;
   return makeFinder(std::move(geo), std::move(field), log, {});
 }
 } // namespace eicrecon::telescope

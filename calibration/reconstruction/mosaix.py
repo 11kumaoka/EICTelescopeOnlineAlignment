@@ -25,7 +25,8 @@ def podio_options(directory):
 def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=(), live=None,
                 source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False, mxtf=False,
                 stage_timer=False, child_audit=False, run_number=42, run_id='closure',
-                write_podio=True, recovery=None, enhanced_tracking=None):
+                write_podio=True, recovery=None, enhanced_tracking=None,
+                integration_window_ps=50_000_000):
     ready = directory/'ready.json'
     env = environment(build)
     env['LD_PRELOAD'] = str(provider)
@@ -51,6 +52,7 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
                    f'-PMosaixTracking:MosaixCKF:Chi2CutOff={cut}', *extra, 'mosaix-tf-ack:'+endpoint]
         if mxtf:
             command.insert(-1, f'-Ptelescope_zmq_source:run_number={run_number}')
+            command.insert(-1, f'-Ptelescope_zmq_source:integration_window_ps={integration_window_ps}')
             command[-1] = 'mosaix-mxtf-ack:' + endpoint
         if write_podio:
             command[3] += ',podio'
@@ -79,8 +81,8 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
                 wait_ready(ready, proc)
                 if mxtf:
                     from mosaixReplayer.mxtf import receiver_width
-                    if receiver_width(json.loads(ready.read_text()), endpoint, run_number) != 50_000_000:
-                        raise ValueError('Expected 50 us MXTF windows')
+                    if receiver_width(json.loads(ready.read_text()), endpoint, run_number) != integration_window_ps:
+                        raise ValueError(f'Expected {integration_window_ps} ps MXTF windows')
                 if live:
                     live(proc, sender)
                 elif frames_per_second:

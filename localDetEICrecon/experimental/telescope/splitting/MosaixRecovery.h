@@ -6,7 +6,7 @@
 
 namespace eicrecon::telescope {
 
-// Run 93 ablation controls shared by MosaixSplitting and MosaixTracking.
+// Recovery controls shared by MosaixSplitting and MosaixTracking.
 struct MosaixRecovery {
   bool extraSeeds = false;
   bool backward = false;

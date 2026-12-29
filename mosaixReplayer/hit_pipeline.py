@@ -11,6 +11,7 @@ from .hit_tf import FixedTFBuilder
 from .hit_time import CalibrationConfig
 from .mxcr import MixedStreamDecoder, decode
 from .mxtf import check_width
+from .plane_map import check_chip
 
 
 def incoming(bind, output, endpoints, idle_ms, poll):
@@ -114,6 +115,7 @@ class HitPipeline:
         self.first_rx = self.synced = None
 
     def header(self, i, header):
+        check_chip(i, header, self.rows[i].get('expected_chip'))
         check_width(i, header.clock_hz, header.sync_interval_cycles, self.cfg.window_ps)
         if header.configured_tiles is not None and set(header.configured_tiles) != set(self.builder.tiles[i]):
             raise ValueError(f'Plane {i} GTA mismatch')

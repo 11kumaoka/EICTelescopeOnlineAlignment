@@ -238,7 +238,7 @@ function startEvents() {
         <svg id="event-dz" viewBox="0 0 640 202" role="img"></svg></div>
     </div>
     <div class="event-details"></div>
-    <div class="event-note">★ Run 93 examples stay in the list · Hover for coordinates · Sensor thickness exaggerated · Run distributions in Tracks</div>
+    <div class="event-note">★ Saved example · Hover for coordinates · Sensor thickness exaggerated · Run distributions in Tracks</div>
     </div>`;
   const find = selector => card.querySelector(selector);
   const pick = find('select'), previous = find('#event-back'), next = find('#event-next');

@@ -1,12 +1,14 @@
 """Online alignment by immutable acquisition interval, with independent ACTS replays."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+import errno
 import json
 import math
 import os
 from pathlib import Path
 import shutil
 import threading
+import time
 
 from calibration.alignment import set_fit
 from calibration.alignment.set_intervals import extract, intervals, read
@@ -46,6 +48,18 @@ def _bytes(root):
     return total
 
 
+def _remove_trial(path):
+    """A shared volume may briefly retain a just-deleted Pede subdirectory."""
+    for attempt in range(5):
+        try:
+            shutil.rmtree(path)
+            return
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EBUSY) or attempt == 4:
+                raise
+            time.sleep(.05 * 2**attempt)
+
+
 def best_candidate(history, *, legacy=False):
     """Keep only a remeasured improvement, never the next untested proposal."""
     if not history or not history[0]["tracks"]:
@@ -68,27 +82,49 @@ def _compare(selected, final):
 
 
 class Coordinator:
-    def __init__(self, run, output, *, tracks=100, seconds=None, jobs=2, iterations=12,
-                 search_cut=DEFAULT_SEARCH_CUT, seed_mm=5., policy=None, nominal=None,
+    def __init__(self, run, output, *, tracks=None, seconds=None, jobs=2, iterations=12,
+                 search_cut=None, seed_mm=None, policy=None, nominal=None,
                  build=REPO/"build/step1", debug=False):
         self.run = Path(run).resolve()
         self.root = Path(output).resolve()/"set_alignment"
         manifest = read(self.run/"manifest.json")
         self.rid = manifest["run_id"]
-        self.number = manifest["config"]["run_number"]
+        config = manifest["config"]
+        self.number = config["run_number"]
+        tracking = config.get("tracking", {})
+        layers = list(range(6))
+        if (sorted(config.get("active_layers", layers)) != layers
+                or sorted(tracking.get("layers", layers)) != layers):
+            raise ValueError("Set replay requires all six MOSAIX readout and tracking layers")
+        alignment = config.get("alignment", {})
+        if tracks is None:
+            tracks = alignment.get("accepted_tracks_per_batch", 100)
+        if seconds is None:
+            seconds = alignment.get("max_set_seconds")
+        if search_cut is None:
+            search_cut = tracking.get("chi2_cut_off", DEFAULT_SEARCH_CUT)
+        # Preserve legacy runs without a recorded unfolder. Otherwise use the
+        # same native defaults as acquisition when optional seed widths are absent.
+        unfolder = config.get("unfolder", dict(max_residual=5., preferred_seed_residual_mm=PREFERRED_SEED_MM))
+        if seed_mm is None:
+            seed_mm = unfolder.get("max_residual", 1.)
+        preferred_mm = unfolder.get("preferred_seed_residual_mm", 0.)
+        self.acquisition = config
         self.mask = self.run/"pixel_mask.json"
         for name in ("geometry.json", "pixel_mask.json"):
             if digest(self.run/name) != manifest["sha256"][name]:
                 raise ValueError(f"Source changed: {name}")
         if not (1 <= jobs <= 32 and 1 <= iterations <= 1000 and tracks > 0
-                and MIN_SEARCH_CUT <= search_cut < math.inf and 5. <= seed_mm < math.inf):
+                and 0 < search_cut < math.inf and 0 <= preferred_mm < seed_mm < math.inf):
             raise ValueError("Invalid set, iteration, search radius or CKF limits")
         self.start = read(nominal if nominal else self.run/"geometry.json")
+        if not self.start.get("updates") or (not nominal and config.get("geometry", {}).get("pose") == "nominal"):
+            self.start["updates"] = [{}]
         _positions(self.start)
         self.build = Path(build).resolve()
         self.jobs, self.debug = jobs, debug
         self.settings = dict(tracks=tracks, seconds=seconds, iterations=iterations,
-                             search_cut=search_cut, preferred_mm=PREFERRED_SEED_MM, seed_mm=seed_mm,
+                             search_cut=search_cut, preferred_mm=preferred_mm, seed_mm=seed_mm,
                              policy=set_fit.validate_policy(policy))
         self.lock = threading.RLock()
         self.v0 = "v0-"+set_replay.geometry_hash(self.start)
@@ -171,7 +207,7 @@ class Coordinator:
         try:
             stream = temp/"wire.jsonl"
             extract(self.run, row, stream)
-            common = dict(run_id=self.rid, run_number=self.number, set_id=row["set_id"],
+            common = dict(run_id=self.rid, run_number=self.number, set_id=row["set_id"], acquisition=self.acquisition,
                           first_tf=row["first_tf"], count=row["last_tf"]-row["first_tf"]+1,
                           initial_id=initial_id, seed_mm=self.settings["seed_mm"], build=self.build,
                           cut=self.settings["search_cut"], preferred_mm=self.settings["preferred_mm"])
@@ -215,7 +251,7 @@ class Coordinator:
             self.report()
             ready.rename(self.root/name)
             if not self.debug:
-                shutil.rmtree(temp)
+                _remove_trial(temp)
             with self.lock:
                 if status == "STABLE" and row["last_tf"] > self.latest[0]:
                     self.latest = (row["last_tf"], cid, geometry)
@@ -234,7 +270,7 @@ class Coordinator:
                             with path.open("rb") as log:
                                 log.seek(max(0,path.stat().st_size-16384))
                                 out.write(log.read())
-                shutil.rmtree(temp)
+                _remove_trial(temp)
             self.report(row, status="FAILED", reason=str(error))
             raise
 
@@ -267,7 +303,7 @@ class Coordinator:
             self.report(row, status=phase, history=row["history"]+[step], tracks=stats["tracks"],
                         positions=_positions(geometry), reason=fit["reason"])
             if not self.debug:
-                shutil.rmtree(trial)
+                _remove_trial(trial)
             if fit["status"] == "stable":
                 return geometry, "STABLE", fit["reason"], step, fit
             if fit["status"] == "geometry_converged":
@@ -308,12 +344,12 @@ def main():
     parser.add_argument("--follow", action="store_true")
     parser.add_argument("--first-set", action="store_true")
     parser.add_argument("--debug", action="store_true")
-    parser.add_argument("--tracks", type=int, default=100)
+    parser.add_argument("--tracks", type=int)
     parser.add_argument("--seconds", type=float)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--iterations", type=int, default=12)
-    parser.add_argument("--search-cut", type=float, default=DEFAULT_SEARCH_CUT)
-    parser.add_argument("--seed-mm", type=float, default=5.)
+    parser.add_argument("--search-cut", type=float)
+    parser.add_argument("--seed-mm", type=float)
     parser.add_argument("--policy", type=Path)
     parser.add_argument("--nominal", type=Path)
     opts = vars(parser.parse_args())

@@ -148,8 +148,9 @@ public:
     factory->PreInit("MosaixHitReconstruction",
                      {"MosaixRawHits", "", mosaix::selectionTag, telescope::kMosaixAlignmentAssignment},
                      {"MosaixRecHits", mosaix::clusterTag, mosaix::maskedTag});
-    // MOSAIX extension: the Timeslice generator must register this switch
-    // before JANA checks for unused parameters. Factory Init runs later.
+    // Register both before JANA checks for unused parameters. Factory Init runs later.
+    m_app->SetDefaultParameter(factory->GetPrefix() + ":timeResolution",
+        factory->config().timeResolution, "MOSAIX integration window width in ns");
     m_app->SetDefaultParameter(factory->GetPrefix() + ":enableClustering",
         factory->config().enableClustering,
         "Merge eight-connected pixels in the same MOSAIX sensor and window");

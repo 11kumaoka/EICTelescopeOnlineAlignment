@@ -1,0 +1,7 @@
+{
+  "run": 70,
+  "geometry": "../geometry/mosaix/development.json",
+  "active_layers": [0, 1, 2, 3, 4],
+  "inputs": {"files": "~/Downloads/run{run:06d}/{plane:02d}_run{run:06d}.mxcr"},
+  "sets": false
+}

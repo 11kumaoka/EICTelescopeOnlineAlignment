@@ -37,7 +37,7 @@ def _probe(folder, original, tf, pixels, name, backward=False):
                        '-PMosaixMille:versioned=1'])
     rows = [json.loads(line) for line in (dest/'tracks.jsonl').read_text().splitlines()]
     tracks = [t for r in rows for t in r['resolvedTracks']]
-    if 'MOSAIX Run93 CKF: TryAllNavigator' not in (dest/'eicrecon.log').read_text(errors='replace'):
+    if 'CKF: TryAllNavigator' not in (dest/'eicrecon.log').read_text(errors='replace'):
         raise RuntimeError(f'Cannot confirm the test navigator. Inspect {dest}')
     recovered = (len(rows) == 1 and rows[0]['measurements'] == 6 and len(tracks) == 1
                  and tracks[0]['measurements'] == 6 and tracks[0]['outliers'] == 0

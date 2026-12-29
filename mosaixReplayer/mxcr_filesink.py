@@ -12,7 +12,7 @@ import signal
 import struct
 import subprocess
 import sys
-from threading import Barrier
+from threading import Barrier, BrokenBarrierError
 import time
 
 from research_common import digest
@@ -283,14 +283,14 @@ def send(config, chunk_size, timeout_ms, hwm, data_only, speed=1., *, end_marker
     if not 1 <= chunk_size <= MAX_CHUNK or timeout_ms <= 0 or hwm <= 0 or not 0 < speed < math.inf:
         raise ValueError('Invalid chunk size, timeout or HWM')
     rows = load_sources(config)
-    if builder_summary is not None and not trigger_synchronized:
-        raise ValueError('Builder summary requires trigger-synchronized replay')
     if trigger_synchronized and (data_only or speed != 1. or any('index' in row for row in rows)):
         raise ValueError('Trigger-synchronized replay requires mixed MXCR without schedule or speed override')
     expected = [inspect_source(row, data_only) for row in rows]
     if trigger_synchronized:
         return send_trigger_synchronized(rows, expected, chunk_size, timeout_ms, hwm,
                                          end_marker=end_marker, builder_summary=builder_summary)
+    if builder_summary is not None and (not end_marker or builder_summary.exists()):
+        raise ValueError('Expected end markers and a fresh builder summary path')
     for row, wanted in zip(rows, expected):
         if 'index' in row:
             if row.get('sha256') != wanted['sha256']:
@@ -298,6 +298,10 @@ def send(config, chunk_size, timeout_ms, hwm, data_only, speed=1., *, end_marker
             for _ in scheduled_ranges(row, wanted['bytes']):
                 pass
     barrier = Barrier(len(rows), timeout=timeout_ms / 1000)
+    # Keep every socket open. Start the receipt timeout only after the slowest
+    # independent source has finished its schedule and enqueued its end marker.
+    finish = (Barrier(len(rows), action=lambda: _wait_for_builder(builder_summary, timeout_ms))
+              if builder_summary is not None else None)
     origin = []
     context = zmq.Context()
 
@@ -334,10 +338,19 @@ def send(config, chunk_size, timeout_ms, hwm, data_only, speed=1., *, end_marker
                     raise ValueError(f"Layer {row['layer']}: input changed during replay")
                 if end_marker:
                     sock.send(b'')
+                elapsed = time.monotonic_ns() - origin[0]
+                if finish is not None:
+                    try:
+                        finish.wait()
+                    except BrokenBarrierError:
+                        # The failing worker propagates the original send or receipt error.
+                        pass
                 return dict(wanted, **{k: row[k] for k in ('layer', 'plane') if k in row}, chunks=count, max_send_ns=max_send_ns,
-                            enqueue_elapsed_ns=time.monotonic_ns() - origin[0])
+                            enqueue_elapsed_ns=elapsed)
         except BaseException:
             barrier.abort()
+            if finish is not None:
+                finish.abort()
             raise
 
     try:
@@ -348,7 +361,8 @@ def send(config, chunk_size, timeout_ms, hwm, data_only, speed=1., *, end_marker
         context.term()
     return dict(mode='data-profile' if data_only else 'opaque-after-file-header',
                 chunk_bytes=chunk_size, sender_hwm=hwm, speed=speed, sources=results,
-                completion='enqueued_only_verify_filesink_output')
+                completion=('builder_clean_input' if builder_summary is not None
+                            else 'enqueued_only_verify_filesink_output'))
 
 
 def validate_envelope(data, magic):

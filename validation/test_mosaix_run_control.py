@@ -66,6 +66,32 @@ class ConfigureTests(unittest.TestCase):
         saved = rc.configure(self.file)
         self.assertEqual(saved["manifest"]["parameters"][key], 1000)
 
+    def test_window_period(self):
+        source = "telescope_zmq_source:integration_window_ps"
+        self.assertNotIn(source, rc._parameters(self.c, self.root))
+        self.invalid("integration_window_ps", [False, -1, 0, 1.5, 2**32 + 2, "50000000"])
+        self.c["integration_window_ps"] = 25_000_500
+        self.write()
+        state = rc.configure(self.file)
+        rc._validate_frozen(self.root / state["run_id"], state)
+        params = state["manifest"]["parameters"]
+        self.assertEqual(params[source], 25_000_500)
+        self.assertEqual(params["MosaixTimeframeSplitter:timeResolution_MOSAIX"], 25_000.5)
+        self.assertEqual(params["MosaixSplitting:MosaixHitReconstruction:timeResolution"], 25_000.5)
+        run = self.root / state["run_id"]
+        state.update(endpoint=self.c["endpoint"], receiver={"pid": 77})
+        ready = dict(schema="telescope-zmq-source-ready-v1", pid=77, run_id=run.name,
+                     run_number=state["run_number"], bound_endpoint=state["endpoint"],
+                     protocol="ack-v3", flatbuffer_identifier="MXTF", payload_encoding="mxtf-flatbuffers")
+        rc._save(run / "ready.json", dict(ready, integration_window_ps=50_000_000))
+        with self.assertRaisesRegex(ValueError, "Invalid ready"):
+            rc._receipt(run, state, "ready")
+        rc._save(run / "ready.json", dict(ready, integration_window_ps=25_000_500))
+        rc._receipt(run, state, "ready")
+        self.c["alignment"]["max_set_seconds"] = 1
+        with self.assertRaisesRegex(ValueError, "max_set_seconds"):
+            rc._validate(self.c)
+
     def test_pixel_mask_snapshot(self):
         source = self.base / "hot.json"
         key = "MosaixSplitting:MosaixHitReconstruction:pixel_mask_file"
@@ -121,6 +147,40 @@ class ConfigureTests(unittest.TestCase):
         self.assertEqual(model["min_layers"], 5)
         self.assertEqual(model["fixed_layers"], [0,5])
         self.assertEqual(model["target_layers"], [1,2,3,4])
+
+    def test_recovery_checks_layers_instead_of_run_number(self):
+        self.c["run_number"] = 112
+        tracking = self.c["tracking"]
+        for mode in ("seeds", "backward", "1", "0"):
+            tracking["recovery"] = mode
+            rc._validate(self.c)
+        self.invalid("tracking", [dict(tracking, recovery=mode) for mode in (True, 1, "unknown")])
+        self.c["tracking"] = dict(tracking, recovery="1", layers=[0, 1, 2, 4, 5])
+        with self.assertRaisesRegex(ValueError, "six tracking layers"):
+            rc._validate(self.c)
+        self.c["tracking"].pop("layers")
+        self.c["active_layers"] = list(range(5))
+        with self.assertRaisesRegex(ValueError, "six tracking layers"):
+            rc._validate(self.c)
+        self.c["tracking"]["recovery"] = "0"
+        self.c["alignment"].update(accepted_tracks_per_batch=100, online=False)
+        self.write()
+        state = rc.configure(self.file)
+        rc._validate_frozen(self.root / state["run_id"], state)
+
+    def test_tracking_parameters(self):
+        tracking = self.c["tracking"]
+        unfolder = self.c["unfolder"]
+        self.invalid("tracking", [dict(tracking, beam_q_over_p=x) for x in (False, 0, "1")])
+        self.c["tracking"] = dict(tracking, beam_q_over_p=-0.2, recovery="1")
+        self.invalid("unfolder", [dict(unfolder, max_initial_slope=x) for x in (True, -1, 0, "1")])
+        self.c["unfolder"] = dict(unfolder, max_initial_slope=0.35)
+        self.write()
+        state = rc.configure(self.file)
+        rc._validate_frozen(self.root / state["run_id"], state)
+        params = state["manifest"]["parameters"]
+        self.assertEqual(params["MosaixTimeframeSplitter:max_initial_slope"], 0.35)
+        self.assertEqual(params["MosaixSplitting:MosaixSeeds:beamQOverP"], -0.2)
 
     def test_tracking_subset(self):
         tracking = self.c["tracking"]

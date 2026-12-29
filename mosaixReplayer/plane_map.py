@@ -29,3 +29,10 @@ def logical_rows(config, key):
             raise ValueError('DAQ plane endpoints differ between sources and layers')
     # The endpoint, chip, raw file, GTA permutation and timing settings stay together.
     return [dict(physical[p], layer=i) for i, p in enumerate(order)]
+
+
+def check_chip(layer, header, expected):
+    if expected is not None:
+        source = header.metadata.get("source")
+        if not isinstance(source, dict) or source.get("chip_name") != expected:
+            raise ValueError(f"Layer {layer}: expected MXCR chip {expected!r}")

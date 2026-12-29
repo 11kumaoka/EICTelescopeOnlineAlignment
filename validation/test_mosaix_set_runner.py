@@ -1,4 +1,5 @@
 """Controller tests use real journals and geometry, with deterministic ACTS and solver doubles."""
+import errno
 import json
 from pathlib import Path
 import shutil
@@ -8,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from calibration.alignment import set_runner as runner
-from calibration.alignment.set_intervals import extract, intervals, read
+from calibration.alignment.set_intervals import extract, intervals, read, set_windows
 from research_common import REPO, digest, write_json
 from validation import run93_sets
 from visualization.mosaix.set_monitor import set_monitor
@@ -35,13 +36,13 @@ class SetTests(unittest.TestCase):
         self.rows([1,1,1,1,1])
         self.calls = []
 
-    def rows(self, counts):
+    def rows(self, counts, number=93):
         n = len(counts)
-        journal(self.source/"parents.jsonl", [dict(run=93, inputSequence=i, tfID=i, children=int(c >= 0),
+        journal(self.source/"parents.jsonl", [dict(run=number, inputSequence=i, tfID=i, children=int(c >= 0),
                 hits=0, alignmentVersion=0) for i,c in reversed(list(enumerate(counts)))])
-        journal(self.source/"mille/events.jsonl", [dict(run=93, run_id=self.source.name, tf=i,
+        journal(self.source/"mille/events.jsonl", [dict(run=number, run_id=self.source.name, tf=i,
                 sequence=i, event=0, version=0, tracks=[{}]*c) for i,c in enumerate(counts) if c >= 0])
-        journal(self.source/"builder/acquisition.jsonl", [dict(run_number=93, run_id=self.source.name,
+        journal(self.source/"builder/acquisition.jsonl", [dict(run_number=number, run_id=self.source.name,
                 timeframe_id=i, offset=12*i) for i in range(n)])
         journal(self.source/"builder/wire.jsonl", [dict(timeframe_id=i, hits=[]) for i in range(n+1)])
         (self.source/"boundary.json").write_text(json.dumps(dict(accepted=n,run_id=self.source.name)))
@@ -91,6 +92,72 @@ class SetTests(unittest.TestCase):
         path.write_bytes(path.read_bytes()[:-1])
         with self.assertRaisesRegex(ValueError,"Truncated"):
             list(intervals(self.source,1))
+
+    def test_other_run_reuses_acquisition_settings_and_window_clock(self):
+        self.source = self.source.rename(self.source.with_name("run-124-a"))
+        path = self.source/"manifest.json"
+        manifest = read(path)
+        placement = read(REPO/"geometry/mosaix/development.json")
+        placement["layer_x_mm"] = [201., 240., 282., 310., 367., 411.]
+        geometry = self.source/"geometry.json"
+        geometry.write_text(json.dumps(placement))
+        manifest["sha256"]["geometry.json"] = digest(geometry)
+        manifest.update(run_id=self.source.name, config=dict(
+            run_number=124, integration_window_ps=25_000_000,
+            tracking=dict(chi2_cut_off=9., recovery="seeds"),
+            unfolder=dict(max_residual=2., preferred_seed_residual_mm=.5),
+            alignment=dict(accepted_tracks_per_batch=8, min_layers=6)))
+        path.write_text(json.dumps(manifest))
+        self.rows([1]*5, number=124)
+        with patch.object(runner.set_replay, "replay", self.replay), \
+             patch.object(runner.set_fit, "fit_set", return_value=self.fit()):
+            result = runner.Coordinator(self.source, self.output, seconds=.0006, jobs=1).process()
+        self.assertEqual(result["track_limit"], 8)
+        self.assertEqual([(r["first_tf"], r["last_tf"]) for r in result["sets"]], [(0,1),(2,3),(4,4)])
+        self.assertEqual(len(self.calls), 5)
+        for call in self.calls:
+            self.assertEqual(call["acquisition"], manifest["config"])
+            self.assertEqual(runner.set_replay.layer_x_mm(call["geometry"]), placement["layer_x_mm"])
+            self.assertEqual((call["run_number"], call["cut"], call["seed_mm"], call["preferred_mm"]),
+                             (124, 9., 2., .5))
+        override = runner.Coordinator(self.source, self.base/"other", tracks=4, seed_mm=3., search_cut=20.)
+        self.assertEqual([override.settings[k] for k in ("tracks", "seed_mm", "search_cut")], [4, 3., 20.])
+        self.assertEqual(set_windows(.0000015, 750000), 2)
+        for seconds, width in ((.00005, 30000000), (1, 0), (1, 2**33), (0, 1), (float("nan"), 1)):
+            with self.assertRaises(ValueError):
+                set_windows(seconds, width)
+
+    def test_subset_cannot_enter_six_layer_set_replay(self):
+        path = self.source/"manifest.json"
+        manifest = read(path)
+        manifest["config"]["tracking"] = dict(layers=list(range(5)))
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, "six MOSAIX"):
+            runner.Coordinator(self.source, self.output)
+        self.assertFalse(self.output.exists())
+
+    def test_final_cleanup_retries_only_transient_scratch_errors(self):
+        remove = shutil.rmtree
+        failures = [errno.ENOTEMPTY, errno.EBUSY]
+
+        def transient(path):
+            if path.name == "set-000000" and failures:
+                raise OSError(failures.pop(), "stale mount entry")
+            remove(path)
+
+        with patch.object(runner.set_replay, "replay", self.replay), \
+             patch.object(runner.set_fit, "fit_set", return_value=self.fit()), \
+             patch.object(runner.shutil, "rmtree", side_effect=transient):
+            coord = runner.Coordinator(self.source, self.output, tracks=1)
+            result = coord.process(first_only=True)
+        self.assertEqual(result["state"], "COMPLETED")
+        self.assertFalse(failures or coord.scratch.exists())
+        self.assertTrue((coord.root/"set-000000/reconstructed.root").is_file())
+        for code, expected in ((errno.ENOTEMPTY, 5), (errno.EACCES, 1)):
+            with patch.object(runner.shutil, "rmtree", side_effect=OSError(code, "persistent")) as delete, \
+                 patch.object(runner.time, "sleep"), self.assertRaises(OSError):
+                runner._remove_trial(coord.scratch/"does-not-exist")
+            self.assertEqual(delete.call_count, expected)
 
     def test_same_interval_replayed_stable_inheritance_and_cleanup(self):
         with patch.object(runner.set_replay,"replay",self.replay), \

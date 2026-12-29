@@ -85,11 +85,14 @@ def _pixel_mask(path):
 def _validate(c):
     _fields(c, "run_number geometry endpoint active_layers workers clustering unfolder "
             "tracking alignment monitoring output_directory" +
+            (" integration_window_ps" if "integration_window_ps" in c else "") +
             (" max_raw_hits_per_tf" if "max_raw_hits_per_tf" in c else "") +
             (" pixel_mask_file" if "pixel_mask_file" in c else ""))
     if "pixel_mask_file" in c:
         _path(c["pixel_mask_file"])
     _integer(c.get("max_raw_hits_per_tf", 0), 0)
+    # The source translates 32-bit window indices to 64-bit picoseconds.
+    _integer(c.get("integration_window_ps", 50_000_000), 1, (2**64 - 1) // (2**32 - 1))
     _integer(c["run_number"])
     _integer(c["workers"], 1, 256)
     _fields(c["geometry"], "config pose")
@@ -114,7 +117,7 @@ def _validate(c):
     unfolder = c["unfolder"]
     optional = ("event_identification", "search_time_ns", "min_coincident_layers",
                 "recovery_min_layers", "recovery_max_residual_z_mm",
-                "max_residual", "preferred_seed_residual_mm")
+                "max_residual", "preferred_seed_residual_mm", "max_initial_slope")
     _fields(unfolder, "min_track_hits search_window_range" +
             "".join(" " + key for key in optional if isinstance(unfolder, dict) and key in unfolder))
     if unfolder.get("event_identification", "time") not in ("time", "track"):
@@ -122,7 +125,8 @@ def _validate(c):
     minimum = unfolder.get("min_coincident_layers", 5)
     _integer(minimum, 3, 6)
     _integer(unfolder.get("recovery_min_layers", 4), 3, minimum)
-    for key in ("search_time_ns", "recovery_max_residual_z_mm", "max_residual", "preferred_seed_residual_mm"):
+    for key in ("search_time_ns", "recovery_max_residual_z_mm", "max_residual",
+                "preferred_seed_residual_mm", "max_initial_slope"):
         value = unfolder.get(key, 1)
         if type(value) not in (int, float) or not 0 < value < math.inf:
             raise ValueError(f"Expected positive finite {key}")
@@ -133,22 +137,25 @@ def _validate(c):
     _integer(c["unfolder"]["min_track_hits"], 3, len(layers))
     _integer(c["unfolder"]["search_window_range"], 0)
     tracking = c["tracking"]
-    recovery = isinstance(tracking, dict) and "recovery" in tracking
-    extra = " recovery" if recovery else ""
-    if recovery and (c["run_number"] != 93 or len(layers) != 6 or
-                     tracking["recovery"] not in ("0", "seeds", "backward", "1")):
-        raise ValueError("Expected an explicit Run 93 tracking mode with six layers")
-    if isinstance(tracking, dict) and "layers" in tracking:
-        _fields(tracking, "chi2_cut_off layers" + extra)
+    optional = ("layers", "recovery", "beam_q_over_p")
+    _fields(tracking, "chi2_cut_off" +
+            "".join(" " + key for key in optional if isinstance(tracking, dict) and key in tracking))
+    if "layers" in tracking:
         selected = tracking["layers"]
         if (not isinstance(selected, list) or len(selected) < 4
                 or any(type(i) is not int or i not in layers for i in selected)
                 or len(set(selected)) != len(selected)
                 or c["unfolder"]["min_track_hits"] > len(selected)):
             raise ValueError("Tracking requires at least four distinct readout layers and enough hits")
-    else:
-        _fields(tracking, "chi2_cut_off" + extra)
-    cut = c["tracking"]["chi2_cut_off"]
+    recovery = tracking.get("recovery", "0")
+    if recovery not in ("0", "seeds", "backward", "1"):
+        raise ValueError("Expected tracking recovery mode 0, seeds, backward or 1")
+    if recovery != "0" and len(tracking.get("layers", layers)) != 6:
+        raise ValueError("Tracking recovery requires six tracking layers")
+    beam = tracking.get("beam_q_over_p", -1.)
+    if type(beam) not in (int, float) or not 0 < abs(beam) < math.inf:
+        raise ValueError("Expected finite nonzero beam_q_over_p in 1/GeV")
+    cut = tracking["chi2_cut_off"]
     if type(cut) not in (int, float) or not 0 < cut < math.inf:
         raise ValueError("Expected positive finite CKF cut")
     alignment = c["alignment"]
@@ -170,6 +177,8 @@ def _validate(c):
     _integer(c["alignment"]["accepted_tracks_per_batch"])
     if "max_set_seconds" in alignment:
         from calibration.alignment.measured_online import set_windows
+        if c.get("integration_window_ps", 50_000_000) != 50_000_000:
+            raise ValueError("Legacy max_set_seconds requires a 50 µs integration window")
         set_windows(alignment["max_set_seconds"])
         if (c["workers"] != 1 or not isinstance(c["monitoring"], dict)
                 or not c["monitoring"].get("builder_acquisition")
@@ -238,6 +247,13 @@ def _parameters(c, run):
         alignment_source = {source + "alignment_volume": encode(4, 0, 0, 0),
                             source + "alignment_first_sequence": str(2**64 - 1),
                             source + "alignment_global_y_mm": 0}
+    if "integration_window_ps" in c:
+        width = c["integration_window_ps"]
+        selection[source + "integration_window_ps"] = width
+        selection["MosaixTimeframeSplitter:timeResolution_MOSAIX"] = width / 1000
+        selection["MosaixSplitting:MosaixHitReconstruction:timeResolution"] = width / 1000
+    if "beam_q_over_p" in c["tracking"]:
+        selection["MosaixSplitting:MosaixSeeds:beamQOverP"] = c["tracking"]["beam_q_over_p"]
     if "max_raw_hits_per_tf" in c:
         selection["MosaixTimeframeSelection:max_raw_hits_per_tf"] = c["max_raw_hits_per_tf"]
     if "pixel_mask_file" in c:
@@ -579,6 +595,9 @@ def _receipt(run, state, kind):
                     pid=state["receiver"]["pid"], run_id=run.name, bound_endpoint=endpoint)
     if kind == "ready":
         expected["run_number"] = state["run_number"]
+        config = _read(run / "manifest.json")["config"]
+        if "integration_window_ps" in config:
+            expected["integration_window_ps"] = config["integration_window_ps"]
     else:
         _integer(receipt["eos_sequence"], 0, 2**64 - 1)
         expected["data_messages_emitted"] = receipt["eos_sequence"]
@@ -764,6 +783,8 @@ def _supervise(run, state, manifest, log):
         env["LD_PRELOAD"] = str(PROVIDER)
         # Never inherit the direction/seed scan from a preceding run.
         env["MOSAIX_RECOVERY_TRACKING"] = manifest["config"]["tracking"].get("recovery", "0")
+        env.pop("MOSAIX_SHORT_SEEDS", None)
+        env.pop("MOSAIX_TILE_RETRY", None)
         if not runtime["eicrecon"] or runtime["eicrecon"] != _read(run / "environment.json")["eicrecon"]:
             raise ValueError("EICrecon executable missing or changed")
         parameters = manifest["parameters"] | runtime["audit_parameters"]

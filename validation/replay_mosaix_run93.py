@@ -15,7 +15,6 @@ If replay fails, the monitor stays open on interactive terminals. A read-only
 monitor.html is also saved next to web.log if a closed snapshot is available.
 """
 import argparse
-from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -26,6 +25,11 @@ import subprocess as sp
 import sys
 import tempfile
 import time
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from calibration.mosaix_stream import build_plugins, build_step, capture, check_intervals, commands, monitor
 
 HERE = Path("result/run000093")
 
@@ -47,7 +51,6 @@ ORDER = [1, 0, 2, 6, 3, 4]
 DEFAULT_TRACKS = 100
 SEED_RADIUS_MM = 5.0
 PYTHON = [sys.executable, "-Bu"]
-CONTROL = PYTHON + ["-m", "calibration.mosaix_run_control"]
 
 
 def read(path):
@@ -190,49 +193,6 @@ def prepare(folder, profile="standard", coarse_from=None, freeze=False, tracks=D
     return c
 
 
-def check_intervals(builder, expected, frames, skipped):
-    """Prove coverage using acquisition trigger pairs, independently of dense wire IDs."""
-    received, excluded = set(), set()
-    with (builder/"subtf-windows.jsonl").open() as stream:
-        for index, line in enumerate(stream):
-            record = json.loads(line)
-            first, last = record["sync"]["trigger_ids"]
-            check(record["timeframe_id"] == index and last == first+1 and first not in received,
-                  "Repeated or malformed transmitted interval")
-            received.add(first)
-    with (builder/"audit.jsonl").open() as stream:
-        for line in stream:
-            if "skipped_reversed_stf" not in line:
-                continue
-            row = json.loads(line)
-            if row["kind"] != "skipped_reversed_stf":
-                continue
-            first, last = row["trigger_ids"]
-            check(last == first+1 and first not in excluded and row["reversed_layers"]
-                  and row["dropped_layers"] == list(range(6)), "Incomplete all-layer exclusion")
-            excluded.add(first)
-    check(len(received) == frames and len(excluded) == skipped and not received & excluded
-          and received | excluded == set(range(1, expected+1)), "Input trigger coverage mismatch")
-    return sorted(excluded)
-
-
-def build_step(folder, argv):
-    """Keep diagnostics even when a parallel build ends with only gmake Error 2."""
-    first_error = None
-    with (folder/"build.log").open("a", encoding="utf-8", buffering=1) as log:
-        print("$", *argv, file=log)
-        with sp.Popen(argv, stdout=sp.PIPE, stderr=sp.STDOUT,
-                      encoding="utf-8", errors="replace") as proc:
-            for line in proc.stdout:
-                log.write(line)
-                print(line, end="", flush=True)
-                if first_error is None and ("error:" in line.lower() or line.startswith("CMake Error")):
-                    first_error = line.strip()
-    if proc.returncode:
-        detail = f"\n{first_error}" if first_error else ""
-        raise RuntimeError(f"{argv[0]} exited with status {proc.returncode}. See {folder/'build.log'}{detail}")
-
-
 def inside(folder):
     from calibration import mosaix_run_control as rc
     from research_common import prefix
@@ -257,26 +217,7 @@ def inside(folder):
     if not (sets and "archive" in sets):
         ORIGINAL = source()
         check([s["plane"] for s in load_sources(folder/"planes.json")] == ORDER, "Wrong wiring")
-    print("Building C++ and running CTest...", flush=True)
-    build_step(folder, ["cmake","-S","localDetEICrecon/experimental/telescope","-B","build/step1",
-            "-DCMAKE_BUILD_TYPE=Release","-DBUILD_TESTING=ON","-DMOSAIX_RUN93_FULL_SEARCH="+("ON" if search else "OFF")] +
-           ["-DTELESCOPE_BUILD_"+key+"=ON" for key in ("MOSAIX_SPLITTING","MOSAIX_MONITORING",
-            "MILLE_PROBE","STREAMING_SERIALIZATION","ZMQ_EVENT_SOURCE","ZMQ_TRANSPORT")])
-    # The local CKF wrapper includes the installed header with the same name.
-    # Check the generated search path before compiling the rest of the project.
-    flags = Path("build/step1/CMakeFiles/MosaixTracking.dir/flags.make")
-    if flags.is_file():
-        root = Path("localDetEICrecon/experimental/telescope").resolve()
-        check("-I" + str(root) not in flags.read_text().split(),
-              "Local telescope root shadows the installed CKFTracking.h")
-    build_step(folder, ["cmake","--build","build/step1","--target","MosaixTracking","MosaixMille","-j2"])
-    build_step(folder, ["cmake","--build","build/step1","-j2"])
-    build_step(folder, ["ctest","--test-dir","build/step1","--output-on-failure"])
-    for lib in ("MosaixTracking.so", "MosaixMille.so"):
-        check(b"require_endpoints" in (Path("build/step1")/lib).read_bytes(), "Old plugin: "+lib)
-    if search:
-        check(b"nonFiniteDerivative" in Path("build/step1/MosaixTracking.so").read_bytes(),
-          "Rebuild MosaixTracking with the Run 93 derivative check")
+    build_plugins(folder, search)
     sp.run(PYTHON + ["-m", "unittest", "validation.test_mosaix_gauge",
                       "validation.test_measured_quality", "validation.test_mosaix_measured_online",
                       "validation.test_mosaix_single_outlier", "validation.test_mosaix_bootstrap",
@@ -320,162 +261,71 @@ def inside(folder):
         check(sha(run/"geometry.xml")==sha(ORIGINAL/"geometry.xml"),"Original XML changed")
     print("New run:", run, flush=True)
     save(folder/"configured.json", saved)
-    processes = []
-    with ExitStack() as stack:
-        def start(name, cmd):
-            log = stack.enter_context((folder/(name+".log")).open("xb"))
-            proc = sp.Popen(cmd, stdin=sp.DEVNULL, stdout=log, stderr=sp.STDOUT)
-            processes.append((name,proc))
-            return proc
-
-        def healthy():
-            for name, proc in processes:
-                if proc.poll() not in (None,0):
-                    raise RuntimeError(name+" failed, see "+str(folder/(name+".log")))
-
-        def wait_for(path, owner):
-            limit = time.monotonic()+240
-            while not path.is_file():
-                healthy()
-                check(owner.poll() is None and time.monotonic()<limit, "Not ready: "+str(path))
-                time.sleep(.5)
-
-        started = time.monotonic()
-        control = start("control", CONTROL+["start",out,rid])
-        try:
-            wait_for(run/"ready.json", control)
-            builder = start("builder", PYTHON+["-m","mosaixReplayer.direct_mxcr_zmq",
-                "--input-config",str(folder/"planes.json"),"--output-dir",str(run/"builder"),
-                "--sync-mode","periodic-trigger","--skip-reversed-stf","--mxtf-sender","build/step1/streaming_zeromq/MosaixMxtfSender",
-                "--mxtf-ready",str(run/"ready.json"),"--run-number","93","--output-endpoint",config["endpoint"],
-                "--idle-ms","300000","--timeout-ms","5000","--profile-stream"] +
-                (["--compact-stream"] if sets and not sets["debug"] else []))
-            wait_for(run/"builder/ready.json", builder)
-            start("replay", PYTHON+["-m","mosaixReplayer.mxcr_filesink","send",str(folder/"planes.json"),
-                "--trigger-synchronized","--chunk-size","32768","--hwm","1","--timeout-ms","120000","--end-marker",
-                "--builder-summary",str(run/"builder/summary.json")])
-            if sets:
-                start("set-worker", run93_sets.command(sets, run, run))
-            print(f"Run 93 · target {size} accepted tracks per set · all six layers",
-                  "· independent set iterations" if sets else
-                  "· fixed geometry v0" if frozen else "· measured feedback", flush=True)
-            tick = 0
-            while any(p.poll() is None for _, p in processes):
-                healthy()
-                if time.monotonic() >= tick:
-                    tick = time.monotonic()+30
-                    if sets and (run/"set_alignment/progress.json").is_file():
-                        progress = read(run/"set_alignment/progress.json")
-                        print("Track sets:", [(x["set_id"], x["status"], len(x["history"]))
-                                             for x in progress["sets"][-4:]], flush=True)
-                    path = run/"online_alignment.json"
-                    if path.is_file():
-                        data = read(path)
-                        print(time.strftime("%H:%M:%S"), "v", data["version"], data["state"],
-                              data["reason"], "fits", data["batches"], "warnings", data["warnings"],
-                              "decisions", data["decisions"], "updates", data["updates"], flush=True)
-                time.sleep(1)
-            healthy()
-            report = read(run/"verification.json")
-            transport = read(run/"builder/summary.json")
-            elapsed = time.monotonic() - started
-            if frozen:
-                check(not (run/"online_alignment.json").exists() and report["geometry_version"]==0
-                      and not (run/"mailbox").exists(), "Unexpected geometry update during comparison")
-                feedback = dict(version=0,state="frozen",batches=report["complete_batches"],fits=0)
-            else:
-                feedback = read(run/"online_alignment.json")
-            check(read(run/"state.json")["state"]=="completed" and report["passed"]
-                  and report["alignment_verified"] and transport["clean_input"]
-                  and transport["frames"] == report["timeframes"]
-                  and report["complete_batches"] == feedback["batches"]
-                  and report["geometry_version"] == feedback["version"],
-                  "Check verification.json and transport logs")
-            if search:
-                compare(run, profile)
-            removed = check_intervals(run/"builder", 100000, transport["frames"],
-                                      transport["skipped_reversed_stf"])
-            if sets:
-                result = run93_sets.verify(run, run)
-                check(result["selected"] == report["selected"], "Acquisition counts differ")
-                summary = dict(profile="iterative", replay_seconds=elapsed, **result,
-                               excluded_trigger_ids=removed, acquisition_resolved=report["tracks"])
-                save(folder/"summary.json", summary)
-                print("Verified", summary, flush=True)
-                if sets.get("compare_tracking"):
-                    from validation.run93_tracking import compare
-                    compare(run, run, folder/"tracking-comparison.json")
-                return
-            events = event_monitor(run)
-            fits = run_data(run)
-            check(events and events["events"] and fits, "Missing Monitoring data")
-            rows = [r for group in fits["versions"] for r in group["rows"]
-                    if r["status"] not in ("collecting", "incomplete")]
-            check(len(rows) == report["complete_batches"] and
-                  all(0 < row["count"] <= size and (row["count"] == size or
-                      (workflow["max_set_seconds"] is not None and row["close_reason"] == "time"))
-                      for row in rows) and
-                  sum(row["count"] for row in rows) + report["partial_tracks"] == report["selected"],
-                  "Track set totals disagree with verified receipts")
-            summary = dict(profile=profile, replay_seconds=elapsed, timeframes=report["timeframes"], resolved=report["tracks"],
-                           selected=report["selected"], partial=report["partial_tracks"],
-                           excluded_trigger_ids=removed, feedback=feedback,
-                           geometry=report["geometry_version"], event_display=len(events["events"]),
-                           versions=fits["versions"])
-            from validation.run93_set_timing import summarize
-            try:
-                timing = summarize(run)
-                save(folder/"track-sets.json", timing)
-                print("Track set spans (acquisition seconds):", timing["complete_span_s"], flush=True)
-            except (OSError, ValueError, KeyError) as error:
-                print("Track set timing unavailable:", error, file=sys.stderr, flush=True)
-            save(folder/"summary.json",summary)
-            print("Verified", {k:v for k,v in summary.items() if k!="versions"}, flush=True)
-            if frozen:
-                check(len(rows)==report["complete_batches"], "Missing frozen batches")
-                return
-            if not rows and not feedback["batches"]:
-                print("No complete alignment set. Check track counts and set limits.", flush=True)
-                return
-            deficient = [r for r in rows if r.get("failure_kind") == "rank_deficient"]
-            if deficient:
-                print("Rank-deficient sets (not applied):", len(deficient), flush=True)
-            check(len(rows) == feedback["batches"] and
-                  all((r["status"] == "failed" and r.get("failure_kind") == "rank_deficient") or
-                      (r["status"] in ("fitted","fitted_with_warnings") and
-                       r.get("chi2_sum") is not None and len(r["estimates"]) == 36) for r in rows),
-                  "Check Pede fit, rank or parameter errors in mailbox/jobs")
-        finally:
-            if control.poll() is None:
-                try:
-                    rc.stop(out,rid)
-                except Exception as err:
-                    print("Stop:",err,file=sys.stderr)
-            for _,proc in reversed(processes[1:]):
-                if proc.poll() is None:
-                    proc.terminate()
-            if control.poll() is None:
-                control.wait(timeout=240)
-
-
-def monitor(folder,run):
-    with (folder/"web.log").open("xb") as log:
-        server = sp.Popen(PYTHON+["visualization/mosaix/server.py","--snapshots",str(run/"snapshots"),
-            "--alignment-run",str(run),"--window-log",str(run/"builder/subtf-windows.jsonl"),
-            "--port","0"],stdout=log,stderr=sp.STDOUT)
-    for _ in range(120):
-        time.sleep(.2)
-        lines=(folder/"web.log").read_text(errors="replace").splitlines()
-        url=next((line for line in lines if line.startswith("http://127.0.0.1:")),None)
-        if url:
-            print("Monitoring",url,flush=True)
-            if sys.platform=="darwin":
-                sp.run(["open",url],check=False)
-            return server
-        if server.poll() is not None:
-            break
-    print("Monitor not ready. See",folder/"web.log",file=sys.stderr)
-    return server
+    args = commands(folder, run, config, workflow, nominal=run93_sets.NOMINAL)
+    report, transport, elapsed = capture(folder, run, config, **args)
+    if frozen:
+        check(not (run/"online_alignment.json").exists() and report["geometry_version"]==0
+              and not (run/"mailbox").exists(), "Unexpected geometry update during comparison")
+        feedback = dict(version=0,state="frozen",batches=report["complete_batches"],fits=0)
+    else:
+        feedback = read(run/"online_alignment.json")
+    check(report["complete_batches"] == feedback["batches"]
+          and report["geometry_version"] == feedback["version"],
+          "Check verification.json and transport logs")
+    if search:
+        compare(run, profile)
+    removed = check_intervals(run/"builder", 100000, transport["frames"],
+                              transport["skipped_reversed_stf"])
+    if sets:
+        result = run93_sets.verify(run, run)
+        check(result["selected"] == report["selected"], "Acquisition counts differ")
+        summary = dict(profile="iterative", replay_seconds=elapsed, **result,
+                       excluded_trigger_ids=removed, acquisition_resolved=report["tracks"])
+        save(folder/"summary.json", summary)
+        print("Verified", summary, flush=True)
+        if sets.get("compare_tracking"):
+            from validation.run93_tracking import compare
+            compare(run, run, folder/"tracking-comparison.json")
+        return
+    events = event_monitor(run)
+    fits = run_data(run)
+    check(events and events["events"] and fits, "Missing Monitoring data")
+    rows = [r for group in fits["versions"] for r in group["rows"]
+            if r["status"] not in ("collecting", "incomplete")]
+    check(len(rows) == report["complete_batches"] and
+          all(0 < row["count"] <= size and (row["count"] == size or
+              (workflow["max_set_seconds"] is not None and row["close_reason"] == "time"))
+              for row in rows) and
+          sum(row["count"] for row in rows) + report["partial_tracks"] == report["selected"],
+          "Track set totals disagree with verified receipts")
+    summary = dict(profile=profile, replay_seconds=elapsed, timeframes=report["timeframes"], resolved=report["tracks"],
+                   selected=report["selected"], partial=report["partial_tracks"],
+                   excluded_trigger_ids=removed, feedback=feedback,
+                   geometry=report["geometry_version"], event_display=len(events["events"]),
+                   versions=fits["versions"])
+    from validation.run93_set_timing import summarize
+    try:
+        timing = summarize(run)
+        save(folder/"track-sets.json", timing)
+        print("Track set spans (acquisition seconds):", timing["complete_span_s"], flush=True)
+    except (OSError, ValueError, KeyError) as error:
+        print("Track set timing unavailable:", error, file=sys.stderr, flush=True)
+    save(folder/"summary.json",summary)
+    print("Verified", {k:v for k,v in summary.items() if k!="versions"}, flush=True)
+    if frozen:
+        check(len(rows)==report["complete_batches"], "Missing frozen batches")
+        return
+    if not rows and not feedback["batches"]:
+        print("No complete alignment set. Check track counts and set limits.", flush=True)
+        return
+    deficient = [r for r in rows if r.get("failure_kind") == "rank_deficient"]
+    if deficient:
+        print("Rank-deficient sets (not applied):", len(deficient), flush=True)
+    check(len(rows) == feedback["batches"] and
+          all((r["status"] == "failed" and r.get("failure_kind") == "rank_deficient") or
+              (r["status"] in ("fitted","fitted_with_warnings") and
+               r.get("chi2_sum") is not None and len(r["estimates"]) == 36) for r in rows),
+          "Check Pede fit, rank or parameter errors in mailbox/jobs")
 
 
 def finish_replay(folder, run, server, returncode):
@@ -611,7 +461,7 @@ def host(args):
     clean=False
     try:
         while proc.poll() is None:
-            ready=list((folder/"runs").glob("run-93-*/builder/ready.json"))
+            ready=list((folder/"runs").glob("run-*/builder/ready.json"))
             if server is None and len(ready)==1 and not args.no_monitor:
                 run=ready[0].parents[1]
                 server=monitor(folder,run)

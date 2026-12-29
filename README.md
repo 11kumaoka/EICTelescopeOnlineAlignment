@@ -17,6 +17,11 @@ This is a bounded research workflow, not a real-time calibration service.
 
 ## MOSAIX beam-test operation
 
+Use the [configurable MOSAIX run guide](docs/MOSAIX_RUN.md) for MXCR replay,
+live input and iterative track-set alignment. Start with
+`bash run.sh --config configs/run93.json --check` for the measured six-layer
+preset, or edit `configs/mosaix.json` and specify your run with `--run`.
+
 For five active planes with Plane 5 physically installed but not read out, see
 [Five-layer MXTF and alignment setup](docs/MOSAIX_FIVE_LAYER.md).
 

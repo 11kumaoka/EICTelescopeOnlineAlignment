@@ -1,0 +1,74 @@
+# MOSAIX の Run を切り替える
+
+リポジトリのルートで `bash run.sh` を使います。通常は装置の設定を一度作り、取得ごとに `--run` だけを変えます。過去の Run の出力、補正結果、比較用イベントは不要です。
+
+## 最初に確認すること
+
+ホストの Python 3.10 以降と NumPy を使います。必要に応じて `MOSAIX_PYTHON` に Python のパスを指定してください。実行時には [初回準備](MOSAIX_TESTBEAM.md#初回準備) の Docker、Millepede、tracking provider、JSROOT が必要です。
+
+```bash
+bash run.sh --config configs/run93.json --check
+bash run.sh --config configs/run93.json
+```
+
+`--check` では入力ヘッダーと層の対応を読み、Geometry XML と再構成設定を一時的に作って検証します。ファイル全体の再生、コンパイル、フィットは行いません。出力された L 番号、P 番号、ファイル名を配線表と照合してから実行してください。
+
+| 設定 | 用途 |
+|---|---|
+| [configs/mosaix.json](../configs/mosaix.json) | 新しい6層構成のひな形。Run 番号は起動時に指定します。Geometry は開発用の例です。 |
+| [configs/run93.json](../configs/run93.json) | 実測6層。ビーム順は P01・00・02・06・03・04。ファイル名が 05 の入力は P06 です。対応する Chip 名とマスクを指定しています。 |
+| [configs/run70.json](../configs/run70.json) | 実測5層の入力例。L0〜4 の取得、Tracking、Monitoring、ROOT 出力を行う構成です。 |
+
+## 別の Run を再生する
+
+同じ装置なら設定を再利用できます。以下は6層のファイル名が `00_run000123.mxcr` などの場合の例です。実際の配線と Geometry に合わせて変更してください。
+
+```bash
+cp configs/mosaix.json configs/beam.json
+bash run.sh --config configs/beam.json --run 123 --check
+bash run.sh --config configs/beam.json --run 123 --tracks 200
+```
+
+JSON の相対パスは設定ファイルのディレクトリが基準です。コマンドラインの相対パスはリポジトリのルートが基準です。オプションは JSON より優先します。下記は外部ディスクにある別の並びを指定する例です。
+
+```bash
+bash run.sh --config configs/beam.json --run 123 \
+  --input '/data/{plane:02d}/run{run:06d}.mxcr' --check
+```
+
+| 変更したい内容 | 指定場所 |
+|---|---|
+| 取得番号、入力ファイル | `run`、`inputs.files` または `--run`、`--input`。パターンに `{run}`、`{plane}`、`{layer}` を使用できます。 |
+| 層と配線 | `active_layers` は読み出す論理層番号の昇順。6層で配線が異なる場合は Geometry の `daq_planes` をビーム順に設定します。ファイル名が規則的でない場合は Run 93 のように `inputs.files` を DAQ 番号ごとの辞書にします。 |
+| 位置・向き、マスク | `geometry`、`mask` または `--geometry`、`--mask`。マスク省略時は空です。Geometry の `layer_x_mm`、`tile_poses`、反転、初期補正を確認してください。初期補正 `updates` は 0 件または 1 件です。 |
+| 取得条件 | `integration_window_ps` は既定で 50000000 ps（50 µs）。全入力のヘッダーと一致させます。`max_raw_hits_per_tf` は 0 で上限なし。`clustering` は真偽値です。 |
+| イベント識別・Seed | `unfolder` 内の `search_window_range`、`search_time_ns`、`min_track_hits`、`max_initial_slope`、`max_residual`（mm）、`preferred_seed_residual_mm`。 |
+| Tracking | `tracking` 内の `chi2_cut_off` は CKF の判定値です。`beam_q_over_p` は符号付き電荷と運動量の比（GeV⁻¹）。`recovery` は文字列の `"0"`、`"seeds"`、`"backward"`、`"1"`。拡張探索は6層用です。 |
+| Track Set | `sets.tracks` または `--tracks` は Alignment に採用した本数の目安です。既定は 100 本、時間上限なし。親 TF を分割しないので実際の本数は超える場合があります。`sets.seconds` または `--set-seconds` を指定すると取得時間でも区切ります。 |
+| 反復・並列数 | `sets.iterations`、`sets.jobs`、`workers` または `--iterations`、`--jobs`、`--workers`。順に Set 内の反復上限、同時処理する Set 数、取得側のワーカー数です。 |
+| 採用条件 | `sets.min_layers` は 5 または 6。5 の既定値は `require_endpoints=true`、`max_outliers=1`。6 を指定すると全6層が必要になります。収束判定を個別に変更する場合は `sets.policy` に [既存の判定項目](../calibration/alignment/set_fit.py) を指定します。 |
+
+検出器モデルは6層、各12タイル、ビーム軸は Global +X です。5層読み出しでは Geometry に6層を記述したまま `daq_planes` を省き、`active_layers` で読み出し範囲を指定します。6層を読み出してそのうち5層以上の測定点を使う設定と、5層しか読み出さない構成は異なります。反復 Alignment には6層の読み出しと Tracking が必要です。`"sets": false` または `--no-sets` で取得と再構成だけを実行できます。
+
+## 同期とライブ入力
+
+既定の `sync_mode` は `periodic-trigger` です。Window ID が逆転した区間は全有効層で除外します。変更する場合は `skip_reversed_stf` を指定します。ヒットで同期する場合は `sync_mode` を `hit-correlation` とし、`reference_layer` と `tf_width_us` を指定できます。TF 幅の既定は 600 µs で、積分窓の整数倍にします。
+
+```bash
+bash run.sh --config configs/beam.json --run 123 --live --check
+bash run.sh --config configs/beam.json --run 123 --live
+```
+
+`--live` はファイル再生を省き、ローカル PC の 127.0.0.1 だけに受信ポートを公開します。`inputs.first_port` の既定は 5600、各ポートは先頭番号＋論理層番号です。`inputs.endpoint` で変更できます。5556 はコンテナ内の MXTF 用です。送信先には事前チェックで表示したアドレスを使います。受信準備完了後に各層から ZeroMQ PUSH でヘッダーを含む MXCR を送信し、最後に各層で長さ 0 のメッセージを送ります。`inputs.chips` がある場合は受信したヘッダーと照合します。ヒット同期では実際の読み出しに合わせて `inputs.active_gta` と `inputs.zero_suppression` も確認してください。
+
+## 出力と確認
+
+実行ごとに `result/runNNNNNN/capture-…/` を新規作成します。入力は読み取り専用です。`--no-monitor` でブラウザを開かずに完走できます。
+
+- `monitor.html` で取得と最終結果、`alignment.html` で各 Set の反復を確認できます。後者は反復 Alignment が有効な場合に作成します。
+- 取得側の Geometry は v0 に固定します。各 Set は開始時点で利用できる直前の STABLE を初期値とし、その Set の TF だけで再 Tracking とフィットを繰り返します。χ² を新しい収束条件には使いません。
+- `set_alignment/set-*/` に各 Set の最終 ROOT と `calibration.json` を保存します。未収束の Set は初期 Geometry を保持します。Tracks の residual は検証済み STABLE の最終再構成から集計します。
+- 成功時は出力検証と HTML 保存の後に反復用の一時データを削除します。`--debug` で中間結果も残せます。反復しない場合の ROOT は `runs/run-*/reconstructed.root` です。
+- `inputs.json`、`run.json`、`workflow.json`、`geometry.json`、`pixel_mask.json` で実行条件を確認できます。問題があった場合は同じフォルダ内の各プロセスのログを確認してください。
+
+過去の Run 93 との厳密な比較や専用の回帰試験には従来の `bash validation/start_run93_recovery.sh` を使えます。

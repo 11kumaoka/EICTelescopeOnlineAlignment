@@ -13,7 +13,7 @@ import zmq
 from research_common import write_json
 
 from . import mxtf
-from .plane_map import logical_rows
+from .plane_map import check_chip, logical_rows
 from .subtf_windows import WindowLog
 from .hit_pipeline import HitPipeline, incoming
 from .mxcr import FormatError, MixedStreamDecoder
@@ -32,7 +32,7 @@ def stop_sender(process):
 
 def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Policy(),
             idle_ms=10000, mxtf_ready=None, active_layers=range(6), hit_options=None, profile_stream=False,
-            daq_planes=None, skip_reversed_stf=False, compact_stream=False):
+            daq_planes=None, skip_reversed_stf=False, compact_stream=False, expected_chips=None):
     if skip_reversed_stf and hit_options is not None:
         raise ValueError('Skipping reversed STF requires periodic-trigger synchronization')
     width_ps = None
@@ -166,6 +166,8 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
                             clean = False
                         else:
                             if width_ps is not None and not had_header and stream.header is not None:
+                                if expected_chips:
+                                    check_chip(layer, stream.header, expected_chips.get(layer))
                                 mxtf.check_width(layer, stream.header.clock_hz,
                                                  stream.header.sync_interval_cycles, width_ps)
                             if raw:
@@ -277,7 +279,8 @@ def main():
                          policy=Policy(args.wait_ms, args.progress_windows, args.timeout_ms,
                                        args.counter_lag_windows), idle_ms=args.idle_ms, hit_options=hit, profile_stream=args.profile_stream,
                          daq_planes=config.get('daq_planes'), skip_reversed_stf=args.skip_reversed_stf,
-                         compact_stream=args.compact_stream)
+                         compact_stream=args.compact_stream,
+                         expected_chips={r['layer']: r['expected_chip'] for r in rows if 'expected_chip' in r})
         print(json.dumps(result))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, zmq.ZMQError) as error:
         parser.exit(1, f'{error}\n')
