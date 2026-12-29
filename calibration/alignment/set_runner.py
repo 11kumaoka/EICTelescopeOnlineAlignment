@@ -14,8 +14,9 @@ from calibration.reconstruction import set_replay
 from geometry.mosaix import Geometry
 from research_common import REPO, digest
 
-STRICT = 15.
+MIN_SEARCH_CUT = 15.
 DEFAULT_SEARCH_CUT = 10000.
+PREFERRED_SEED_MM = 3.
 
 
 def _write(path, value):
@@ -43,8 +44,8 @@ def _bytes(root):
     return total
 
 
-def _compare(strict, final):
-    if any(strict[k] != final[k] for k in ("events", "resolved", "tracks", "accepted_digest")):
+def _compare(approved, final):
+    if any(approved[k] != final[k] for k in ("events", "resolved", "tracks", "accepted_digest")):
         raise ValueError("Final ACTS replay did not reproduce the approved selection")
 
 
@@ -62,14 +63,14 @@ class Coordinator:
             if digest(self.run/name) != manifest["sha256"][name]:
                 raise ValueError(f"Source changed: {name}")
         if not (1 <= jobs <= 32 and 1 <= iterations <= 1000 and tracks > 0
-                and STRICT <= search_cut < math.inf and 5. <= seed_mm < math.inf):
+                and MIN_SEARCH_CUT <= search_cut < math.inf and 5. <= seed_mm < math.inf):
             raise ValueError("Invalid set, iteration, search radius or CKF limits")
         self.start = read(nominal if nominal else self.run/"geometry.json")
         _positions(self.start)
         self.build = Path(build).resolve()
         self.jobs, self.debug = jobs, debug
         self.settings = dict(tracks=tracks, seconds=seconds, iterations=iterations,
-                             search_cut=search_cut, strict_cut=STRICT, seed_mm=seed_mm,
+                             search_cut=search_cut, preferred_mm=PREFERRED_SEED_MM, seed_mm=seed_mm,
                              policy=set_fit.validate_policy(policy))
         self.lock = threading.RLock()
         self.v0 = "v0-"+set_replay.geometry_hash(self.start)
@@ -152,17 +153,18 @@ class Coordinator:
             extract(self.run, row, stream)
             common = dict(run_id=self.rid, run_number=self.number, set_id=row["set_id"],
                           first_tf=row["first_tf"], count=row["last_tf"]-row["first_tf"]+1,
-                          initial_id=initial_id, seed_mm=self.settings["seed_mm"], build=self.build)
-            geometry, status, reason, strict, fit = self.iterate(row, temp, initial, stream, common)
+                          initial_id=initial_id, seed_mm=self.settings["seed_mm"], build=self.build,
+                          cut=self.settings["search_cut"], preferred_mm=self.settings["preferred_mm"])
+            geometry, status, reason, approved, fit = self.iterate(row, temp, initial, stream, common)
             gh = set_replay.geometry_hash(geometry)
             cid = f"{self.rid}-{name}-{gh}"
             final = temp/"final"
             final.mkdir()
             stats = set_replay.replay(final, stream, geometry, self.mask, **common,
                                       iteration=len(row["history"]), calibration_id=cid,
-                                      status=status, final=True, cut=STRICT, preferred_mm=1.)
-            if strict is not None:
-                _compare(strict, stats)
+                                      status=status, final=True)
+            if approved is not None:
+                _compare(approved, stats)
             root = final/"reconstructed.root"
             if not root.stat().st_size or digest(stream) != row["wire_sha256"]:
                 raise ValueError("Missing ROOT output or changed input")
@@ -203,59 +205,41 @@ class Coordinator:
     def iterate(self, row, temp, initial, stream, common):
         if row["close_reason"] == "end":
             return initial, "INCOMPLETE", "End of input before limit", None, None
-        stage, geometry, previous = 0, initial, None
-        # Relaxed association is local. No loose fit can become an applied calibration.
-        cut = STRICT if row["initial_id"] != self.v0 else self.settings["search_cut"]
+        stage, geometry, previous_tracks = 0, initial, None
         highest_update = -1
         reason = "Iteration limit reached"
         for i in range(self.settings["iterations"]):
             trial = temp/f"iteration-{i}"
             trial.mkdir()
-            stats = set_replay.replay(trial, stream, geometry, self.mask, **common, iteration=i,
-                                      cut=cut, preferred_mm=3. if cut > STRICT else 1.)
+            stats = set_replay.replay(trial, stream, geometry, self.mask, **common, iteration=i)
             fit = set_fit.fit_set(trial, set_replay.layer_x_mm(geometry), self.build,
                                   stage=stage, policy=self.settings["policy"])
             if fit["tracks"] != stats["tracks"]:
                 raise ValueError("ACTS and Mille track counts differ")
-            lost = previous and cut == previous[0] and stats["tracks"] < .8*previous[1]
-            if lost:
+            if previous_tracks is not None and stats["tracks"] < .8*previous_tracks:
                 fit.update(status="rejected", reason="More than 20% of selected tracks lost",
                            delta=[[0.]*6 for _ in range(6)])
             if fit["status"] == "stable" and fit["stage"] < highest_update:
                 fit.update(status="rejected", reason="Previously fitted axes no longer observable")
-            step = dict(stats, iteration=i, cut=cut, **{k:fit[k] for k in (
+            step = dict(stats, iteration=i, cut=common["cut"], **{k:fit[k] for k in (
                 "stage", "reason", "status", "metrics", "delta", "errors", "trials")})
-            if fit["status"] == "stable" and cut > STRICT:
-                step.update(status="trial", reason="Requires strict ACTS replay")
             self.report(row, history=row["history"]+[step], tracks=stats["tracks"],
                         positions=_positions(geometry), reason=fit["reason"])
             if not self.debug:
                 shutil.rmtree(trial)
-            if fit["status"] == "stable" and cut == STRICT:
+            if fit["status"] == "stable":
                 return geometry, "STABLE", fit["reason"], stats, fit
-            previous = (cut, stats["tracks"])
-            if fit["status"] == "update":
-                highest_update = max(highest_update, fit["stage"])
-                try:
-                    geometry = set_replay.compose(geometry, fit["delta"])
-                except ValueError as error:
-                    reason = f"Invalid proposed geometry: {error}"
-                    break
-                stage = fit["next_stage"]
-                if (cut > STRICT and fit["metrics"]["damping"] == 1.
-                        and fit["metrics"]["sigma_scale"] == 1.):
-                    cut = max(STRICT, cut / 10.)
-            elif lost:
+            if fit["status"] != "update":
                 reason = fit["reason"]
                 break
-            elif cut > STRICT:
-                cut = STRICT if fit["status"] == "stable" else max(STRICT, cut / 10.)
-            elif i == 0 and self.settings["search_cut"] > STRICT:
-                # A previously good geometry can become obsolete after a detector move.
-                cut = self.settings["search_cut"]
-            else:
-                reason = fit["reason"]
+            previous_tracks = stats["tracks"]
+            highest_update = max(highest_update, fit["stage"])
+            try:
+                geometry = set_replay.compose(geometry, fit["delta"])
+            except ValueError as error:
+                reason = f"Invalid proposed geometry: {error}"
                 break
+            stage = fit["next_stage"]
         return initial, "NOT_CONVERGED", reason+"; retained initial calibration", None, None
 
 

@@ -15,7 +15,7 @@ def sample():
                 cut=150, decisions=dict(outlier=11, nonFiniteDerivative=3),
                 delta=[[0, .012, -.025, 0, 0, 0]] * 6, errors=[[None, .001, .002, None, None, None]] * 6,
                 status="update", reason="Held-out TFs favor a local trial")
-    stable = dict(step, iteration=2, stage=3, cut=15, chi2_ndf=1.2, residual_um=6.3, status="stable",
+    stable = dict(step, iteration=2, stage=3, cut=150, chi2_ndf=1.2, residual_um=6.3, status="stable",
                   reason="Bounded shifts and validated residuals", delta=[[0] * 6] * 6,
                   errors=[[.002, .001, .001, .0001, .0002, .0001]] * 6)
     first = dict(set_id=0, first_tf=10, last_tf=200, initial_id="nominal",
@@ -58,9 +58,11 @@ class SetMonitorTest(unittest.TestCase):
         feed = server.feed(route, self.run / "snapshots", [sidecar, sidecar], None)
         self.assertEqual(feed, {"enabled": True, "runs": [doc]})
         from visualization.mosaix.set_monitor import _step
-        shown = _step(dict(chi2_ndf=1.4, metrics=dict(chi2_ndf=2.7, common_tfs=80,
+        shown = _step(dict(chi2_ndf=1.4, metrics=dict(chi2_ndf=2.7, common_tfs=2, parent_tfs=100,
                            sigma_scale=1., pede_status="1", ignored="private")))
         self.assertEqual(shown["quality"]["chi2_ndf"], 2.7)
+        self.assertEqual(shown["quality"]["common_tfs"], 2)
+        self.assertEqual(shown["quality"]["parent_tfs"], 100)
         self.assertEqual(shown["chi2_ndf"], 1.4)
         self.assertNotIn("ignored", shown["quality"])
 

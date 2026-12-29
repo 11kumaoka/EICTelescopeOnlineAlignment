@@ -5,7 +5,7 @@ import shutil
 import sys
 
 from calibration.alignment.set_intervals import intervals, read, set_windows
-from calibration.alignment.set_runner import STRICT
+from calibration.alignment.set_runner import MIN_SEARCH_CUT
 from calibration.reconstruction.set_replay import geometry_hash
 from research_common import digest, write_json
 
@@ -21,7 +21,7 @@ def configure(args):
     if args.set_seconds is not None:
         set_windows(args.set_seconds)
     if not (1 <= args.jobs <= 32 and 1 <= args.iterations <= 1000 and args.tracks > 0
-            and STRICT <= args.search_cut < math.inf):
+            and MIN_SEARCH_CUT <= args.search_cut < math.inf):
         raise ValueError("Invalid set limits or CKF search cut")
     cfg = dict(tracks=args.tracks, seconds=args.set_seconds, iterations=args.iterations,
                jobs=args.jobs, debug=args.debug, search_cut=args.search_cut)
@@ -99,11 +99,13 @@ def verify(output, run, *, first_only=False):
                 or receipt["mask_sha256"] != initial["mask_sha256"]
                 or receipt["geometry_hash"] != geometry_hash(receipt["geometry"])):
             raise ValueError(f"Inconsistent set output {index}")
+        if any(step["cut"] != initial["settings"]["search_cut"] for step in row["history"]):
+            raise ValueError("Tracking cut changed during set replay")
         if row["status"] == "STABLE":
-            if (not row["history"] or row["history"][-1]["cut"] != STRICT
+            if (not row["history"]
                     or row["history"][-1]["status"] != "stable"
                     or row["history"][-1]["accepted_digest"] != receipt["final"]["accepted_digest"]):
-                raise ValueError("Stable result has no matching strict replay")
+                raise ValueError("Stable result has no matching final replay")
             known[row["calibration_id"]] = receipt["geometry_hash"]
             stable += 1
         elif receipt["geometry_hash"] != known[row["initial_id"]]:

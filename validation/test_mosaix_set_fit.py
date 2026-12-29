@@ -27,7 +27,7 @@ class SetFitTest(unittest.TestCase):
         self.error_scale = 1.
 
     def sample(self, *, shift=0., spread=.08, n=60, children=1, partial=0,
-               centers=X, dx=None, noise=0., yzrx=None):
+               centers=X, dx=None, noise=0., yzrx=None, vary_missing=False):
         rng = np.random.default_rng(567)
         scatter = np.random.default_rng(9).normal(size=(n, 6, 2))*noise
         x = np.asarray(centers) - np.mean(centers)
@@ -40,9 +40,9 @@ class SetFitTest(unittest.TestCase):
         with self.binary.open("wb") as stream:
             for i in range(n):
                 tf, event = divmod(i, children)
-                used = [j for j in range(6) if j != 3 or i >= partial]
-                entry = dict(track=0, record=i, used_layers=used,
-                             excluded_layers=[3] if i < partial else [])
+                missing = [1 + i % 4 if vary_missing else 3] if i < partial else []
+                used = [j for j in range(6) if j not in missing]
+                entry = dict(track=0, record=i, used_layers=used, excluded_layers=missing)
                 events.append(dict(run=93, tf=tf, event=event, version=0, tracks=[entry]))
                 sy, sz = rng.normal(size=2)*spread
                 y0, z0 = rng.normal(size=2)*6.
@@ -99,13 +99,14 @@ class SetFitTest(unittest.TestCase):
         json.dumps(result, allow_nan=False)
         return result
 
-    def cold_closure(self):
+    def cold_closure(self, partial=0):
         """Same rays and noise per iteration. Absolute X scale needs a survey."""
         x = np.array([250., 300., 350., 375., 400., 450.])
         target = np.array([250., 280.35, 316.23, 375.22, 413.67, 450.])
         yzrx, stage = np.zeros((6, 3)), 0
         for i in range(12):
-            self.sample(shift=.025, spread=.025, centers=x, dx=target-x, n=100, noise=.006, yzrx=yzrx)
+            self.sample(shift=.025, spread=.025, centers=x, dx=target-x, n=100, noise=.006,
+                        yzrx=yzrx, partial=partial, vary_missing=True)
             out = set_fit.fit_set(self.root, x, self.root, stage=stage)
             if i == 0:
                 self.assertGreater(out['metrics']['sigma_scale'], 1.)
@@ -129,11 +130,13 @@ class SetFitTest(unittest.TestCase):
     def test_centimetre_beam_error(self):
         with patch.object(versioned_pede, 'run_pede', side_effect=self.kkt):
             self.cold_closure()
+            self.cold_closure(partial=98)
 
     def test_damped_update_with_partial_tracks(self):
         dy = self.sample(shift=1.2, partial=10)
         out = self.fit()
         self.assertEqual(out['status'], 'update')
+        self.assertEqual(out['metrics']['parent_tfs'], 60)
         self.assertEqual(out['metrics']['common_tfs'], 50)
         self.assertEqual(out['metrics']['rank'], 8)
         delta = np.asarray(out['delta'])
@@ -141,6 +144,30 @@ class SetFitTest(unittest.TestCase):
         np.testing.assert_allclose(delta[:, [0, 2, 3, 4, 5]], 0., atol=1e-9)
         self.assertLess(abs(np.sum(delta)), 1e-7)
         self.assertGreater(out['metrics']['cv_gain'], 0.)
+
+    def test_five_layer_only_can_fit_and_validate(self):
+        dy = self.sample(shift=.025, n=100, partial=100, vary_missing=True)
+        out = self.fit()
+        self.assertEqual(out["status"], "update")
+        self.assertEqual(out["metrics"]["parent_tfs"], 100)
+        self.assertEqual(out["metrics"]["common_tfs"], 0)
+        # An exact transverse correction removes the entire profiled cost.
+        self.assertAlmostEqual(out["metrics"]["cv_gain"], out["metrics"]["chi2_ndf"])
+        np.testing.assert_allclose(np.array(out["delta"])[:, 1], dy, atol=2e-8)
+        self.sample(n=100, partial=100, vary_missing=True)
+        self.assertEqual(self.fit()["status"], "stable")
+
+    def test_missing_layer_and_duplicate_parents_still_block_fit(self):
+        self.sample(n=100, partial=100)
+        with patch.object(versioned_pede, "run_pede") as run:
+            out = set_fit.fit_set(self.root, X, self.root)
+            self.assertEqual(out["status"], "unobservable")
+            self.assertIn("Fewer than five", out["reason"])
+            self.sample(n=100, partial=100, vary_missing=True, children=10)
+            out = set_fit.fit_set(self.root, X, self.root)
+            self.assertEqual(out["metrics"]["parent_tfs"], 10)
+            self.assertEqual(out["status"], "unobservable")
+            run.assert_not_called()
 
     def test_stages_and_covariance(self):
         self.sample()
@@ -215,8 +242,9 @@ class SetFitTest(unittest.TestCase):
             prefix()
         except FileNotFoundError:
             self.skipTest('requires Pede')
-        dy = self.sample(shift=.015)
-        out = set_fit.fit_set(self.root, X, self.root)
-        self.assertEqual(out['status'], 'update')
-        np.testing.assert_allclose(np.array(out['delta'])[:, 1], dy, rtol=1e-4, atol=2e-8)
+        for partial in (0, 98, 100):
+            dy = self.sample(shift=.015, n=100, partial=partial, vary_missing=True)
+            out = set_fit.fit_set(self.root, X, self.root)
+            self.assertEqual(out['status'], 'update')
+            np.testing.assert_allclose(np.array(out['delta'])[:, 1], dy, rtol=1e-4, atol=2e-8)
         self.cold_closure()

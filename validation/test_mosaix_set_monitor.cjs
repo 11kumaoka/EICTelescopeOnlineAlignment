@@ -72,6 +72,19 @@ test('saved report selects iterations, rejection reasons and stable calibrations
   assert.doesNotMatch(history, /#1/);
 });
 
+test('accepted parent TFs and six-layer TFs are distinct and old reports still render', () => {
+  const root = panel(false);
+  const feed = JSON.parse(source.textContent);
+  const step = feed.runs[0].sets.at(-1).history[0];
+  step.quality = {parent_tfs:100, common_tfs:2};
+  root.update(feed);
+  assert.match(root.text(), /Accepted parent TFs 100 · Six-layer TFs 2/);
+  delete step.quality.parent_tfs;
+  root.update(feed);
+  assert.match(root.text(), /Six-layer TFs 2/);
+  assert.doesNotMatch(root.text(), /Accepted parent TFs/);
+});
+
 test('live feed hides on older runs and pins a set across progress updates', () => {
   const root = panel(false);
   root.update({enabled:false, runs:[]});

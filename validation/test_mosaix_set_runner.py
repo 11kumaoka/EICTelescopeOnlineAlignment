@@ -96,7 +96,8 @@ class SetTests(unittest.TestCase):
         first, second, tail = result["sets"]
         self.assertEqual(first["status"],"STABLE")
         self.assertEqual(len({c["wire"] for c in self.calls[:3]}),1)
-        self.assertEqual([c["cut"] for c in self.calls[:3]],[150.,15.,15.])
+        self.assertEqual({(c["cut"], c["preferred_mm"], c["seed_mm"]) for c in self.calls},
+                         {(150., 3., 5.)})
         self.assertNotEqual(self.calls[0]["geometry"],self.calls[1]["geometry"])
         self.assertEqual(self.calls[1]["geometry"],self.calls[2]["geometry"])
         self.assertEqual(second["initial_id"],first["calibration_id"])
@@ -192,21 +193,34 @@ class SetTests(unittest.TestCase):
                         metrics=dict(damping=1.,sigma_scale=40.))
         with patch.object(runner.set_replay,"replay",self.replay), \
              patch.object(runner.set_fit,"fit_set",side_effect=[
-                 proposal, self.fit(), self.fit(), self.fit(), self.fit()]):
+                 proposal, self.fit()]):
             coord = runner.Coordinator(self.source,self.output,tracks=1,search_cut=150.)
             row, = coord.process(first_only=True)["sets"]
-        self.assertEqual([s["cut"] for s in row["history"]],[150.,150.,15.])
+        self.assertEqual([s["cut"] for s in row["history"]],[150.,150.])
         self.assertIn("no longer observable",row["reason"])
         self.assertEqual(row["status"],"NOT_CONVERGED")
         self.assertEqual(self.calls[-1]["geometry"],read(self.geometry))
 
-    def test_broad_trial_requires_identical_strict_replay(self):
+    def test_final_replay_uses_same_tracking_settings(self):
         with patch.object(runner.set_replay,"replay",self.replay), \
              patch.object(runner.set_fit,"fit_set",return_value=self.fit()):
             runner.Coordinator(self.source,self.output,tracks=1).process(first_only=True)
-        self.assertEqual([s["cut"] for s in self.calls],[10000.,15.,15.])
-        self.assertEqual([s.get("final",False) for s in self.calls],[False,False,True])
+        self.assertEqual([s["cut"] for s in self.calls],[10000.,10000.])
+        self.assertEqual([s.get("final",False) for s in self.calls],[False,True])
         self.assertEqual(run93_sets.verify(self.output,self.source,first_only=True)["stable"],1)
+
+    def test_insufficient_data_does_not_trigger_another_cut(self):
+        with patch.object(runner.set_replay, "replay", self.replay), \
+             patch.object(runner.set_fit, "fit_set", return_value=self.fit("unobservable")) as solve:
+            coord = runner.Coordinator(self.source, self.output, tracks=1, search_cut=1200.)
+            row, = coord.process(first_only=True)["sets"]
+        solve.assert_called_once()
+        self.assertEqual(row["status"], "NOT_CONVERGED")
+        self.assertIn("unobservable", row["reason"])
+        self.assertEqual(len(row["history"]), 1)
+        self.assertEqual([s["cut"] for s in self.calls], [1200., 1200.])
+        self.assertEqual(self.calls[-1]["geometry"], read(self.geometry))
+        self.assertTrue(self.calls[-1]["final"])
 
     def test_cleanup_only_owned_verified_capture(self):
         with patch.object(runner.set_replay,"replay",self.replay), \

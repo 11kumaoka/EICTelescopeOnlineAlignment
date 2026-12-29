@@ -156,6 +156,7 @@ function setAlignmentView(panel, standalone) {
           if (step.quality) {
             const q = step.quality;
             selected.append(node('small', 'Mille χ²/NDF ' + decimal(q.chi2_ndf) +
+              (q.parent_tfs == null ? '' : ' · Accepted parent TFs ' + count(q.parent_tfs)) +
               ' · Six-layer TFs ' + count(q.common_tfs) + ' · Rank ' + count(q.rank) +
               ' · Validation gain ' + decimal(q.cv_gain) + ' ± ' + decimal(q.cv_gain_se)));
             selected.append(node('small', 'Pede status ' + (q.pede_status ?? 'unavailable') +

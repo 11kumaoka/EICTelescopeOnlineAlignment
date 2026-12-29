@@ -187,7 +187,7 @@ def _scale(values, bounds):
 
 
 def _cross_validate(rows, keys, q, rules, bounds):
-    """Fit all but one contiguous group of TFs. Score full tracks in that group."""
+    """Score the same accepted tracks as Pede, with one vote per held-out TF."""
     folds = np.array_split(sorted({row[0] for row in rows}), rules["folds"])
     gains = []
     for group in folds:
@@ -199,8 +199,9 @@ def _cross_validate(rows, keys, q, rules, bounds):
         delta *= _scale(delta, bounds)
         score = {}
         for tf, block, normal, rhs, _ in rows:
-            if tf in held and len(block) == 12:
-                gain = (2*delta@rhs[keys] - delta@normal[np.ix_(keys, keys)]@delta) / 8
+            if tf in held:
+                # Two coordinates per measured layer minus four local track parameters.
+                gain = (2*delta@rhs[keys] - delta@normal[np.ix_(keys, keys)]@delta) / (len(block)-4)
                 score.setdefault(tf, []).append(gain)
         gains.extend(np.mean(values) for values in score.values())
     return float(np.mean(gains)), float(np.std(gains, ddof=1) / np.sqrt(len(gains)))
@@ -223,10 +224,11 @@ def _sigma_scale(rows, keys, delta):
 
 
 def _result(stage, rows, rms):
+    parents = len({tf for tf, *_ in rows})
     full_tfs = len({tf for tf, block, *_ in rows if len(block) == 12})
     dof = sum(len(block) - 4 for _, block, *_ in rows)
     metrics = dict(chi2_ndf=sum(row[4] for row in rows)/dof if dof else None,
-                   residual_rms_mm=rms, common_tfs=full_tfs, rank=None, condition_number=None,
+                   residual_rms_mm=rms, parent_tfs=parents, common_tfs=full_tfs, rank=None, condition_number=None,
                    cv_gain=None, cv_gain_se=None, damping=None, pede_status=None, sigma_scale=None)
     return dict(status="unobservable", reason="", stage=stage, next_stage=stage, tracks=len(rows),
                 axes=[], labels=[], delta=[[0.]*6 for _ in range(6)], errors=[[None]*6 for _ in range(6)],
@@ -235,8 +237,8 @@ def _result(stage, rows, rms):
 
 def _stage(root, rows, identity, mapping, x, build, timeout, rules, result):
     stage, metrics = result["stage"], result["metrics"]
-    if metrics["common_tfs"] < rules["min_common"]:
-        raise _Weak("Too few independent six-layer parent TFs")
+    if metrics["parent_tfs"] < rules["min_common"]:
+        raise _Weak("Too few independent parent TFs with accepted tracks")
     keys, labels, q, constraints = _model(identity, x, mapping, stage)
     if any(sum(any(label in row[3] for row in block) for _, block, *_ in rows) < 5 for label in labels):
         raise _Weak("Fewer than five tracks for an active Pede parameter")

@@ -110,8 +110,8 @@ FIVE_POINT = ("recovery", "cold", "direct")
 
 
 def seed_radii(profile):
-    # Initial survey and direct replay have no track-based pose corrections.
-    preferred = 3. if profile in ("survey", "direct") else 1.
+    from calibration.alignment.set_runner import PREFERRED_SEED_MM
+    preferred = PREFERRED_SEED_MM if profile in ("survey", "direct") else 1.
     return {"preferred_seed_residual_mm": preferred, "max_residual": SEED_RADIUS_MM}
 
 
@@ -172,7 +172,7 @@ def prepare(folder, profile="standard", coarse_from=None, freeze=False, tracks=D
         check(profile=="direct" and freeze and sets["tracks"]==tracks and set_seconds is None,
               "Set replay requires a dedicated acquisition pass")
         c["tracking"]["chi2_cut_off"] = sets["search_cut"]
-        print("Provisional CKF cut", sets["search_cut"], "· final cut 15 · set options", sets, flush=True)
+        print("Fixed CKF cut", sets["search_cut"], "· set options", sets, flush=True)
     rc._validate(c)
     if tracks < 15 and not freeze:
         print("Fitting only: fewer than 15 independent parent TFs cannot approve an update.", flush=True)

@@ -44,7 +44,7 @@ def _step(record):
                    metrics=("cut", "chi2_ndf", "residual_um"), arrays=("delta", "errors"))
     if "common_tfs" in record.get("metrics", {}):
         step["quality"] = _fields(record["metrics"], text=("pede_status", "warning"),
-                                  counts=("common_tfs", "rank"), metrics=(
+                                  counts=("parent_tfs", "common_tfs", "rank"), metrics=(
                                       "sigma_scale", "cv_gain", "cv_gain_se", "chi2_ndf"))
     if "decisions" in record:
         step["decisions"] = _fields(record["decisions"], counts=(
