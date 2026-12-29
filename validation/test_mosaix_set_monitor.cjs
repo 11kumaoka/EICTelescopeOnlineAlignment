@@ -38,12 +38,13 @@ function report() {
 }
 
 const source = report();
-function panel(offline) {
+function panel(offline, notify) {
   const root = new Node('section');
-  const document = {createElement:tag => new Node(tag), createElementNS:(_, tag) => new Node(tag),
+  const document = {dispatchEvent:notify, createElement:tag => new Node(tag), createElementNS:(_, tag) => new Node(tag),
     getElementById:id => id === 'set-alignment' ? root : (offline ? source : null),
     addEventListener(name, fn) { assert.equal(name, 'DOMContentLoaded'); fn(); }};
-  vm.runInNewContext(source.script, {document, Option:Node, pollAlignment(url, target, label, fn) {
+  class CustomEvent { constructor(type, {detail}) { Object.assign(this, {type,detail}); } }
+  vm.runInNewContext(source.script, {document, CustomEvent, Option:Node, pollAlignment(url, target, label, fn) {
     assert.ok(!offline);
     assert.equal(url, '/set_alignment.json');
     assert.equal(root, target);
@@ -55,6 +56,8 @@ function panel(offline) {
 test('saved report selects iterations, rejection reasons and stable calibrations with units', () => {
   const root = panel(true);
   assert.match(root.text(), /2 \/ 3 stable/);
+  assert.match(root.text(), /No verified final residual histograms available/);
+  assert.doesNotMatch(root.table('Iterations').text(), /RMS/);
   assert.match(root.text(), /Peak 3 MiB/);
   assert.match(root.text(), /Outlier 11 · Non-finite derivative 3/);
   assert.match(root.text(), /Initial selection 100/);
@@ -77,13 +80,18 @@ test('accepted parent TFs and six-layer TFs are distinct and old reports still r
   const root = panel(false);
   const feed = JSON.parse(source.textContent);
   const step = feed.runs[0].sets.at(-1).history[0];
+  step.residual_um = 12345.67;
   step.quality = {parent_tfs:100, common_tfs:2};
   root.update(feed);
+  assert.doesNotMatch(root.text(), /RMS|12345\.67/);
   assert.match(root.text(), /Accepted parent TFs 100 · Six-layer TFs 2/);
   delete step.quality.parent_tfs;
   root.update(feed);
   assert.match(root.text(), /Six-layer TFs 2/);
   assert.doesNotMatch(root.text(), /Accepted parent TFs/);
+  feed.runs[0].sets = feed.runs[0].sets.filter(s => s.status !== 'STABLE');
+  root.update(feed);
+  assert.match(root.text(), /No stable sets in this run/);
 });
 
 test('live feed hides on older runs and pins a set across progress updates', () => {
@@ -192,4 +200,97 @@ test('track set scatter shows raw, normalized or layer means, iterations, stable
   assert.equal(graph(other, 'Mean χ²/NDF').length, 4);
   select(other, 'Metric', 0);
   assert.equal(graph(other, 'Mean χ² per track').length, 3);
+});
+
+test('geometry convergence stays provisional until replay approval, with separate NDF totals', () => {
+  const root = panel(false), feed = JSON.parse(source.textContent), run = feed.runs[0];
+  const set = run.sets[0], step = set.history.at(-1);
+  run.sets = [set];
+  run.state = 'RUNNING';
+  run.chi2_diagnostic_only = true;
+  set.status = 'ITERATING';
+  delete set.calibration_id;
+  step.stage = 2;
+  step.acts_ndf_sum = 1176;
+  step.quality = {geometry_converged:true, common_tfs:98, mille_ndf_sum:784, chi2_ndf:301.5,
+    cv_rms_gain_um:-0.3, cv_rms_se_um:0.1, sigma_scale:8.2, pede_status:'1', warning:'bad measurements'};
+  root.update(feed);
+  assert.match(root.table('Track sets').text(), /ITERATING/);
+  assert.match(root.text(), /Alignment χ² is diagnostic only · CKF cut unchanged/);
+  assert.match(root.text(), /ACTS \(reported\) 1,176 · Mille \(local fit\) 784/);
+  assert.match(root.text(), /Mille χ²\/NDF 301.5/);
+  assert.match(root.text(), /Held-out RMS gain -0.3 ± 0.1 µm/);
+  assert.match(root.text(), /Pede status 1 · bad measurements · Solver error scale ×8.2/);
+  assert.doesNotMatch(root.text(), /Trial only|Validation gain/);
+  set.status = 'GEOMETRY_CONVERGED';
+  root.update(feed);
+  assert.match(root.table('Iterations').text(), /X Y Z Rx .*GEOMETRY CONVERGED/);
+  assert.doesNotMatch(root.table('Iterations').text(), /STABLE/);
+  assert.match(root.text(), /Awaiting final verification/);
+  const marker = () => graph(root, 'Mean χ²/NDF').at(-1);
+  assert.equal(marker().fill, 'none');
+  assert.match(marker().text(), /geometry converged/);
+  set.calibration_id = 'saved';
+  set.candidate_iteration = 2;
+  step.status = 'geometry_converged';
+  root.update(feed);
+  assert.match(root.table('Track sets').text(), /GEOMETRY CONVERGED · Provisional v2/);
+  assert.match(root.text(), /Not approved for later sets/);
+  assert.ok(root.table('Provisional geometry'));
+  assert.equal(root.table('Stable geometry history'), undefined);
+  assert.equal(marker().fill, 'none');
+  step.status = 'stable';
+  set.status = 'STABLE';
+  delete set.candidate_iteration;
+  root.update(feed);
+  assert.match(root.table('Iterations').text(), /STABLE/);
+  assert.ok(root.table('Stable geometry history'));
+  assert.equal(marker().fill, '#0959ec');
+  delete run.chi2_diagnostic_only;
+  root.update(feed);
+  assert.match(root.text(), /Trial only · Error scale ×8.2/);
+  assert.doesNotMatch(root.text(), /diagnostic only/);
+});
+
+test('residuals merge only verified final replays and clear on a run switch', () => {
+  const messages = [], root = panel(false, ev => messages.push(ev));
+  const feed = JSON.parse(source.textContent), run = feed.runs[0];
+  const [a, provisional, b] = run.sets;
+  function hist(value, n) {
+    const bins = Array(402).fill(0);
+    bins[Math.min(401,Math.max(0,Math.floor((value + 100) * 2) + 1))] = n;
+    return {count:n, sum:n*value, sum_squares:n*value**2, bins};
+  }
+  function residuals(v, n) {
+    return {x:Array.from({length:6}, (_,i) => hist(v+i,n)),
+            y:Array.from({length:6}, (_,i) => hist(-v-i,n))};
+  }
+  run.chi2_diagnostic_only = true;
+  a.stable_residuals = residuals(1, 3);
+  b.stable_residuals = residuals(5, 1);
+  a.stable_residuals.x[5] = hist(-101, 3);
+  b.stable_residuals.x[5] = hist(100, 1);
+  provisional.status = 'GEOMETRY_CONVERGED';
+  provisional.stable_residuals = residuals(60, 800);
+  provisional.calibration_id = 'held';
+  run.sets.push({...a,set_id:3,calibration_id:'',stable_residuals:residuals(55, 900)},
+    {...a,set_id:4,calibration_id:'bad',stable_residuals:{x:[],y:[]}});
+  feed.runs.push({...run,run_id:'Other',run_number:94,state:'RUNNING',sets:[provisional]});
+  root.update(feed);
+  assert.equal(messages.at(-1).type, 'mosaix-set-run');
+  assert.equal(messages.at(-1).detail, run);
+  assert.doesNotMatch(root.table('Iterations').text(), /RMS/);
+  const cards = () => root.all().filter(n => n.className === 'set-residual-plot');
+  assert.equal(cards().length, 12);
+  assert.match(cards()[0].text(), /L0 · Global Y .*4 entries Mean 2.000 · σ 1.732/);
+  assert.match(cards()[6].text(), /L0 · Global Z .*4 entries Mean -2.000 · σ 1.732/);
+  assert.equal(cards()[0].all().find(n => n.tag === 'path').d, 'M202 0v3h1V0ZM210 0v1h1V0Z');
+  assert.match(cards()[5].text(), /Underflow 3 · Overflow 1/);
+  assert.ok(!cards()[5].all().some(n => n.tag === 'path'));
+  select(root,'Run',1);
+  assert.equal(messages.at(-1).detail, feed.runs[1]);
+  assert.equal(cards().length, 0);
+  assert.match(root.text(), /Waiting for the first stable set/);
+  root.update({enabled:false,runs:[]});
+  assert.equal(messages.at(-1).detail,null);
 });

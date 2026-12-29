@@ -33,7 +33,7 @@ public:
         fields.at("appliedCalibrationID").get<std::string>().empty() ||
         fields.at("geometryHash").get<std::string>().size() != 64 ||
         (fields.at("alignmentStatus") != "STABLE" && fields.at("alignmentStatus") != "INCOMPLETE" &&
-         fields.at("alignmentStatus") != "NOT_CONVERGED"))
+         fields.at("alignmentStatus") != "NOT_CONVERGED" && fields.at("alignmentStatus") != "GEOMETRY_CONVERGED"))
       throw std::runtime_error("Invalid MOSAIX track set calibration");
   }
 

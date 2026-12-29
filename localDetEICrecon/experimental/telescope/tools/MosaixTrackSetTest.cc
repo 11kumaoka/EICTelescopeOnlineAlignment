@@ -24,6 +24,12 @@ int main() {
   provenance.annotate(child, "run-93-test");
   check(child["originalTFID"] == 9141u && child["tfID"] == 27u && child["trackSetID"] == 7u &&
         child["appliedCalibrationID"] == "set-7" && child["alignmentStatus"] == "STABLE");
+  auto pending = spec;
+  pending["alignmentStatus"] = "GEOMETRY_CONVERGED";
+  MosaixSetProvenance(pending).annotate(child, "run-93-test");
+  check(child["alignmentStatus"] == "GEOMETRY_CONVERGED");
+  pending["alignmentStatus"] = "ITERATING";
+  reject([&] { (void)MosaixSetProvenance(pending); });
   reject([&] { provenance.annotate(child, "run-93-other"); });
   child["tfID"] = child["inputSequence"] = 28u;
   reject([&] { provenance.annotate(child, "run-93-test"); });

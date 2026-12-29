@@ -23,6 +23,7 @@ class Node {
     const defaults = {'#tracking-points':'outlier','#tracking-residual':'radius','#tracking-layer':''};
     return this.parts[name] ??= new Node('',defaults[name]);
   }
+  querySelectorAll() { return []; }
   closest(name) { return this.querySelector(name); }
   replaceChildren(...items) { this.children = items; }
   prepend(...items) { this.children.unshift(...items); }
@@ -34,7 +35,8 @@ class Node {
   addEventListener(_, fn) { this.listeners.push(fn); }
 }
 
-async function dashboard(archive = false) {
+async function dashboard(archive = false, setMode = false) {
+  const listeners = {};
   const root = new Node();
   const get = name => root.querySelector('#' + name);
   const plots = get('plots'), tab = new Node(), timers = new Map(), calls = [];
@@ -43,6 +45,7 @@ async function dashboard(archive = false) {
   const data = {
     '/latest.json':404,
     '/tracking.json':null,
+    '/set_alignment.json':setMode ? 503 : {enabled:false,runs:[]},
     '/fits.json':{enabled:true, runs:[]},
     '/geometry.json':{enabled:true, runs:[]},
     '/statistics.json':[{session:'statistics-sample', samples:[{run_id:'run93',run_number:93,
@@ -51,9 +54,12 @@ async function dashboard(archive = false) {
       events:[1,2].map(event=>({run:93,tf:1,event,version:0,tracks:[],clusters:0,raw:[],otherClusters:[]}))}
   };
   const context = vm.createContext({
-    window:{mosaixArchive:archive,addEventListener(){}}, AbortSignal, daqPlanes:null, Option:Node,
+    window:{mosaixArchive:archive,mosaixSetMode:setMode,addEventListener(){}}, AbortSignal, daqPlanes:null, Option:Node,
     JSROOT:{ObjectPainter:class {addColor(){}}},
-    document:{getElementById:get,querySelector:name=>root.querySelector(name),
+    CustomEvent:class { constructor(type,{detail}) { this.type = type; this.detail = detail; } },
+    document:{getElementById:id=>id==='set-summary' ? null : get(id),querySelector:name=>root.querySelector(name),
+      addEventListener:(event,fn)=>{listeners[event]=fn;},
+      dispatchEvent:event=>listeners[event.type]?.(event),
       querySelectorAll:()=>[tab],createElement:()=>new Node(),createElementNS:()=>new Node()},
     clearTimeout:fn=>timers.delete(fn),setTimeout(fn,ms){timers.set(fn,ms);return fn;},
     async fetch(url) {
@@ -66,8 +72,9 @@ async function dashboard(archive = false) {
     }
   });
   const run = src => vm.runInContext(src,context);
-  for (const file of ['alignment','fits','geometry','statistics','events','tracking','subtf','dashboard'])
+  for (const file of ['alignment','set_alignment','fits','geometry','statistics','events','tracking','subtf','dashboard'])
     run(fs.readFileSync(path.join(__dirname,'../visualization/mosaix',file+'.js'),'utf8'));
+  listeners.DOMContentLoaded();
   await new Promise(setImmediate);
   const select = async view => {
     plots.dataset.view = view;
@@ -80,7 +87,7 @@ async function dashboard(archive = false) {
 
 test('unseen tabs retain results during disconnect and clear stale warnings on identical recovery',async()=>{
   const {get,data,select,warnings,timers} = await dashboard();
-  assert.equal([...timers.values()].filter(t=>t===30000).length,5);
+  assert.equal([...timers.values()].filter(t=>t===30000).length,6);
   for (const [view,feeds] of [['events',['events']],['alignment',['fits','geometry']],['statistics',['statistics']]]) {
     const previous = feeds.map(feed=>get(feed).children[0]);
     assert.ok(previous.every(Boolean));
@@ -155,10 +162,11 @@ test('failed-run state and interrupted selection are explicit, masks are protect
 test('archive loads each feed on demand once, with no live polling or mask changes',async()=>{
   const {get,run,select,calls,timers} = await dashboard(true);
   assert.equal(get('toggle').hidden,true);
+  assert.equal(run('views.tracks().filter(item=>item.residual).length'),12);
   assert.equal(run('canApplyMask({live:true})'),false);
   assert.deepEqual(calls,['/latest.json']);
   for (const view of ['events','alignment','statistics','tracks','events','alignment']) await select(view);
-  assert.deepEqual(calls,['/latest.json','/events.json','/fits.json','/geometry.json','/statistics.json','/tracking.json']);
+  assert.deepEqual(calls,['/latest.json','/events.json','/fits.json','/geometry.json','/set_alignment.json','/statistics.json','/tracking.json']);
   assert.equal(timers.size,0);
 });
 
@@ -228,6 +236,59 @@ test('tracks diagnostics separate versions, point types, stages and preserve fil
   assert.match(textOf(part('.count')),/6 events/);
 });
 
+
+for (const archive of [false,true]) test((archive ? 'saved' : 'live') +
+    ' Tracks loads only stable residuals before Alignment has been opened',async()=>{
+  const {get,run,data,select,warnings,calls} = await dashboard(archive,true);
+  const panel = get('stable-track-residuals');
+  assert.equal(panel.hidden,false);
+  assert.equal(get('plots').dataset.setMode,'true');
+  assert.equal(run('views.tracks().filter(item=>item.residual).length'),0);
+  const stats = run(`trackStats({entries:{track_chi2:1,track_chi2_ndf:1,track_ndf:1,
+    track_measurements:1,tracks_per_event:2}},views.tracks())`);
+  assert.match(textOf(stats),/Resolved tracks 1/);
+  assert.doesNotMatch(textOf(stats),/residuals/);
+  const item={n:1,chi2:[0,1]};
+  data['/tracking.json']={versions:{0:{events:1,tracks:1,noTrack:{},attempts:{},decisions:{},
+    acceptedWithOutliers:0,withOutliers:0,layers:[{used:item,outlier:item}]}},edges:{chi2:[15]}};
+  if (archive) assert.deepEqual(calls,['/latest.json']);
+  else {
+    await select('tracks');
+    assert.match(warnings('sets'),/503/);
+    assert.match(textOf(panel),/Waiting/);
+  }
+  const hist={count:1,sum:1,sum_squares:1,bins:Array(402).fill(0)};
+  hist.bins[203]=1;
+  const stable={set_id:0,status:'STABLE',history:[],calibration_id:'v-test',
+    stable_residuals:{x:Array(6).fill(hist),y:Array(6).fill(hist)}};
+  const candidate={...stable,set_id:1,status:'NOT_CONVERGED'};
+  const feed = {enabled:true,runs:[{run_id:'r',run_number:93,state:'RUNNING',chi2_diagnostic_only:true,
+    sets:[stable,candidate]}]};
+  data['/set_alignment.json']=feed;
+  await select('tracks');
+  assert.equal(warnings('tracks')+warnings('sets'),'');
+  const diagnostics=get('tracking-diagnostics').children[0];
+  assert.doesNotMatch(diagnostics.innerHTML,/tracking-residual/);
+  assert.match(textOf(diagnostics.querySelector('.tracking-charts')),/Cluster χ²/);
+  assert.equal(diagnostics.querySelector('.tracking-charts').children.length,1);
+  assert.match(textOf(panel),/1 \/ 1 stable sets/);
+  assert.equal(textOf(panel).match(/1 entries/g).length,12);
+  assert.match(textOf(panel),/L5 · Global Z/);
+  if (archive) {
+    await select('alignment');
+    assert.equal(calls.filter(url=>url==='/set_alignment.json').length,1);
+  } else {
+    assert.ok([...get('plots').children].some(n=>n.dataset.feed==='sets'));
+    data['/set_alignment.json']=new TypeError('Offline');
+    await select('tracks');
+    assert.match(warnings('sets'),/Stale data/);
+    assert.match(textOf(panel),/1 \/ 1 stable sets/);
+    data['/set_alignment.json']={enabled:false,runs:[]};
+    await select('tracks');
+    assert.match(textOf(panel),/Waiting/);
+    assert.doesNotMatch(textOf(panel),/entries/);
+  }
+});
 
 test('timed fits use actual track counts, cumulative plot coordinates and the sealed subset', async()=>{
   const {get,data,select,warnings} = await dashboard();

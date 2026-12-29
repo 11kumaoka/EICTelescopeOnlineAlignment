@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from calibration.reconstruction import mosaix, set_replay as sr
+from calibration.reconstruction.set_residuals import valid_residuals
 from geometry.mosaix import Geometry, load_config
 from geometry.transforms import rotation_exp
 from research_common import REPO
@@ -79,10 +80,14 @@ class SetReplayTest(unittest.TestCase):
     def _journals(self, out):
         (out / 'mille').mkdir()
         (out / 'mille/v0.bin').write_bytes(b'test')
-        (out / 'mille/surfaces.json').write_text(json.dumps([dict(surface=91+j, layer=j) for j in range(6)]))
-        track = dict(states=[dict(residualMM=[.003, -.004], surface=91+j) for j in [5,4,3,1,0]],
+        mapping = [dict(surface=91+j, layer=j, tile=7 if j == 3 else 0) for j in range(6)]
+        (out / 'mille/surfaces.json').write_text(json.dumps(mapping))
+        track = dict(measurements=5, states=[dict(residualMM=[.003, -.004], surface=91+j) for j in [5,4,3,1,0]],
                      measurementChi2=[1., 1., 1., 2., 3.], chi2=8., ndf=4)
-        rows = [dict(tfID=1, eventID=1, alignmentDecisions=['outlier'], resolvedTracks=[{}], alignmentTracks=[]),
+        # These measurements still count in the resolved sample. The two outliers do not.
+        other = dict(measurements=4, states=[dict(residualMM=[.105, .012], surface=91+j)
+                                            for j in [0, 2, 3, 5]], outlierIndices=[1, 4])
+        rows = [dict(tfID=1, eventID=1, alignmentDecisions=['outlier'], resolvedTracks=[other], alignmentTracks=[]),
                 dict(tfID=1, eventID=0, alignmentDecisions=['accepted'], resolvedTracks=[track], alignmentTracks=[track])]
         write_rows(out / 'tracks.jsonl', rows)
         write_rows(out / 'mille/events.jsonl', [dict(run=93, tf=1, event=i, version=0, sequence=1,
@@ -119,8 +124,27 @@ class SetReplayTest(unittest.TestCase):
             self.assertEqual(result['mean_chi2'], 8.)
             self.assertEqual(result['layer_chi2'], [3., 2., None, 1., 1., 1.])
             self.assertAlmostEqual(result['residual_um'], math.sqrt(12.5))
-            self.assertEqual(result, run('final', final=True, calibration_id='cal-7', status='STABLE'))
+            self.assertEqual(result['acts_ndf_sum'], 4)
+            self.assertNotIn('stable_residuals', result)
+            final = run('final', final=True, calibration_id='cal-7', status='STABLE')
             verify.assert_called_once()
+            hist = final.pop('stable_residuals')
+            self.assertEqual(result, final)
+            self.assertTrue(valid_residuals(hist))
+            for axis in hist.values():
+                self.assertEqual([h['count'] for h in axis], [2, 1, 1, 2, 1, 2])
+                for h in axis:
+                    self.assertEqual(len(h['bins']), 402)
+                    self.assertEqual(sum(h['bins']), h['count'])
+            self.assertEqual(hist['x'][0]['bins'][0], 1)
+            self.assertAlmostEqual(hist['x'][0]['sum'], -108.)
+            self.assertAlmostEqual(hist['x'][0]['sum_squares'], 105.**2 + 3.**2)
+            self.assertAlmostEqual(hist['y'][0]['sum'], 8.)
+            for status in ('NOT_CONVERGED', 'INCOMPLETE', 'GEOMETRY_CONVERGED'):
+                self.assertEqual(result, run(status, final=True, calibration_id='cal-7', status=status))
+            verify.side_effect = sr.subprocess.CalledProcessError(1, 'verify')
+            with self.assertRaisesRegex(RuntimeError, 'PODIO verification failed'):
+                run('bad-root', final=True, calibration_id='cal-7', status='STABLE')
             with self.assertRaises(ValueError):
                 run('trial')
             with self.assertRaises(ValueError):
@@ -131,6 +155,50 @@ class SetReplayTest(unittest.TestCase):
         meta = json.loads((self.root/'final/provenance.json').read_text())
         self.assertEqual(meta['geometryHash'], sr.geometry_hash(self.config))
         self.assertEqual((meta['initialCalibrationID'], meta['appliedCalibrationID']), ('from-5', 'cal-7'))
+
+    def test_residual_projection_uses_corrected_tile_and_layer(self):
+        self.config['flip_layers_x'] = [3]
+        delta = [[0.] * 6 for _ in range(6)]
+        delta[3] = [1.1, -.5, .4, .01, -.004, .003]
+        model = Geometry(sr.compose(self.config, delta), pose='corrected')
+        self._journals(self.root)
+        hist = sr._statistics(self.root, 2, 93, stable_model=model)['stable_residuals']
+        pose = model.tile_pose(3, 7)
+        # Transform two positions independently to check both projections and origin cancellation.
+        hit = pose.apply((.503, .196, 0.))
+        pred = pose.apply((.5, .2, 0.))
+        second = pose.apply((.605, .212, 0.))
+        for axis, i in [('x', 1), ('y', 2)]:
+            projected = [1000 * (p[i] - pred[i]) for p in (hit, second)]
+            self.assertAlmostEqual(hist[axis][3]['sum'], sum(projected))
+            self.assertAlmostEqual(hist[axis][3]['sum_squares'], sum(v*v for v in projected))
+
+    def test_stable_residuals_require_measurement_surfaces(self):
+        rows = self._journals(self.root)
+        rows[0]['resolvedTracks'][0]['states'][0]['surface'] = 100001
+        write_rows(self.root/'tracks.jsonl', rows)
+        with self.assertRaisesRegex(ValueError, 'Unknown stable track surface'):
+            sr._statistics(self.root, 2, 93, stable_model=Geometry(self.config))
+
+    def test_residual_bin_edges_and_flow(self):
+        h = dict(count=0, sum=0., sum_squares=0., bins=[0] * 402)
+        for sample in [-100.001, -100., -99.5, -.001, 0., 99.999, 100.]:
+            sr._fill_residual(h, sample)
+        self.assertEqual([i for i, count in enumerate(h['bins']) if count], [0, 1, 2, 200, 201, 400, 401])
+        self.assertEqual(h['count'], 7)
+        with self.assertRaises(ValueError):
+            sr._fill_residual(h, float('nan'))
+
+    def test_undefined_ndf_only_disables_the_ratio(self):
+        rows = self._journals(self.root)
+        rows[1]['alignmentTracks'][0]['ndf'] = 0
+        write_rows(self.root / 'tracks.jsonl', rows)
+        stats = sr._statistics(self.root, 2, 93, stable_model=Geometry(self.config))
+        self.assertEqual(stats['tracks'], 1)
+        self.assertEqual(stats['mean_chi2'], 8.)
+        self.assertIsNone(stats['acts_ndf_sum'])
+        self.assertIsNone(stats['chi2_ndf'])
+        self.assertTrue(valid_residuals(stats['stable_residuals']))
 
     def test_stats_validate_journals_and_digest(self):
         rows = self._journals(self.root)
@@ -215,8 +283,18 @@ class SetReplayTest(unittest.TestCase):
     def test_eic_replay(self):
         trial = sr.replay(self.root/'trial', self.source, self.config, self.mask, **self.kwargs)
         self.assertGreater(trial['events'], 0)
+        for event in (self.root/'trial/mille/events.jsonl').read_text().splitlines():
+            for track in json.loads(event)['tracks']:
+                self.assertEqual(len(track['cholesky_mm']), len(track['used_layers']))
+                for a, b, c in track['cholesky_mm']:
+                    self.assertTrue(a > 0 and c > 0 and math.isfinite(a + b + c))
         self.assertFalse((self.root/'trial/reconstructed.root').exists())
         final = sr.replay(self.root/'final', self.source, self.config, self.mask, **self.kwargs,
                           final=True, calibration_id='cal-7', status='STABLE')
+        hist = final.pop('stable_residuals')
         self.assertEqual(trial, final)
+        expected = sum(t['measurements'] for row in (self.root/'final/tracks.jsonl').read_text().splitlines()
+                       for t in json.loads(row)['resolvedTracks'])
+        for axis in hist.values():
+            self.assertEqual(sum(h['count'] for h in axis), expected)
         self.assertTrue((self.root/'final/reconstructed.root').is_file())

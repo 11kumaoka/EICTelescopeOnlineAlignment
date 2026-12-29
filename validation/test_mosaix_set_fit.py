@@ -27,7 +27,8 @@ class SetFitTest(unittest.TestCase):
         self.error_scale = 1.
 
     def sample(self, *, shift=0., spread=.08, n=60, children=1, partial=0,
-               centers=X, dx=None, noise=0., yzrx=None, vary_missing=False, bad_first=False):
+               centers=X, dx=None, noise=0., yzrx=None, vary_missing=False, bad_first=False,
+               balanced=False, drift=False):
         rng = np.random.default_rng(567)
         scatter = np.random.default_rng(9).normal(size=(n, 6, 2))*noise
         x = np.asarray(centers) - np.mean(centers)
@@ -42,11 +43,21 @@ class SetFitTest(unittest.TestCase):
                 tf, event = divmod(i, children)
                 missing = [1 + i % 4 if vary_missing else 3] if i < partial else []
                 used = [j for j in range(6) if j not in missing]
-                entry = dict(track=0, record=i, used_layers=used, excluded_layers=missing)
+                entry = dict(track=0, record=i, used_layers=used, excluded_layers=missing,
+                             cholesky_mm=[[.006, 0., .006] for _ in used])
                 events.append(dict(run=93, tf=tf, event=event, version=0, tracks=[entry]))
                 sy, sz = rng.normal(size=2)*spread
                 y0, z0 = rng.normal(size=2)*6.
+                if balanced:
+                    # Opposite sensor residuals at identical track parameters in each TF.
+                    if i % 2 == 0:
+                        pair = sy, sz, y0, z0
+                    else:
+                        sy, sz, y0, z0 = pair
+                        scatter[i] = -scatter[i-1]
                 residuals = np.column_stack((sy*dx - dy, sz*dx)) + scatter[i]
+                if drift:
+                    residuals[2, 0] += .02 * (5 * i // n - 2)
                 if bad_first and i == 0:
                     residuals[2, 0] += .5
                 if yzrx is not None:
@@ -61,10 +72,10 @@ class SetFitTest(unittest.TestCase):
                     for r, local, cols in [
                             (residuals[j, 0], [1., 0., u, 0.], [sy, -1., 0., z, sy*z, -sy*y]),
                             (residuals[j, 1], [0., 1., 0., u], [sz, 0., -1., -y, sz*z, -sz*y])]:
-                        pairs.append((r, 0))
-                        pairs.extend((v, k) for k, v in enumerate(local, 1) if v)
-                        pairs.append((.006, 0))
-                        pairs.extend((v, k) for k, v in enumerate(cols, 800001+100*j) if v)
+                        pairs.append((r/.006, 0))
+                        pairs.extend((v/.006, k) for k, v in enumerate(local, 1) if v)
+                        pairs.append((1., 0))
+                        pairs.extend((v/.006, k) for k, v in enumerate(cols, 800001+100*j) if v)
                 values, labels = zip(*pairs)
                 m = len(pairs)
                 stream.write(struct.pack(f"<i{m}d{m}i", -2*m, *values, *labels))
@@ -105,7 +116,7 @@ class SetFitTest(unittest.TestCase):
         """Same rays and noise per iteration. Absolute X scale needs a survey."""
         x = np.array([250., 300., 350., 375., 400., 450.])
         target = np.array([250., 280.35, 316.23, 375.22, 413.67, 450.])
-        yzrx, stage = np.zeros((6, 3)), 0
+        yzrx, stage = np.zeros((6, 3)), set_fit.FOUR_AXIS
         for i in range(12):
             self.sample(shift=.025, spread=.025, centers=x, dx=target-x, n=100, noise=.006,
                         yzrx=yzrx, partial=partial, vary_missing=True)
@@ -124,7 +135,7 @@ class SetFitTest(unittest.TestCase):
         self.assertEqual(out['status'], 'stable')
         self.assertEqual(out['metrics']['pede_status'], '0')
         self.assertEqual(out['metrics']['sigma_scale'], 1.)
-        self.assertLess(out['metrics']['chi2_ndf'], 1.25)
+        self.assertEqual(out['metrics']['mille_ndf_sum'], 800 - 2*partial)
         u = x-x.mean()
         d = target-x
         np.testing.assert_allclose(d-d.mean()-u*(u@d)/(u@u), 0., atol=.05)
@@ -140,14 +151,31 @@ class SetFitTest(unittest.TestCase):
         self.assertEqual(out['status'], 'update')
         self.assertEqual(out['metrics']['parent_tfs'], 60)
         self.assertEqual(out['metrics']['common_tfs'], 50)
-        self.assertEqual(out['metrics']['rank'], 8)
+        self.assertEqual(out['metrics']['rank'], 17)
         delta = np.asarray(out['delta'])
         np.testing.assert_allclose([a[1] for a in out['proposal']], dy, atol=1e-7)
-        self.assertIsNone(out['proposal'][0][0])
+        self.assertIsNone(out['proposal'][0][4])
         np.testing.assert_allclose(delta[:, 1], dy * .5/max(abs(dy)), atol=1e-7)
         np.testing.assert_allclose(delta[:, [0, 2, 3, 4, 5]], 0., atol=1e-9)
         self.assertLess(abs(np.sum(delta)), 1e-7)
-        self.assertGreater(out['metrics']['cv_gain'], 0.)
+        self.assertGreater(out['metrics']['cv_rms_gain_um'], 0.)
+
+    def test_native_correlated_measurement_is_scored_in_mm(self):
+        rng = np.random.default_rng(1024)
+        model = rng.normal(size=(12, 7))
+        model[:, 4] *= .008
+        lower = np.array([[.006, 0.], [.002, .009]])
+        white = np.vstack([np.linalg.solve(lower, pair) for pair in np.split(model, 6)])
+        block = [(row[4], 1., dict(enumerate(row[:4], 1)), dict(enumerate(row[5:], 10)))
+                 for row in white]
+        result, rms, resolution = set_fit._spatial_model(block, [10, 11], [[.006, .002, .009]]*6)
+        local, design = model[:, :4], model[:, 4:]
+        expected = design - local @ np.linalg.lstsq(local, design, rcond=None)[0]
+        np.testing.assert_allclose(result, expected, atol=1e-12)
+        self.assertAlmostEqual(rms, np.sqrt(np.mean(expected[:, 0]**2)))
+        self.assertAlmostEqual(resolution, np.linalg.norm(lower)/np.sqrt(2))
+        with self.assertRaisesRegex(ValueError, "measurement factors"):
+            set_fit._spatial_model(block, [10, 11], None)
 
     def test_five_layer_only_can_fit_and_validate(self):
         dy = self.sample(shift=.025, n=100, partial=100, vary_missing=True)
@@ -155,8 +183,8 @@ class SetFitTest(unittest.TestCase):
         self.assertEqual(out["status"], "update")
         self.assertEqual(out["metrics"]["parent_tfs"], 100)
         self.assertEqual(out["metrics"]["common_tfs"], 0)
-        # An exact transverse correction removes the entire profiled cost.
-        self.assertAlmostEqual(out["metrics"]["cv_gain"], out["metrics"]["chi2_ndf"])
+        self.assertEqual(out["metrics"]["mille_ndf_sum"], 600)
+        self.assertGreater(out["metrics"]["cv_rms_gain_um"], 0.)
         np.testing.assert_allclose(np.array(out["delta"])[:, 1], dy, atol=2e-8)
         self.sample(n=100, partial=100, vary_missing=True)
         self.assertEqual(self.fit()["status"], "stable")
@@ -173,15 +201,24 @@ class SetFitTest(unittest.TestCase):
             self.assertEqual(out["status"], "unobservable")
             run.assert_not_called()
 
-    def test_single_large_track_does_not_drive_geometry_or_certify_a_fit(self):
+    def test_single_large_track_does_not_drive_geometry(self):
         self.sample(n=100, bad_first=True)
         out = self.fit()
         self.assertEqual(out['tracks'], 100)
         self.assertEqual(out['metrics']['downweighted_tracks'], 1)
-        self.assertEqual(out['status'], 'rejected')
+        self.assertEqual(out['status'], 'stable')
+        self.assertEqual(out['metrics']['cv_rms_gain_um'], 0.)
         self.assertGreater(out['metrics']['chi2_ndf'], 1.25)
         self.assertLess(abs(out['proposal'][2][1]), .001)
         self.assertFalse(np.any(out['delta']))
+
+    def test_drift_across_folds_blocks_stable_even_if_mean_is_bounded(self):
+        self.sample(n=100, drift=True)
+        out = self.fit()
+        self.assertEqual(out["status"], "geometry_converged")
+        self.assertIn("spatial RMS worsened", out["reason"])
+        self.assertTrue(out["metrics"]["geometry_converged"])
+        self.assertFalse(np.any(out["delta"]))
 
     def test_stages_and_covariance(self):
         self.sample()
@@ -189,23 +226,34 @@ class SetFitTest(unittest.TestCase):
         self.assertEqual(out['status'], 'stable')
         self.assertEqual(out['metrics']['downweighted_tracks'], 0)
         self.assertTrue(out['metrics']['geometry_converged'])
-        self.assertEqual([t['rank'] for t in out['trials']], [8, 13, 17, 27])
+        self.assertEqual([t['rank'] for t in out['trials']], [17, 27])
         self.assertEqual(out['axes'], list(mosaix.AXES))
         self.assertEqual(out['next_stage'], 3)
         np.testing.assert_allclose(np.diag(out['covariance']), np.ravel(out['errors'])**2)
         self.assertEqual(np.linalg.matrix_rank(out['covariance']), 27)
         self.assertFalse(np.any(out['delta']))
 
-    def test_higher_axes_frozen_and_fallback(self):
+    def test_tilts_held_until_resolvable_and_never_silently_dropped(self):
+        self.sample(n=100, spread=.025)
+        out = self.fit()
+        self.assertEqual(out["axes"], ["X", "Y", "Z", "Rx"])
+        self.assertEqual(out["status"], "stable")
+        self.assertIn("Ry/Rz held", out["reason"])
+        self.assertIsNone(out["proposal"][0][4])
+        self.assertEqual(self.fit(stage=set_fit.SIX_AXIS)["status"], "unobservable")
         self.sample(spread=0.)
-        out = self.fit(stage=3)
-        self.assertEqual(out['status'], 'stable')
-        # For parallel rays a linear drift of Rx is absorbed by the local slopes.
-        self.assertEqual(out['axes'], ['Y', 'Z'])
-        self.assertEqual(out['trials'][-1]['reason'], 'Rank deficient')
-        self.assertEqual(out['trials'][-1]['status'], 'unobservable')
-        self.assertIn('frozen', out['reason'])
-        self.assertIsNone(out['errors'][0][0])
+        self.assertEqual(self.fit()["status"], "unobservable")
+
+    def test_large_chi2_and_sigma_scale_do_not_veto_valid_geometry(self):
+        self.sample(n=100, noise=.12, children=2, balanced=True)
+        self.status = "1 Ended with warnings (bad measurements)".split()
+        out = self.fit()
+        self.assertEqual(out["status"], "stable")
+        self.assertGreater(out["metrics"]["chi2_ndf"], 100.)
+        self.assertEqual(out["metrics"]["mille_ndf_sum"], 800)
+        self.assertGreater(out["metrics"]["sigma_scale"], 1.)
+        self.assertAlmostEqual(out["metrics"]["cv_rms_gain_um"], 0.)
+        self.assertFalse(np.any(out["delta"]))
 
     def test_independent_parent_count_and_empty(self):
         self.sample(children=6)
@@ -226,10 +274,10 @@ class SetFitTest(unittest.TestCase):
         self.assertEqual(out['linear_status'], 'update')
         self.assertFalse(np.any(out['delta']))
 
-    def test_warning_never_certifies_and_wrong_error_fails(self):
+    def test_only_verified_known_warning_is_advisory_and_wrong_error_fails(self):
         self.sample()
         self.status = '1 Ended with warnings (bad measurements)'.split()
-        self.assertEqual(self.fit()['status'], 'rejected')
+        self.assertEqual(self.fit()['status'], 'stable')
         self.sample(shift=.025)
         self.assertEqual(self.fit()['status'], 'update')
         self.status = ['1', 'unrecognized']

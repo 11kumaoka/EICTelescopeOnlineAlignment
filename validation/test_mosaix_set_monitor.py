@@ -11,11 +11,11 @@ from visualization.mosaix.set_monitor import export_set_report, set_monitor
 
 def sample():
     # Synthetic values make the matrix units and association with each set easy to check.
-    step = dict(iteration=1, stage=0, tracks=98, resolved=112, chi2_ndf=4.3, residual_um=14.2,
+    step = dict(iteration=1, stage=0, tracks=98, resolved=112, chi2_ndf=4.3,
                 cut=150, decisions=dict(outlier=11, nonFiniteDerivative=3),
                 delta=[[0, .012, -.025, 0, 0, 0]] * 6, errors=[[None, .001, .002, None, None, None]] * 6,
                 status="update", reason="Held-out TFs favor a local trial")
-    stable = dict(step, iteration=2, stage=3, cut=150, chi2_ndf=1.2, residual_um=6.3, status="stable",
+    stable = dict(step, iteration=2, stage=3, cut=150, chi2_ndf=1.2, status="stable",
                   reason="Bounded shifts and validated residuals", delta=[[0] * 6] * 6,
                   errors=[[.002, .001, .001, .0001, .0002, .0001]] * 6)
     first = dict(set_id=0, first_tf=10, last_tf=200, initial_id="nominal",
@@ -59,6 +59,53 @@ class SetMonitorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _step(dict(old, layer_chi2=layer[:5]))
 
+    def test_geometry_policy_and_ndf_totals(self):
+        doc = dict(sample(), chi2_diagnostic_only=True)
+        row = doc["sets"][0]
+        row.update(status="GEOMETRY_CONVERGED", candidate_iteration=2)
+        metrics = dict(common_tfs=98, mille_ndf_sum=784, geometry_converged=True,
+                       cv_rms_gain_um=-.3, cv_rms_se_um=.1, sigma_scale=8.2)
+        row["history"][-1].update(acts_ndf_sum=1176, metrics=metrics, status="geometry_converged")
+        write(self.run, doc)
+        run = set_monitor([self.run])["runs"][0]
+        self.assertIs(run["chi2_diagnostic_only"], True)
+        self.assertEqual(run["sets"][0]["candidate_iteration"], 2)
+        step = run["sets"][0]["history"][-1]
+        self.assertEqual(step["acts_ndf_sum"], 1176)
+        self.assertEqual(step["quality"], metrics)
+        for bad in ("false", 1):
+            with self.assertRaises(ValueError):
+                write(self.run, dict(doc, chi2_diagnostic_only=bad))
+                set_monitor([self.run])
+        metrics["mille_ndf_sum"] = -1
+        with self.assertRaises(ValueError):
+            write(self.run, doc)
+            set_monitor([self.run])
+
+    def test_only_final_stable_histograms_are_exposed(self):
+        h = dict(count=2, sum=0., sum_squares=2., bins=[0]*402)
+        h["bins"][199] = h["bins"][203] = 1
+        residuals = dict(x=[h]*6, y=[h]*6)
+        doc = dict(sample(), chi2_diagnostic_only=True)
+        first = doc["sets"][0]
+        first["stable_residuals"] = residuals
+        first["history"][0]["residual_um"] = 14.2
+        first["history"][1]["residual_um"] = 6.3
+        def recorded(**overrides):
+            write(self.run, dict(doc, sets=[dict(first, **overrides)]))
+            row = set_monitor([self.run])["runs"][0]["sets"][0]
+            self.assertTrue(all("residual_um" not in s for s in row["history"]))
+            return row.get("stable_residuals")
+        self.assertEqual(recorded(), residuals)
+        del doc["chi2_diagnostic_only"]
+        self.assertEqual(recorded(), residuals)
+        for status in ["GEOMETRY_CONVERGED", "ITERATING", "INCOMPLETE", "NOT_CONVERGED", "FAILED"]:
+            self.assertIsNone(recorded(status=status))
+        self.assertIsNone(recorded(calibration_id=""))
+        self.assertIsNone(recorded(stable_residuals=dict(residuals, y=[h]*5)))
+        self.assertIsNone(recorded(stable_residuals=dict(residuals, x=[dict(h, count=3)]*6)))
+        self.assertIsNone(recorded(stable_residuals=dict(residuals, x=[dict(h, bins=[2])]*6)))
+
     def test_integration(self):
         route = "/set_alignment.json"
         self.assertIn(route, server.FEEDS)
@@ -67,7 +114,8 @@ class SetMonitorTest(unittest.TestCase):
         sidecar.mkdir()
         doc = sample()
         private = json.loads(json.dumps(doc))
-        private["sets"][0]["history"][0].update(metrics=dict(chi2_ndf=999), accepted_digest="hidden")
+        private["sets"][0]["history"][0].update(metrics=dict(chi2_ndf=999), accepted_digest="hidden",
+                                                residual_um=14.2)
         write(sidecar, dict(private, private_log="hidden", sets=list(reversed(private["sets"]))))
         feed = server.feed(route, self.run / "snapshots", [sidecar, sidecar], None)
         self.assertEqual(feed, {"enabled": True, "runs": [doc]})

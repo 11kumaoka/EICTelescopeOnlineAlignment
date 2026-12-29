@@ -1,7 +1,90 @@
 'use strict';
 
+function setNode(tag, text, cls) {
+  const el = document.createElement(tag);
+  if (text != null) el.textContent = text;
+  if (cls) el.className = cls;
+  return el;
+}
+
+function setSvg(name, attributes, text) {
+  const el = document.createElementNS('http://www.w3.org/2000/svg', name);
+  for (const [k, v] of Object.entries(attributes)) el.setAttribute(k, v);
+  if (text != null) el.textContent = text;
+  return el;
+}
+
+// Both dashboard tabs and the standalone report use only the final, approved replays.
+function renderStableResiduals(panel, run) {
+  const box = setNode('div', null, 'set-residuals');
+  panel.replaceChildren(box);
+  const rows = (run?.sets ?? []).filter(row => row.status === 'STABLE');
+  const valid = hist => Number.isSafeInteger(hist?.count) && hist.count >= 0 &&
+    Number.isFinite(hist.sum) && Number.isFinite(hist.sum_squares) && hist.sum_squares >= 0 &&
+    Array.isArray(hist.bins) && hist.bins.length === 402 &&
+    hist.bins.every(v => Number.isSafeInteger(v) && v >= 0) &&
+    hist.bins.reduce((a,b) => a+b, 0) === hist.count;
+  const ready = rows.filter(row => {
+    const data = row.stable_residuals;
+    return typeof row.calibration_id === 'string' && row.calibration_id.trim() &&
+      [data?.x, data?.y].every(h => Array.isArray(h) && h.length === 6 && h.every(valid)) &&
+      data.x.every((hist, i) => hist.count === data.y[i].count);
+  });
+  box.append(setNode('h2', 'Stable residuals · Run ' + (run?.run_number ?? '—')));
+  if (!ready.length) {
+    box.append(setNode('small', rows.length ? 'No verified final residual histograms available for this run.' :
+      run?.state && run.state !== 'RUNNING' ? 'No stable sets in this run.' : 'Waiting for the first stable set…'));
+    return;
+  }
+  box.append(setNode('small', ready.length + ' / ' + rows.length + ' stable sets · Final replay only · ' +
+    'Resolved tracks · Biased residuals of fitted measurements · ' +
+    'Measurements per 0.5 µm · Mean and σ include entries outside the plot.'));
+  const grid = setNode('div', null, 'set-residual-grid');
+  box.append(grid);
+  for (const [key, name, color] of [['x', 'Global Y', '#008061'], ['y', 'Global Z', '#3864bf']]) {
+    for (let layer = 0; layer < 6; layer++) {
+      const bins = Array(402).fill(0);
+      let n = 0, sum = 0, squares = 0;
+      for (const row of ready) {
+        const hist = row.stable_residuals[key][layer];
+        n += hist.count;
+        sum += hist.sum;
+        squares += hist.sum_squares;
+        hist.bins.forEach((v, i) => { bins[i] += v; });
+      }
+      const card = setNode('div', null, 'set-residual-plot');
+      grid.append(card);
+      const label = 'L' + layer + ' · ' + name + ' (µm)';
+      const title = setNode('strong', label);
+      title.style.color = color;
+      card.append(title, setNode('small', n.toLocaleString('en-US') + ' entries'));
+      if (!n) {
+        card.append(setNode('small', 'No measurements'));
+        continue;
+      }
+      const mean = sum / n, sigma = Math.sqrt(Math.max(0, squares / n - mean ** 2));
+      card.append(setNode('small', 'Mean ' + mean.toFixed(3) + ' · σ ' + sigma.toFixed(3)));
+      // Underflow and overflow contribute to the moments, never to the edge bars.
+      const inner = bins.slice(1, -1), peak = Math.max(1, ...inner);
+      const graph = setSvg('svg', {viewBox:'0 0 340 148', role:'img', 'aria-label':label + ' · stable residuals'});
+      for (const v of [0, peak]) {
+        const y = v === 0 ? 120 : 16;
+        graph.append(setSvg('line', {x1:46,x2:326,y1:y,y2:y,stroke:'#dce5ee'}),
+          setSvg('text', {x:40,y:y+4,'text-anchor':'end'}, v));
+      }
+      graph.append(setSvg('line', {x1:186,x2:186,y1:16,y2:120,stroke:'#97a9bc','stroke-dasharray':'4 3'}));
+      for (const v of [-100,-50,0,50,100])
+        graph.append(setSvg('text', {x:186+1.4*v,y:139}, v));
+      const bars = inner.map((v, i) => v ? 'M' + i + ' 0v' + v + 'h1V0Z' : '').join('');
+      if (bars) graph.append(setSvg('path', {d:bars,fill:color,transform:'translate(46 120) scale(.7 '+(-104/peak)+')'}));
+      card.append(graph, setNode('small', 'Underflow ' + bins[0] + ' · Overflow ' + bins[401]));
+    }
+  }
+}
+
 // Shared by the live Alignment tab, the dashboard archive and the small stand-alone report.
 function setAlignmentView(panel, standalone) {
+  const node = setNode, svg = setSvg;
   const stages = ['Y Z', 'Y Z Rx', 'X Y Z Rx', 'X Y Z Rx Ry Rz'];
   const axes = ['X', 'Y', 'Z', 'Rx', 'Ry', 'Rz'];
   const boundaries = {tracks:'Track limit', time:'Time limit', end:'End of input'};
@@ -17,12 +100,9 @@ function setAlignmentView(panel, standalone) {
     const n = Math.min(3, Math.floor(Math.log2(Math.max(1, v)) / 10));
     return decimal(v / 1024 ** n) + [' B', ' KiB', ' MiB', ' GiB'][n];
   };
-  const node = (tag, text, cls) => {
-    const el = document.createElement(tag);
-    if (text != null) el.textContent = text;
-    if (cls) el.className = cls;
-    return el;
-  };
+  // A converged fit is provisional until the set's final replay is verified.
+  const fitStatus = (set, step) => step.status === 'stable' && set.status !== 'STABLE'
+    ? 'geometry_converged' : step.status;
   function badge(status) {
     status = (status || missing).toUpperCase();
     const el = node('span', status.replaceAll('_', ' '), 'set-status');
@@ -83,12 +163,6 @@ function setAlignmentView(panel, standalone) {
   // SVG percentages keep circles round and ticks legible even when the tab starts hidden.
   const colors = ['#007976', '#6551bc', '#c15a14', '#2872c1', '#b33573', '#617c16'];
   const stableColor = '#0959ec';
-  function svg(name, attributes, text) {
-    const el = document.createElementNS('http://www.w3.org/2000/svg', name);
-    for (const [k, v] of Object.entries(attributes)) el.setAttribute(k, v);
-    if (text != null) el.textContent = text;
-    return el;
-  }
   function key(text, color, solid = false) {
     const label = node('span', text, solid ? 'set-key set-filled' : 'set-key');
     label.style.color = color;
@@ -134,7 +208,7 @@ function setAlignmentView(panel, standalone) {
       const offset = signed ? (layerIndex - 2.5) * Math.min(.14, .025 * span) : 0;
       const label = 'Set #' + set.set_id + ' · v' + step.iteration +
         (signed ? ' · L' + layerIndex : '') + ' · ' + title + ' ' + decimal(pt.y) +
-        (stable ? ' · Stable' : ' · ' + step.status);
+        (stable ? ' · Stable' : ' · ' + (fitStatus(set, step) ?? missing).replaceAll('_', ' '));
       const marker = svg('circle', {cx:x(set.set_id, offset), cy:y(pt.y), r:radius,
         stroke:color, fill:stable ? stableColor : 'none', 'data-set':set.set_id,
         'data-iteration':step.iteration, 'aria-label':label});
@@ -221,8 +295,12 @@ function setAlignmentView(panel, standalone) {
 
   // Follow the latest set until the operator selects one. Keep that selection across polls.
   let selectedRun, pinned, iterationIndex, layer = 0;
+  function publishRun(run) {
+    if (!standalone) document.dispatchEvent?.(new CustomEvent('mosaix-set-run', {detail:run}));
+  }
   return feed => {
     if (!feed.enabled || !feed.runs.length) {
+      publishRun(null);
       panel.hidden = true;
       panel.replaceChildren();
       return;
@@ -234,6 +312,7 @@ function setAlignmentView(panel, standalone) {
         selectedRun = run.run_id;
         pinned = iterationIndex = selectedVersion = selectedMetric = undefined;
       }
+      publishRun(run);
       const sets = run.sets.slice().reverse();
       const stable = sets.filter(s => s.status === 'STABLE');
       const active = sets.find(s => s.set_id === pinned) ?? sets[0];
@@ -247,6 +326,9 @@ function setAlignmentView(panel, standalone) {
       summary.append(node('strong', count(stable.length) + ' / ' + count(sets.length) + ' stable'),
         node('span', 'Track limit ' + count(run.track_limit)),
         node('span', 'Scratch ' + bytes(run.scratch_bytes) + ' · Peak ' + bytes(run.peak_scratch_bytes)));
+      if (run.chi2_diagnostic_only) {
+        summary.append(node('small', 'Alignment χ² is diagnostic only · CKF cut unchanged'));
+      }
       if (sets.length) summary.append(button('Follow latest', () => selectSet(undefined), pinned == null));
       const parts = [title, summary];
       if (run.reason) parts.push(node('p', run.reason, 'set-reason'));
@@ -278,7 +360,8 @@ function setAlignmentView(panel, standalone) {
         const history = active.history;
         const step = history[iterationIndex] ?? history.at(-1);
         const lists = node('div', null, 'set-pair');
-        const provisional = s => s.status === 'NOT_CONVERGED' && s.candidate_iteration != null;
+        const provisional = s => ['NOT_CONVERGED', 'GEOMETRY_CONVERGED'].includes(s.status) &&
+          s.candidate_iteration != null;
         lists.append(setTable('Track sets', ['Set', 'TF range', 'Tracks', 'Steps', 'Status'], sets, s => {
           const status = badge(s.status);
           if (provisional(s)) status.textContent += ' · Provisional v' + s.candidate_iteration;
@@ -288,6 +371,8 @@ function setAlignmentView(panel, standalone) {
         const info = node('div', null, 'set-line');
         info.append(node('strong', 'Set #' + id), badge(active.status));
         if (active.selected != null) info.append(node('span', 'Initial selection ' + count(active.selected)));
+        if (active.status === 'GEOMETRY_CONVERGED')
+          info.append(node('span', active.calibration_id ? 'Not approved for later sets' : 'Awaiting final verification'));
         if (provisional(active))
           info.append(node('strong', 'Saved provisional geometry · v' + active.candidate_iteration + ' · Not inherited'));
         if (active.close_reason) info.append(node('span', boundaries[active.close_reason] ?? active.close_reason));
@@ -296,30 +381,37 @@ function setAlignmentView(panel, standalone) {
           node('code', 'Calibration · ' + (active.calibration_id || missing)));
         if (step) {
           selected.append(table('Iterations', ['Iteration', 'Free axes', 'CKF cut', 'Accepted / resolved',
-            'Mean χ²/NDF', 'RMS (µm)', 'Fit'], history.map((s, i) => ({
+            'Mean χ²/NDF', 'Fit'], history.map((s, i) => ({
             selected:s === step,
             cells:[button('#' + (s.iteration ?? missing), () => { pinned = id; iterationIndex = i; display(); }, s === step),
               stages[s.stage], decimal(s.cut), count(s.tracks) + ' / ' + count(s.resolved),
-              decimal(s.chi2_ndf), decimal(s.residual_um), badge(s.status)]
+              decimal(s.chi2_ndf), badge(fitStatus(active, s))]
           }))));
-          selected.append(node('small', 'ACTS · Accepted tracks only · RMS of smoothed residuals in both local coordinates.'));
+          selected.append(node('small', 'ACTS · Accepted tracks only'));
+          if (step.acts_ndf_sum != null || step.quality?.mille_ndf_sum != null)
+            selected.append(node('small', 'NDF totals · ACTS (reported) ' + count(step.acts_ndf_sum) +
+              ' · Mille (local fit) ' + count(step.quality?.mille_ndf_sum)));
           if (step.quality) {
             const q = step.quality;
             if (q.geometry_converged != null || q.downweighted_tracks != null) {
               const within = q.geometry_converged ? 'Geometry within tolerance' : 'Geometry outside tolerance';
               selected.append(node('small', [
                 q.geometry_converged == null ? '' : within,
-                q.geometry_converged && active.status !== 'STABLE' ? 'Quality not approved' : '',
+                q.geometry_converged && !['STABLE', 'GEOMETRY_CONVERGED'].includes(active.status)
+                  ? 'Quality not approved' : '',
                 q.downweighted_tracks == null ? '' : 'Downweighted tracks ' + count(q.downweighted_tracks)
               ].filter(Boolean).join(' · ')));
             }
+            const validation = run.chi2_diagnostic_only
+              ? 'Held-out RMS gain ' + decimal(q.cv_rms_gain_um) + ' ± ' + decimal(q.cv_rms_se_um) + ' µm'
+              : 'Validation gain ' + decimal(q.cv_gain) + ' ± ' + decimal(q.cv_gain_se);
             selected.append(node('small', 'Mille χ²/NDF ' + decimal(q.chi2_ndf) +
               (q.parent_tfs == null ? '' : ' · Accepted parent TFs ' + count(q.parent_tfs)) +
-              ' · Six-layer TFs ' + count(q.common_tfs) + ' · Rank ' + count(q.rank) +
-              ' · Validation gain ' + decimal(q.cv_gain) + ' ± ' + decimal(q.cv_gain_se)));
+              ' · Six-layer TFs ' + count(q.common_tfs) + ' · Rank ' + count(q.rank) + ' · ' + validation));
+            const scaling = run.chi2_diagnostic_only ? 'Solver error scale ×' : 'Trial only · Error scale ×';
             selected.append(node('small', 'Pede status ' + (q.pede_status ?? 'unavailable') +
               (q.warning ? ' · ' + q.warning : '') +
-              (q.sigma_scale > 1 ? ' · Trial only · Error scale ×' + decimal(q.sigma_scale) : '')));
+              (q.sigma_scale > 1 ? ' · ' + scaling + decimal(q.sigma_scale) : '')));
           }
           const rejected = Object.entries(step.decisions ?? {}).filter(([, n]) => n > 0)
             .map(([name, n]) => reasons[name] + ' ' + count(n));
@@ -367,6 +459,9 @@ function setAlignmentView(panel, standalone) {
             stable, s => [...pose(s.positions?.[layer] ?? Array(6).fill(null)), node('code', s.calibration_id || missing)]));
         }
       } else parts.push(node('p', run.state === 'RUNNING' ? 'Waiting for the first track set.' : 'No track sets recorded.'));
+      const residuals = node('section');
+      renderStableResiduals(residuals, run);
+      parts.push(residuals);
       if (!standalone) parts.push(node('small',
         'Calibration IDs apply to individual track sets. Acquisition snapshots retain their original geometry.'));
       panel.replaceChildren(...parts);

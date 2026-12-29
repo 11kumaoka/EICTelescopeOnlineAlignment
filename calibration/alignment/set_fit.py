@@ -17,9 +17,12 @@ from research_common import digest
 
 
 STAGES = (("Y", "Z"), ("Y", "Z", "Rx"), ("X", "Y", "Z", "Rx"), mosaix.AXES)
+# Keep the numeric stage IDs used by saved monitoring data.
+FOUR_AXIS = 2
+SIX_AXIS = 3
 _DEFAULTS = dict(
-    min_common=15, folds=5, min_significance=3., min_chi_gain=.01, max_cv_loss=.1,
-    max_condition_number=1.e8, max_chi2_ndf=1.25,
+    min_common=15, folds=5, min_significance=3.,
+    max_condition_number=1.e8,
     max_increment=dict(X=7.5, Y=.5, Z=.5, Rx=.006, Ry=.006, Rz=.006),
     max_error=dict(X=.1, Y=.005, Z=.005, Rx=.003, Ry=.003, Rz=.003),
     max_plateau_bound=dict(X=.1, Y=.005, Z=.005, Rx=.003, Ry=.003, Rz=.003))
@@ -106,7 +109,7 @@ def _sample(root, identity, mapping):
         if not (np.isfinite(normal).all() and np.isfinite(rhs).all()
                 and math.isfinite(cost) and cost >= -1.e-7):
             raise ValueError("Non-finite or invalid profiled Mille equation")
-        rows.append((tf, block, normal, rhs, max(cost, 0.)))
+        rows.append((tf, block, normal, rhs, max(cost, 0.), event.get("cholesky_mm")))
     return rows, rms
 
 
@@ -186,40 +189,70 @@ def _scale(values, bounds):
     return 1. / max(1., float(np.max(np.abs(values)/bounds)))
 
 
-def _weighted_rows(rows, *, for_pede=False):
-    """One Huber weight per track. Preserve coherent shifts across a whole Set."""
-    costs = [row[4] / (len(row[1]) - 4) for row in rows]
-    threshold = max(8., float(np.median(costs)))
-    for row, cost in zip(rows, costs):
-        if cost <= threshold:
-            yield row
+def _spatial_model(block, labels, cholesky_mm):
+    """Undo the native per-hit whitening, then profile in physical mm."""
+    # MosaixMille writes L^-1 times both residual and derivatives, with
+    # unit binary sigma. L is the lower triangle of the 2D covariance factor.
+    factors = np.asarray(cholesky_mm, dtype=float)
+    if (factors.shape != (len(block)//2, 3) or not np.isfinite(factors).all()
+            or np.any(factors[:, (0, 2)] <= 0) or any(row[1] != 1. for row in block)):
+        raise ValueError("Invalid or missing MOSAIX measurement factors. Rebuild MosaixMille.")
+    model = np.array([[*(row[2].get(k, 0.) for k in range(1, 5)), row[0],
+                       *(row[3].get(k, 0.) for k in labels)] for row in block])
+    a, b, c = factors.T
+    model[1::2] = b[:, None]*model[::2] + c[:, None]*model[1::2]
+    model[::2] *= a[:, None]
+    basis, _ = np.linalg.qr(model[:, :4])
+    design = model[:, 4:]
+    projected = design - basis @ (basis.T @ design)
+    rms = float(np.sqrt(np.mean(projected[:, 0]**2)))
+    resolution = float(np.sqrt(np.sum(factors**2) / len(block)))
+    return projected, rms, resolution
+
+
+def _weighted_rows(rows, spatial, *, for_pede=False):
+    """Huber weights in mm. Retain every track, with a floor at sensor resolution."""
+    threshold = max(float(np.median([s[1] for s in spatial])),
+                    float(np.median([s[2] for s in spatial])))
+    for row, (_, rms, _) in zip(rows, spatial, strict=True):
+        if rms <= threshold:
+            yield row[:5]
             continue
-        tf, block, normal, rhs, initial = row
-        weight = math.sqrt(threshold / cost)
+        tf, block, normal, rhs, initial, _ = row
+        weight = threshold / rms
         if for_pede:
-            # A single factor for all coordinates commutes with profiling the track.
             factor = 1. / math.sqrt(weight)
             block = [(v, sigma * factor, local, glob) for v, sigma, local, glob in block]
         yield tf, block, normal * weight, rhs * weight, initial * weight
 
 
-def _cross_validate(rows, keys, q, rules, bounds):
-    """Score the same accepted tracks as Pede, with one vote per held-out TF."""
+def _converged(delta, errors, tolerance):
+    return bool(np.all(np.abs(delta) + 1.96 * errors <= tolerance))
+
+
+def _cross_validate(rows, spatial, keys, q, rules, bounds, tolerance):
+    """Mean change of held-out detector RMS in µm. Each parent TF votes once."""
     folds = np.array_split(sorted({row[0] for row in rows}), rules["folds"])
     gains = []
     for group in folds:
         held = set(group)
-        # Estimate weights on the training TFs alone. Score original, unweighted data.
-        train = list(_weighted_rows([row for row in rows if row[0] not in held]))
-        n = sum(row[2] for row in train)[np.ix_(keys, keys)]
-        b = sum(row[3] for row in train)[keys]
-        delta, _, _ = _solve(n, b, q, rules["max_condition_number"])
+        train = [i for i, row in enumerate(rows) if row[0] not in held]
+        weighted = list(_weighted_rows([rows[i] for i in train], [spatial[i] for i in train]))
+        n = sum(row[2] for row in weighted)[np.ix_(keys, keys)]
+        b = sum(row[3] for row in weighted)[keys]
+        delta, reduced, _ = _solve(n, b, q, rules["max_condition_number"])
+        errors = np.sqrt(np.diag(versioned_pede._covariance(reduced, q)))
+        # Test the step this training fold would actually take. A converged
+        # geometry is retained unchanged, without fitting away detector noise.
+        if _converged(delta, errors, tolerance):
+            gains.extend([0.] * len(held))
+            continue
         delta *= _scale(delta, bounds)
         score = {}
-        for tf, block, normal, rhs, _ in rows:
+        for (tf, *_), (model, before, _) in zip(rows, spatial, strict=True):
             if tf in held:
-                # Two coordinates per measured layer minus four local track parameters.
-                gain = (2*delta@rhs[keys] - delta@normal[np.ix_(keys, keys)]@delta) / (len(block)-4)
+                after = model[:, 0] - model[:, 1:] @ delta
+                gain = 1000. * (before - np.sqrt(np.mean(after**2)))
                 score.setdefault(tf, []).append(gain)
         gains.extend(np.mean(values) for values in score.values())
     return float(np.mean(gains)), float(np.std(gains, ddof=1) / np.sqrt(len(gains)))
@@ -231,8 +264,8 @@ def _sigma_scale(rows, keys, delta):
     A large initial displacement can make even a correct association have
     enormous local chi-square. A *single* factor for the whole set leaves
     the constrained optimum unchanged, and scales every marginal error by
-    that factor. Test both ends of the linear step (cost is convex). No
-    scaled fit may certify stability. CV and all cuts use original errors.
+    that factor. Test both ends of the linear step (cost is convex).
+    This protects the solver only. _pede checks the unscaled errors.
     """
     worst = 0.
     for _, block, normal, rhs, initial in rows:
@@ -245,9 +278,9 @@ def _result(stage, rows, rms):
     parents = len({tf for tf, *_ in rows})
     full_tfs = len({tf for tf, block, *_ in rows if len(block) == 12})
     dof = sum(len(block) - 4 for _, block, *_ in rows)
-    metrics = dict(chi2_ndf=sum(row[4] for row in rows)/dof if dof else None,
+    metrics = dict(mille_ndf_sum=dof, chi2_ndf=sum(row[4] for row in rows)/dof if dof else None,
                    residual_rms_mm=rms, parent_tfs=parents, common_tfs=full_tfs, rank=None, condition_number=None,
-                   cv_gain=None, cv_gain_se=None, damping=None, pede_status=None, sigma_scale=None)
+                   cv_rms_gain_um=None, cv_rms_se_um=None, damping=None, pede_status=None, sigma_scale=None)
     return dict(status="unobservable", reason="", stage=stage, next_stage=stage, tracks=len(rows),
                 axes=[], labels=[], delta=[[0.]*6 for _ in range(6)], errors=[[None]*6 for _ in range(6)],
                 covariance=[], metrics=metrics)
@@ -260,7 +293,8 @@ def _stage(root, rows, identity, mapping, x, build, timeout, rules, result):
     keys, labels, q, constraints = _model(identity, x, mapping, stage)
     if any(sum(any(label in row[3] for row in block) for _, block, *_ in rows) < 5 for label in labels):
         raise _Weak("Fewer than five tracks for an active Pede parameter")
-    weighted = list(_weighted_rows(rows, for_pede=build is not None))
+    spatial = [_spatial_model(row[1], labels, row[5]) for row in rows]
+    weighted = list(_weighted_rows(rows, spatial, for_pede=build is not None))
     metrics["downweighted_tracks"] = sum(a[4] < b[4] for a, b in zip(weighted, rows))
     matrix = sum(row[2] for row in weighted)[np.ix_(keys, keys)]
     rhs = sum(row[3] for row in weighted)[keys]
@@ -283,18 +317,22 @@ def _stage(root, rows, identity, mapping, x, build, timeout, rules, result):
     weak = [a for a, error in metrics["max_error_by_axis"].items() if error > rules["max_error"][a]]
     if weak:
         raise _Weak("Unresolved parameter uncertainty for " + ", ".join(weak))
+    # Do not release tilt axes whose uncertainty alone would preclude convergence.
+    if stage == SIX_AXIS and np.any(1.96 * errors > limits("max_plateau_bound")):
+        raise _Weak("Six-axis uncertainty exceeds convergence tolerance")
     bounds = limits("max_increment")
     # Constrain even opposite neighbouring X changes to leave at least 40% of the gap.
     gap = float(np.min(np.diff(x)))
     for i, k in enumerate(labels):
         if mapping[k][1] == "X":
             bounds[i] = min(bounds[i], .3 * gap)
-    gain, se = _cross_validate(rows, keys, q, rules, bounds)
+    tolerance = limits("max_plateau_bound")
+    gain, se = _cross_validate(rows, spatial, keys, q, rules, bounds, tolerance)
     if not (math.isfinite(gain) and math.isfinite(se)):
         raise ValueError("Nonfinite validation score")
     sigma_scale = _sigma_scale(weighted, keys, delta)
     metrics.update(sigma_scale=sigma_scale)
-    metrics.update(cv_gain=gain, cv_gain_se=se)
+    metrics.update(cv_rms_gain_um=gain, cv_rms_se_um=se)
     status = ["0"]
     if build is not None:
         delta, status = _pede(root, weighted, labels, constraints, delta, errors, q.shape[1], build, timeout, sigma_scale)
@@ -313,41 +351,29 @@ def _stage(root, rows, identity, mapping, x, build, timeout, rules, result):
         key = "max_rotation_rad" if mapping[k][1].startswith("R") else "max_shift_mm"
         metrics[key] = max(metrics[key], abs(float(value)))
 
-    lower = gain - rules["min_significance"] * se
-    metrics["cv_lower"] = lower
-    bounded = bool(np.all(np.abs(delta) + 1.96 * errors <= limits("max_plateau_bound")))
+    bounded = _converged(delta, errors, tolerance)
     metrics["geometry_converged"] = bounded
-    # An early, incomplete model can have large residuals. A known high-chi2
-    # warning can only initiate a local trial, never certify a stable geometry.
-    ok_trial = status[0] == "0" or (status[0] == "1" and
+    # Only this known warning is advisory, after independent agreement on
+    # every correction, uncertainty, constraint and the full solution rank.
+    verified = status[0] == "0" or (status[0] == "1" and
                 metrics["warning"] == "Ended with warnings (bad measurements)")
-    if ok_trial and lower > rules["min_chi_gain"]:
-        result.update(status="update", reason="Held-out TFs favor a local trial")
+    if not verified:
+        result.update(status="rejected", reason="Unrecognized Pede warning")
+    elif gain + rules["min_significance"] * se < -1.e-9:
+        result.update(status="geometry_converged" if bounded else "rejected",
+                      reason="Held-out spatial RMS worsened")
+    elif bounded:
+        result.update(status="stable", reason="Geometry within tolerance and spatial validation passed")
+    else:
+        result.update(status="update", reason="Correction outside geometry tolerance")
         for k, value in zip(labels, delta):
             layer, axis = mapping[k]
             result["delta"][layer][mosaix.AXES.index(axis)] = float(value * scale)
-    elif (status[0] == "0" and sigma_scale == 1.
-          and metrics["chi2_ndf"] <= rules["max_chi2_ndf"] and lower >= -rules["max_cv_loss"]
-          and bounded):
-        result.update(status="stable", reason="Bounded shifts and validated residuals")
-    else:
-        reasons = []
-        if status[0] != "0":
-            reasons.append("Pede warning")
-        if sigma_scale > 1.:
-            reasons.append("Trial-only error scaling")
-        if metrics["chi2_ndf"] > rules["max_chi2_ndf"]:
-            reasons.append("Large residual chi-square")
-        if lower < -rules["max_cv_loss"]:
-            reasons.append("Validation loss")
-        if not bounded:
-            reasons.append("Shift not bounded")
-        result.update(status="rejected", reason=". ".join(reasons))
 
 
 def _evaluate(directory, layer_x_mm, build, stage, policy, timeout):
     rules = validate_policy(policy)
-    if type(stage) is not int or not 0 <= stage < len(STAGES):
+    if type(stage) is not int or stage not in (FOUR_AXIS, SIX_AXIS):
         raise ValueError("Invalid alignment stage")
     root = Path(directory).resolve()
     identity = mosaix.settings(root/"alignment.json")
@@ -358,8 +384,9 @@ def _evaluate(directory, layer_x_mm, build, stage, policy, timeout):
     mosaix_gauge.basis(identity, x)
     mapping = mosaix.model(identity)
     rows, rms = _sample(root, identity, mapping)
-    trials, best, first_rejection, proposal = [], None, None, None
-    for level in range(stage, len(STAGES)):
+    trials = []
+
+    def solve(level):
         result = _result(level, rows, rms)
         try:
             _stage(root, rows, identity, mapping, x, build, timeout, rules, result)
@@ -367,50 +394,29 @@ def _evaluate(directory, layer_x_mm, build, stage, policy, timeout):
             result["reason"] = str(exc)
         trials.append(dict(stage=level, status=result["status"], reason=result["reason"],
                            **result["metrics"]))
-        if result["status"] == "update":
-            # A transverse step can absorb part of a beam-axis error. For
-            # large residuals compare the richer observable models on the
-            # same held-out TFs before spending another ACTS replay.
-            if (proposal is None or result["metrics"]["cv_lower"]
-                    > proposal["metrics"]["cv_lower"] + rules["min_chi_gain"]):
-                proposal = result
-            if result["metrics"]["chi2_ndf"] <= rules["max_chi2_ndf"]:
-                break
-            continue
-        if result["status"] == "unobservable":
-            if proposal is not None:
-                break
-            if best is not None:
-                best["reason"] += ". Higher axes frozen: " + result["reason"]
-                result = best
-            elif first_rejection is not None:
-                result = first_rejection
-            elif level > 0:
-                # A previously measured axis can be lost after retracking.
-                result = _evaluate(root, x, build, 0, rules, timeout)
-                trials.extend(result.pop("trials"))
-            break
-        if result["status"] == "stable":
-            best, first_rejection = result, None
+        return result
+
+    result = solve(stage)
+    if stage == FOUR_AXIS and result["status"] == "stable":
+        # Probe tilts only after X/Y/Z/Rx converge. Once a tilt update has
+        # been used, a later loss of those axes must never certify the set.
+        full = solve(SIX_AXIS)
+        if full["status"] == "unobservable":
+            result["reason"] += ". Ry/Rz held: " + full["reason"]
         else:
-            # An observable but disfavored higher model cannot silently certify
-            # a lower one. A larger model may explain the poor fit.
-            best = None
-            first_rejection = first_rejection or result
-    if proposal is not None:
-        result = proposal
+            result = full
     result["trials"] = trials
     return result
 
 
-def fit_set(directory, layer_x_mm, build, *, stage=0, policy=None, timeout=120):
+def fit_set(directory, layer_x_mm, build, *, stage=FOUR_AXIS, policy=None, timeout=120):
     """Use Pede in production. 'update' is provisional until a new ACTS replay."""
     if type(timeout) not in (float, int) or not 0 < timeout < math.inf:
         raise ValueError("Invalid Pede timeout")
     return _evaluate(directory, layer_x_mm, Path(build).resolve(), stage, policy, timeout)
 
 
-def diagnose_set(directory, layer_x_mm, *, stage=0, policy=None):
+def diagnose_set(directory, layer_x_mm, *, stage=FOUR_AXIS, policy=None):
     """Exploratory linear prediction only. Never produce an applicable step."""
     out = _evaluate(directory, layer_x_mm, None, stage, policy, None)
     out["linear_status"] = out["status"]

@@ -295,8 +295,9 @@ function monitorStatus(label, view) {
 // Worker results and applied geometry can each change after the last ROOT snapshot.
 function pollAlignment(url, panel, label, render, view = 'alignment', loadOnPause = false) {
   let last, timer, updating = false;
-  const status = monitorStatus(label, view);
-  const visible = () => plots.dataset.view === view;
+  const shared = url === '/set_alignment.json' && setMode;
+  const status = monitorStatus(label, shared ? 'sets' : view);
+  const visible = () => plots.dataset.view === view || (shared && plots.dataset.view === 'tracks');
   function schedule() {
     clearTimeout(timer);
     if (paused || window.mosaixArchive || updating) return;

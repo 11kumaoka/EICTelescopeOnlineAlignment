@@ -11,6 +11,16 @@ function layerLabel(i, full = false) {
 const plots = $('#plots');
 const notice = $('#notice');
 const dialog = $('dialog');
+// The server supplies the mode before any snapshot can be drawn. A delayed or
+// unavailable set feed must never cause a fallback to acquisition residuals.
+const setMode = window.mosaixSetMode !== false;
+if (setMode) {
+  plots.dataset.setMode = 'true';
+  const panel = $('#stable-track-residuals');
+  panel.hidden = false;
+  panel.append(element('div', 'Waiting for stable track-set data…', 'track-note'));
+  document.addEventListener('mosaix-set-run', ({detail: run}) => renderStableResiduals(panel, run));
+}
 const views = {
   hits: () => layers.map(i => ({name: `hit_xy_l${i}`, title: layerLabel(i, true), layer: i, option: 'COLZ'})),
   correlations: (ref, tag = '', adjacent = false, acquisition = ref) => ['x', 'y'].flatMap(axis =>
@@ -30,7 +40,7 @@ const views = {
     name: `delta_time_ref${ref}_l${i}`, title: `${layerLabel(i)} − ${layerLabel(ref)}`, layer: i, option: 'COLZ'
   })),
   tracks: () => [
-    ...['x', 'y'].flatMap(axis => layers.map(layer => ({
+    ...(setMode ? [] : ['x', 'y']).flatMap(axis => layers.map(layer => ({
       name: `residual_${axis}_l${layer}`, title: layerLabel(layer, true), layer, residual: axis, option: 'HIST'
     }))),
     ...[['track_chi2', 'χ²'], ['track_chi2_ndf', 'χ² / NDF'], ['track_ndf', 'NDF'],
@@ -371,8 +381,10 @@ function trackStats(meta, specs) {
     if (spec.residual === 'y') check(spec.name, entries['residual_x_l' + spec.layer]);
   }
   const dl = element('dl');
-  for (const [label, value] of [['PhysicsEvents', format(events)], ['Resolved tracks', format(tracks)],
-      ['Mean χ² / NDF', decimal(ratio.mean)], ['X residuals', format(totals.x)], ['Y residuals', format(totals.y)]]) {
+  const fields = [['PhysicsEvents', format(events)], ['Resolved tracks', format(tracks)],
+    ['Mean χ² / NDF', decimal(ratio.mean)]];
+  if (!setMode) fields.push(['X residuals', format(totals.x)], ['Y residuals', format(totals.y)]);
+  for (const [label, value] of fields) {
     const field = element('div');
     field.append(element('dt', label), element('dd', value));
     dl.append(field);
@@ -542,10 +554,13 @@ async function load(action, target, retry = true) {
           continue;
         }
         if (timeframePlots) specs.push(...timeframeSpecs(meta));
-        sheet.append(trackStats(meta, specs),
-          element('div', 'Cumulative across all runs and alignment versions · Biased residuals in μm · Unbinned statistics', 'track-note'));
-        grid = element('div', undefined, 'residual-grid');
-        sheet.append(grid);
+        const note = setMode ? 'Acquisition snapshot · Track counts and fit diagnostics' :
+          'Cumulative across all runs and alignment versions · Biased residuals in μm · Unbinned statistics';
+        sheet.append(trackStats(meta, specs), element('div', note, 'track-note'));
+        if (!setMode) {
+          grid = element('div', undefined, 'residual-grid');
+          sheet.append(grid);
+        }
       }
       for (const spec of specs) {
         if (spec.name === 'track_chi2') {
@@ -706,7 +721,7 @@ async function load(action, target, retry = true) {
       stage.remove();
       localSnapshots.set(target, snapshot);
     } else {
-      stage.append(alignmentView(meta, enabled));
+      if (!setMode) stage.append(alignmentView(meta, enabled));
       if (active) dispose(active);
       stage.className = '';
       stage.id = 'active';

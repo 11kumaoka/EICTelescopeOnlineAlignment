@@ -11,6 +11,7 @@ import threading
 from calibration.alignment import set_fit
 from calibration.alignment.set_intervals import extract, intervals, read
 from calibration.reconstruction import set_replay
+from calibration.reconstruction.set_residuals import valid_residuals
 from geometry.mosaix import Geometry
 from research_common import REPO, digest
 
@@ -44,7 +45,7 @@ def _bytes(root):
     return total
 
 
-def best_candidate(history):
+def best_candidate(history, *, legacy=False):
     """Keep only a remeasured improvement, never the next untested proposal."""
     if not history or not history[0]["tracks"]:
         return None
@@ -53,7 +54,7 @@ def best_candidate(history):
     for previous, step in zip(history, history[1:]):
         if (previous["status"] != "update" or step["tracks"] < baseline["tracks"]
                 or step["tracks"] < .8 * previous["tracks"]
-                or step["chi2_ndf"] >= baseline["chi2_ndf"]
+                or (legacy and step["chi2_ndf"] >= baseline["chi2_ndf"])
                 or step["residual_um"] >= (best or baseline)["residual_um"]):
             continue
         best = step
@@ -92,7 +93,8 @@ class Coordinator:
         self.v0 = "v0-"+set_replay.geometry_hash(self.start)
         self.latest = (-1, self.v0, self.start)
         self.progress = dict(schema="mosaix-set-alignment-v1", run_id=self.rid, run_number=self.number,
-                             state="RUNNING", track_limit=tracks, sets=[], peak_scratch_bytes=0)
+                             state="RUNNING", track_limit=tracks, chi2_diagnostic_only=True,
+                             sets=[], peak_scratch_bytes=0)
         self.root.mkdir(parents=True)
         self.scratch = self.root/("debug" if debug else ".scratch")
         self.scratch.mkdir()
@@ -160,7 +162,7 @@ class Coordinator:
                         stored = self.root/f"set-{prev['set_id']:06d}"/"calibration.json"
                         initial_id, initial = prev["calibration_id"], read(stored)["geometry"]
                         break
-            self.report(row, initial_id=initial_id, status="RUNNING", positions=_positions(initial))
+            self.report(row, initial_id=initial_id, status="ITERATING", positions=_positions(initial))
         name = f"set-{row['set_id']:06d}"
         temp = self.scratch/name
         temp.mkdir()
@@ -189,7 +191,12 @@ class Coordinator:
                 raise ValueError("Missing ROOT output or changed input")
             record = dict(row, status=status, reason=reason, calibration_id=cid,
                           positions=_positions(geometry), tracks=stats["tracks"])
-            if status == "NOT_CONVERGED" and selected is not None:
+            if status == "STABLE":
+                histograms = stats.pop("stable_residuals", None)
+                if not valid_residuals(histograms):
+                    raise ValueError("Missing or invalid final residual histograms")
+                record["stable_residuals"] = histograms
+            if status in ("NOT_CONVERGED", "GEOMETRY_CONVERGED") and selected is not None:
                 record["candidate_iteration"] = iteration
             ready = temp/"ready"
             ready.mkdir()
@@ -226,7 +233,7 @@ class Coordinator:
     def iterate(self, row, temp, initial, stream, common):
         if row["close_reason"] == "end":
             return initial, "INCOMPLETE", "End of input before limit", None, None
-        stage, geometry, previous_tracks = 0, initial, None
+        stage, geometry, previous_tracks = set_fit.FOUR_AXIS, initial, None
         # Only small pose records are retained in memory, never trial ROOT files.
         poses = []
         highest_update = -1
@@ -248,12 +255,15 @@ class Coordinator:
             step = dict(stats, iteration=i, cut=common["cut"], geometry_hash=set_replay.geometry_hash(geometry),
                         proposal=fit.get("proposal"), **{k:fit[k] for k in (
                             "stage", "reason", "status", "metrics", "delta", "errors", "trials")})
-            self.report(row, history=row["history"]+[step], tracks=stats["tracks"],
+            phase = "GEOMETRY_CONVERGED" if fit["status"] in ("stable", "geometry_converged") else "ITERATING"
+            self.report(row, status=phase, history=row["history"]+[step], tracks=stats["tracks"],
                         positions=_positions(geometry), reason=fit["reason"])
             if not self.debug:
                 shutil.rmtree(trial)
             if fit["status"] == "stable":
                 return geometry, "STABLE", fit["reason"], step, fit
+            if fit["status"] == "geometry_converged":
+                return geometry, "GEOMETRY_CONVERGED", fit["reason"], step, fit
             if fit["status"] != "update":
                 reason = fit["reason"]
                 break

@@ -13,6 +13,7 @@ from calibration.alignment.mosaix_envelope import fit_air_envelope
 from calibration.mosaix_tf_audit import unsigned
 from calibration.reconstruction.mosaix import reconstruct
 from calibration.reconstruction.mosaix_podio import verify_frame
+from calibration.reconstruction.set_residuals import HIST_BINS, HIST_LIMIT_UM
 from geometry.mosaix import Geometry, LAYERS, TILES
 from geometry.mosaix.model import finite_vector
 from geometry.transforms import multiply, rotation_exp, rotation_log, transpose
@@ -80,12 +81,51 @@ def _rebase(stream, target, first_tf, count):
         out.write(f'EOS {n}\n')
 
 
-def _statistics(directory, count, run_number):
+def _fill_residual(hist, value):
+    """Match TrackMonitoring's 400 bins in µm, with moments including both tails."""
+    square = value * value
+    if not math.isfinite(square):
+        raise ValueError('Invalid stable track residual')
+    width = 2 * HIST_LIMIT_UM / HIST_BINS
+    index = 1 + HIST_BINS // 2 + math.floor(value / width)
+    index = min(HIST_BINS + 1, max(0, index))
+    hist['bins'][index] += 1
+    hist['count'] += 1
+    hist['sum'] += value
+    hist['sum_squares'] += square
+
+
+def _accumulate_residuals(histograms, surfaces, tracks):
+    # MosaixTracking writes only smoothed measurements to states. Outliers
+    # are stored separately, even when the track was rejected for alignment.
+    for track in tracks:
+        if len(track['states']) != track['measurements']:
+            raise ValueError('Inconsistent stable track measurement count')
+        for state in track['states']:
+            if state['surface'] not in surfaces:
+                raise ValueError('Unknown stable track surface')
+            layer, rotation = surfaces[state['surface']]
+            u, v = state['residualMM']
+            # The tile origin cancels in the difference. As in TrackMonitoring,
+            # histogram X is global Y and histogram Y is global Z.
+            for axis, direction in zip('xy', rotation[1:], strict=True):
+                _fill_residual(histograms[axis][layer], 1000 * (direction[0] * u + direction[1] * v))
+
+
+def _statistics(directory, count, run_number, *, stable_model=None):
     """Check the ACTS and Mille journals, including children with no selected tracks."""
-    accepted = resolved = 0
+    accepted = resolved = acts_ndf_sum = 0
     chi2, ratios, squares, fingerprints = [], [], [], []
     surface_map = directory / 'mille/surfaces.json'
-    layers = {s['surface']: s['layer'] for s in json.loads(surface_map.read_bytes())} if surface_map.exists() else {}
+    mapping = json.loads(surface_map.read_bytes()) if surface_map.exists() else []
+    layers = {s['surface']: s['layer'] for s in mapping}
+    if stable_model is not None:
+        if not mapping or len(layers) != len(mapping):
+            raise ValueError('Missing or duplicate stable track surface mapping')
+        surfaces = {s['surface']: (s['layer'], stable_model.tile_pose(s['layer'], s['tile']).rotation)
+                    for s in mapping}
+        histograms = {axis: [dict(count=0, sum=0., sum_squares=0., bins=[0] * (HIST_BINS + 2))
+                             for _ in range(LAYERS)] for axis in 'xy'}
     layer_chi2 = [[] for _ in range(LAYERS)]
     decisions = Counter()
     events = {}
@@ -101,16 +141,22 @@ def _statistics(directory, count, run_number):
             events[key] = len(tracks)
             decisions.update(row['alignmentDecisions'])
             resolved += len(row['resolvedTracks'])
+            if stable_model is not None:
+                _accumulate_residuals(histograms, surfaces, row['resolvedTracks'])
             accepted += len(tracks)
             for i, track in enumerate(tracks):
-                if track['ndf'] <= 0 or track['chi2'] < 0 or len(track['states']) not in (5, 6):
+                if track['chi2'] < 0 or len(track['states']) not in (5, 6):
                     raise ValueError('Invalid selected ACTS track')
                 # Worker scheduling can change event order, never the selected
                 # measurements, fitted states, outliers or per-track statistics.
                 payload = json.dumps([*key, i, track], sort_keys=True, allow_nan=False, separators=(',', ':'))
                 fingerprints.append(hashlib.sha256(payload.encode()).digest())
                 chi2.append(track['chi2'])
-                ratios.append(track['chi2'] / track['ndf'])
+                # An undefined ratio suppresses the diagnostic, never the fit.
+                ndf = track.get('ndf')
+                if type(ndf) is int and ndf > 0:
+                    acts_ndf_sum += ndf
+                    ratios.append(track['chi2'] / ndf)
                 # Both arrays are written in the same ACTS state order, including backward tracks.
                 if layers and 'measurementChi2' in track:
                     for state, value in zip(track['states'], track['measurementChi2'], strict=True):
@@ -136,12 +182,16 @@ def _statistics(directory, count, run_number):
                 record += 1
     if events or record != accepted or (accepted and not (directory / 'mille/v0.bin').stat().st_size):
         raise ValueError('Incomplete Mille journal or binary')
-    return dict(events=total, resolved=resolved, tracks=accepted, decisions=dict(decisions),
-                accepted_digest=hashlib.sha256(b''.join(sorted(fingerprints))).hexdigest(),
-                mean_chi2=math.fsum(chi2) / accepted if accepted else None,
-                layer_chi2=[math.fsum(a) / len(a) if a else None for a in layer_chi2],
-                chi2_ndf=chisq / accepted if accepted else None,
-                residual_um=1_000 * math.sqrt(sumsq / (2 * len(squares))) if squares else None)
+    stats = dict(events=total, resolved=resolved, tracks=accepted, decisions=dict(decisions),
+                 acts_ndf_sum=acts_ndf_sum if len(ratios) == accepted else None,
+                 accepted_digest=hashlib.sha256(b''.join(sorted(fingerprints))).hexdigest(),
+                 mean_chi2=math.fsum(chi2) / accepted if accepted else None,
+                 layer_chi2=[math.fsum(a) / len(a) if a else None for a in layer_chi2],
+                 chi2_ndf=chisq / accepted if accepted and len(ratios) == accepted else None,
+                 residual_um=1_000 * math.sqrt(sumsq / (2 * len(squares))) if squares else None)
+    if stable_model is not None:
+        stats['stable_residuals'] = histograms
+    return stats
 
 
 def _offsets(stream):
@@ -240,7 +290,8 @@ def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, fir
     build = Path(build or REPO / 'build/step1').resolve()
     provider = Path(provider or REPO / 'result/libalgorithms_tracking.so').resolve()
     mask = Path(mask).resolve(strict=True)
-    _corrected(geometry).compact(acts_metadata=True).write(
+    model = _corrected(geometry)
+    model.compact(acts_metadata=True).write(
         directory / 'reconstruction.xml', encoding='utf-8', xml_declaration=True)
     write_json(directory / 'alignment.json', dict(
         schema='mosaix-layer-rigid-v1', active_layers=list(range(LAYERS)), target_layers=list(range(LAYERS)),
@@ -276,7 +327,8 @@ def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, fir
         reconstruct(build, provider, directory, local, count, cut, workers=workers, extra=options,
                     mxtf=True, run_id=run_id, run_number=run_number, recovery='1',
                     write_podio=final, child_audit=final)
-    stats = _statistics(directory, count, run_number)
+    stats = _statistics(directory, count, run_number,
+                        stable_model=model if final and status == 'STABLE' else None)
     if final:
         write_json(directory / 'set.json', dict(spec, events=stats['events'], resolvedTracks=stats['resolved'],
                                                 acceptedTracks=stats['tracks'], acceptedDigest=stats['accepted_digest']))

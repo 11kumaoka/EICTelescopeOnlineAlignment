@@ -45,6 +45,34 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(server.queue_mask(self.directory, {}), 409)
         self.assertFalse((self.directory / "monitoring_pixel_mask.json").exists())
 
+    def test_live_set_mode_does_not_depend_on_available_set_results(self):
+        root = self.run.parent / "runs" / "run-93-new"
+        handler = server.Handler.__new__(server.Handler)
+        handler.directory = root / "snapshots"
+        handler.directory.mkdir(parents=True)
+        handler.runs = [root]
+        handler.planes = handler.bounds = None
+        handler.server = Mock(server_port=1234)
+        handler.path = "/planes.js"
+        handler.headers = {"Host": "127.0.0.1:1234"}
+        handler.send_response = handler.send_header = handler.end_headers = Mock()
+
+        def script():
+            handler.wfile = io.BytesIO()
+            handler.serve(True)
+            return handler.wfile.getvalue().decode()
+
+        workflow = self.run.parent / "workflow.json"
+        workflow.write_text('{"sets":null}')
+        self.assertIn("mosaixSetMode = false", script())
+        workflow.write_text('{"sets":{"tracks":100},"private":"secret"}')
+        self.assertIn("mosaixSetMode = true", script())
+        self.assertNotIn("secret", script())
+        workflow.unlink()
+        (root / "set_alignment").mkdir()
+        (root / "set_alignment/progress.json").write_text("{")
+        self.assertIn("mosaixSetMode = true", script())
+
     def test_reject_foreign_index_and_link(self):
         self.index.write_text(json.dumps(dict(self.meta, run_id="another")))
         with self.assertRaises(ValueError):
@@ -64,19 +92,23 @@ class ArchiveTest(unittest.TestCase):
         bundle.write_bytes(b"/* pinned bundle */")
         (self.run / "LICENSE").write_text("License")
         def fake_feed(route, *args):
-            if route == "/events.json":
+            if route in ("/events.json", "/set_alignment.json"):
                 raise ValueError("bad data")
             return {"message": "</script>untrusted"}
         with patch.object(server, "BUNDLE", bundle), patch.object(server, "SHA256", hashlib.sha256(
                 bundle.read_bytes()).hexdigest()), patch.object(server, "feed", fake_feed), \
                 contextlib.redirect_stderr(io.StringIO()):
+            self.assertIn("window.mosaixSetMode = false", archive.page(self.run))
+            (self.run / "set_alignment").mkdir()
             page = archive.page(self.run)
+        self.assertIn("window.mosaixSetMode = true", page)
         self.assertIn("Replay failed · Partial results", page)
         self.assertNotIn("untrusted", page)
         self.assertNotIn("<script defer src=", page)
         self.assertLess(page.index('<div id="plots"'), page.index('window.mosaixArchive = true'))
         data = json.loads(re.search('id="archive-data">(.*?)</script>', page)[1])
         self.assertNotIn("/events.json", data)
+        self.assertNotIn("/set_alignment.json", data)
         self.assertIn("/fits.json", data)
         self.assertEqual(base64.b64decode(data["/latest.json"]), self.index.read_bytes())
         self.assertEqual(base64.b64decode(data["/" + self.root.name]), self.root.read_bytes())

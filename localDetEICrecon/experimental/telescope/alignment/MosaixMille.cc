@@ -253,6 +253,12 @@ class MosaixMilleProcessor final : public JEventProcessor {
         throw std::runtime_error("MOSAIX EDM/ACTS measurement mismatch");
       Eigen::LLT<Acts::SquareMatrix2> factor(covariance);
       if (factor.info() != Eigen::Success) throw std::runtime_error("Invalid MOSAIX covariance");
+      // Unversioned set replays need the inverse whitening transform to
+      // evaluate the held-out displacement in mm. Keep the binary unchanged.
+      if (!batchSize && parameters.size() == 6) {
+        const Acts::SquareMatrix2 lower = factor.matrixL();
+        report["cholesky_mm"].push_back(Json::array({lower(0,0), lower(1,0), lower(1,1)}));
+      }
       const Acts::SquareMatrix2 w = factor.matrixL().solve(Acts::SquareMatrix2::Identity());
       auto eq = nativeEquation(geometry, reference, surface, gctx);
       // The symmetric 6x2 layout has its layer origin at the current tile centroid.

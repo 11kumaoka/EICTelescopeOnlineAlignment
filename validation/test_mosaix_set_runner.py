@@ -51,14 +51,19 @@ class SetTests(unittest.TestCase):
         (directory/"audit").write_text("temporary file")
         if kw.get("final"):
             (directory/"reconstructed.root").write_text("fixture "+kw["calibration_id"])
-        return dict(tracks=24, events=26, resolved=25, chi2_ndf=1., residual_um=6.,
-                    accepted_digest=digest(stream))
+        stats = dict(tracks=24, events=26, resolved=25, chi2_ndf=1., residual_um=6.,
+                     accepted_digest=digest(stream))
+        if kw.get("final") and kw["status"] == "STABLE":
+            hist = dict(count=25, sum=0., sum_squares=0., bins=[0]*201+[25]+[0]*200)
+            stats["stable_residuals"] = dict(x=[hist]*6, y=[hist]*6)
+        return stats
 
     @staticmethod
     def fit(status="stable", step=0.):
-        return dict(tracks=24, stage=0, next_stage=0, status=status, reason=status, trials=[],
+        return dict(tracks=24, stage=2, next_stage=2, status=status, reason=status, trials=[],
                     delta=[[0.,step,0.,0.,0.,0.]]+[[0.]*6 for _ in range(5)],
-                    errors=[[None]*6 for _ in range(6)], metrics={"damping":1., "sigma_scale":1.})
+                    errors=[[None]*6 for _ in range(6)], metrics=dict(
+                        damping=1., sigma_scale=1., geometry_converged=status in ("stable", "geometry_converged")))
 
     def test_whole_tf_and_optional_acquisition_limit(self):
         self.rows([-1,1,2,0,1,0])
@@ -115,6 +120,36 @@ class SetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"Inconsistent"):
             run93_sets.verify(self.output,self.source)
 
+    def test_only_verified_stable_rows_publish_residuals_and_seed_following_sets(self):
+        with patch.object(runner.set_replay, "replay", self.replay), patch.object(
+                runner.set_fit, "fit_set", side_effect=[
+                    self.fit("update", .01), self.fit("geometry_converged"), self.fit()]):
+            coord = runner.Coordinator(self.source, self.output, tracks=2, jobs=1)
+            held, stable, tail = coord.process()["sets"]
+        self.assertEqual(held["status"], "GEOMETRY_CONVERGED")
+        self.assertEqual(stable["initial_id"], held["initial_id"])
+        self.assertEqual(tail["initial_id"], stable["calibration_id"])
+        self.assertNotIn("stable_residuals", held)
+        self.assertNotIn("stable_residuals", tail)
+        self.assertTrue(all("stable_residuals" not in step for step in stable["history"]))
+        self.assertEqual(stable["stable_residuals"]["x"][0]["count"], 25)
+        self.assertEqual(run93_sets.verify(self.output, self.source)["stable"], 1)
+        self.assertTrue(coord.progress["chi2_diagnostic_only"])
+
+    def test_bad_histogram_cannot_be_published(self):
+        def corrupt(*args, **kw):
+            stats = self.replay(*args, **kw)
+            if kw.get("final"):
+                stats["stable_residuals"]["x"][0]["count"] += 1
+            return stats
+        with patch.object(runner.set_replay, "replay", corrupt), patch.object(
+                runner.set_fit, "fit_set", return_value=self.fit()):
+            coord = runner.Coordinator(self.source, self.output, tracks=1)
+            with self.assertRaisesRegex(ValueError, "final residual"):
+                coord.process(first_only=True)
+        self.assertEqual(coord.latest[0], -1)
+        self.assertNotIn("stable_residuals", coord.progress["sets"][0])
+
     def test_old_worker_does_not_rewind_newer_stable(self):
         a_started, c_started, a_done = (threading.Event() for _ in range(3))
         def controlled(*args, **kw):
@@ -159,7 +194,7 @@ class SetTests(unittest.TestCase):
         def replay(*args, **kw):
             result = self.replay(*args, **kw)
             value = (6., 3., 4.)[kw["iteration"]]
-            return dict(result, chi2_ndf=value, residual_um=10*value)
+            return dict(result, chi2_ndf=10-value, residual_um=10*value)
         with patch.object(runner.set_replay, "replay", replay), patch.object(
                 runner.set_fit, "fit_set", side_effect=[self.fit("update", .02),
                 self.fit("update", .02), self.fit("rejected"), self.fit("unobservable")]):
@@ -215,8 +250,8 @@ class SetTests(unittest.TestCase):
         last, = stream
         self.assertEqual(last["first_tf"],2)
 
-    def test_cannot_publish_a_lost_axis_or_scaled_fit(self):
-        proposal = dict(self.fit("update",.01),stage=2,next_stage=2,
+    def test_cannot_publish_a_lost_axis(self):
+        proposal = dict(self.fit("update",.01),stage=3,next_stage=3,
                         metrics=dict(damping=1.,sigma_scale=40.))
         with patch.object(runner.set_replay,"replay",self.replay), \
              patch.object(runner.set_fit,"fit_set",side_effect=[

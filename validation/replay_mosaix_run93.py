@@ -284,6 +284,8 @@ def inside(folder):
            env=dict(os.environ, MOSAIX_PEDE_TEST_OUTPUT=str((folder/"pede-preflight").resolve())),
            check=True)
     if sets:
+        check(b"cholesky_mm" in Path("build/step1/MosaixMille.so").read_bytes(),
+              "Rebuild MosaixMille with the measurement factors for set validation")
         sp.run(PYTHON + ["-m","unittest","validation.test_mosaix_set_fit",
                          "validation.test_mosaix_set_replay","validation.test_mosaix_set_runner"],
                check=True)
@@ -571,6 +573,8 @@ def host(args):
             validate_geometry(path,run,ORIGINAL,args.profile)
             if sets:
                 print("Acquisition is fixed at nominal v0. Independent ACTS + Pede set worker enabled.")
+                print("X/Y/Z/Rx first, then resolvable tilts. Alignment chi2 diagnostic only. "
+                      "Residual plots use verified STABLE final replays.")
             print("Configuration check OK, no acquisition started.",sets or c["alignment"])
         return
     docker = sp.run(["docker","version","--format","{{.Server.Version}}"], text=True, stdout=sp.PIPE)

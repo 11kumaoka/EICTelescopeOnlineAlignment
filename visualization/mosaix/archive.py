@@ -79,7 +79,8 @@ def page(run):
     def script(match):
         path = match.group(1)
         if path == "/planes.js":
-            code = server.planes_script(server.run_planes(run), server.sensor_bounds(run))
+            code = server.planes_script(server.run_planes(run), server.sensor_bounds(run),
+                                        server.uses_track_sets(run))
         elif path == "/jsroot-7.10.1.js":
             code = bundle.decode()
         else:

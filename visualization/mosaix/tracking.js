@@ -6,7 +6,7 @@ function startTrackingDiagnostics() {
   const card = element('article');
   card.innerHTML = `
     <div class="card-head">
-      <strong>Tracking diagnostics</strong>
+      <strong>Tracking diagnostics${setMode ? ' · Acquisition' : ''}</strong>
       <label>Geometry<select id="tracking-version"></select></label>
       <div class="count"></div>
     </div>
@@ -23,9 +23,9 @@ function startTrackingDiagnostics() {
           <label>Points<select id="tracking-points">
             <option value="outlier">Outliers</option><option value="used">Used in fit</option>
           </select></label>
-          <label>Residual<select id="tracking-residual">
+          ${setMode ? '' : `<label>Residual<select id="tracking-residual">
             <option value="radius">√(ΔY² + ΔZ²)</option><option value="dy">ΔY</option><option value="dz">ΔZ</option>
-          </select></label>
+          </select></label>`}
         </div>
         <div class="tracking-charts"></div>
       </div>
@@ -64,9 +64,12 @@ function startTrackingDiagnostics() {
   function draw() {
     const current = data.versions[version.value];
     const selected = layer.value === '' ? current.layers : [current.layers[Number(layer.value)]];
-    const title = {radius:'Distance',dy:'ΔY',dz:'ΔZ'}[residual.value];
     charts.dataset.points = kind.value;
-    charts.replaceChildren(distribution(selected,'chi2','Cluster χ²'),distribution(selected,residual.value,title+' [µm]'));
+    charts.replaceChildren(distribution(selected,'chi2','Cluster χ²'));
+    if (!setMode) {
+      const title = {radius:'Distance',dy:'ΔY',dz:'ΔZ'}[residual.value];
+      charts.append(distribution(selected,residual.value,title+' [µm]'));
+    }
     group.replaceChildren();
     current.layers.forEach(({used,outlier},i)=>{
       const tr = element('tr');
@@ -98,7 +101,8 @@ function startTrackingDiagnostics() {
     }
     find('.tracking-foot').textContent = (current.missingIds ?
       format(current.missingIds)+' outlier IDs missing. Rates unavailable. ' : '')+
-      'ΔY / ΔZ = measured cluster minus displayed line. The CKF χ² uses the prediction before updating. Bins include the lower bound only. Journal counts can lead the ROOT snapshot.';
+      (setMode ? '' : 'ΔY / ΔZ = measured cluster minus displayed line. ')+
+      'The CKF χ² uses the prediction before updating. Bins include the lower bound only. Journal counts can lead the ROOT snapshot.';
   }
   function update(result) {
     const versions = Object.keys(result?.versions || {}).sort((a,b)=>Number(a)-Number(b));
@@ -116,6 +120,7 @@ function startTrackingDiagnostics() {
     if (!card.isConnected) panel.replaceChildren(card);
   }
   version.onchange = ()=>{card.dataset.pinned = version.selectedIndex ? 'yes' : 'no'; draw();};
-  layer.onchange = kind.onchange = residual.onchange = draw;
+  layer.onchange = kind.onchange = draw;
+  if (!setMode) residual.onchange = draw;
   pollAlignment('/tracking.json',panel,'Tracking diagnostics',update,'tracks',true);
 }

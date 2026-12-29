@@ -7,6 +7,7 @@ import sys
 from calibration.alignment.set_intervals import intervals, read, set_windows
 from calibration.alignment.set_runner import MIN_SEARCH_CUT, best_candidate
 from calibration.reconstruction.set_replay import geometry_hash
+from calibration.reconstruction.set_residuals import valid_residuals
 from research_common import digest, write_json
 
 
@@ -92,29 +93,46 @@ def verify(output, run, *, first_only=False):
         folder = root/f"set-{index:06d}"
         receipt = read(folder/"calibration.json")
         if (row["set_id"] != index or row["first_tf"] != end or row["last_tf"] < end
-                or row["status"] not in ("STABLE", "NOT_CONVERGED", "INCOMPLETE")
+                or row["status"] not in ("STABLE", "GEOMETRY_CONVERGED", "NOT_CONVERGED", "INCOMPLETE")
                 or row["initial_id"] not in known or receipt["run_id"] != identity
                 or any(receipt[k] != v for k, v in row.items())
                 or receipt["root_sha256"] != digest(folder/"reconstructed.root")
                 or receipt["mask_sha256"] != initial["mask_sha256"]
                 or receipt["geometry_hash"] != geometry_hash(receipt["geometry"])):
             raise ValueError(f"Inconsistent set output {index}")
+        if progress.get("chi2_diagnostic_only"):
+            if (row["status"] == "STABLE" and not valid_residuals(row.get("stable_residuals"))
+                    or row["status"] != "STABLE" and "stable_residuals" in row
+                    or any("stable_residuals" in step for step in row["history"])):
+                raise ValueError("Invalid final residual provenance")
         if any(step["cut"] != initial["settings"]["search_cut"] for step in row["history"]):
             raise ValueError("Tracking cut changed during set replay")
-        if "candidate_iteration" in row:
-            trial = best_candidate(row["history"])
-            if (row["status"] != "NOT_CONVERGED" or not trial
-                    or trial["iteration"] != row["candidate_iteration"]
+        if "candidate_iteration" in row or row["status"] == "GEOMETRY_CONVERGED":
+            if row["status"] == "GEOMETRY_CONVERGED":
+                trial = row["history"][-1] if row["history"] else None
+                if not trial or trial["status"] != "geometry_converged" or not trial["metrics"]["geometry_converged"]:
+                    raise ValueError("Missing geometry convergence evidence")
+            else:
+                trial = best_candidate(row["history"], legacy="chi2_diagnostic_only" not in progress)
+            if (row["status"] not in ("NOT_CONVERGED", "GEOMETRY_CONVERGED") or not trial
+                    or trial["iteration"] != row.get("candidate_iteration")
                     or trial["geometry_hash"] != receipt["geometry_hash"]
                     or row["calibration_id"] != f"{identity}-set-{index:06d}-{receipt['geometry_hash']}"
                     or any(trial[k] != receipt["final"][k]
                            for k in ("events", "resolved", "tracks", "accepted_digest"))):
-                raise ValueError("Provisional geometry has no matching improved replay")
+                raise ValueError("Provisional geometry has no matching replay")
         elif row["status"] == "STABLE":
             if (not row["history"]
                     or row["history"][-1]["status"] != "stable"
                     or row["history"][-1]["accepted_digest"] != receipt["final"]["accepted_digest"]):
                 raise ValueError("Stable result has no matching final replay")
+            if progress.get("chi2_diagnostic_only"):
+                trial = row["history"][-1]
+                if (not trial["metrics"].get("geometry_converged")
+                        or trial["geometry_hash"] != receipt["geometry_hash"]
+                        or row["calibration_id"] != f"{identity}-set-{index:06d}-{receipt['geometry_hash']}"
+                        or any(trial[k] != receipt["final"][k] for k in ("events", "resolved", "tracks"))):
+                    raise ValueError("Stable result does not match its converged geometry")
             known[row["calibration_id"]] = receipt["geometry_hash"]
             stable += 1
         elif receipt["geometry_hash"] != known[row["initial_id"]]:

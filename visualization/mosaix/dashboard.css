@@ -81,6 +81,7 @@ strong {font-size:14px;font-weight:630}
 #plots[data-view=quality] [data-feed=quality]:not(:empty),
 #plots[data-view=events] [data-feed=events]:not(:empty),
 #plots[data-view=alignment] [data-feed=alignment]:not(:empty),
+#plots:is([data-view=tracks],[data-view=alignment]) [data-feed=sets]:not(:empty),
 #plots[data-view=statistics] [data-feed=statistics]:not(:empty),
 #run-state:not([hidden]),
 .fit-summary .monitor-warning {display:block;padding:12px 14px;border-radius:6px;margin-bottom:12px}
@@ -123,6 +124,8 @@ dialog::backdrop {background:#0c2039a6}
 .excluded {flex:1;display:grid;place-items:center;min-height:108px;font-size:13px}
 .scale {margin:7px 14px 0;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums}
 
+#plots:not([data-view=tracks]) #stable-track-residuals {display:none}
+#stable-track-residuals {margin-bottom:14px}
 [data-view=tracks] .tracks {position:relative;visibility:visible;pointer-events:auto}
 #plots:not([data-view=tracks]) .tracks {height:0;overflow:hidden}
 .tracks {grid-template-columns:minmax(0,1fr);gap:11px}
@@ -201,7 +204,7 @@ dialog::backdrop {background:#0c2039a6}
 
 #geometry,#snapshot-heading {display:none}
 [data-view=alignment] #geometry:not([hidden]) {display:grid;gap:12px;margin:20px 0}
-[data-view=alignment]:has(> section:not([hidden])) #snapshot-heading {display:block;margin:20px 0 12px}
+[data-view=alignment]:not([data-set-mode]):has(> section:not([hidden])) #snapshot-heading {display:block;margin:20px 0 12px}
 #geometry,#snapshot-heading {padding-top:16px;border-top:1px solid var(--border)}
 #geometry h2,#snapshot-heading {font-size:16px;margin:0}
 #geometry select {max-width:50vw}

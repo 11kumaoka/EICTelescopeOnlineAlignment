@@ -6,6 +6,12 @@ import argparse
 import json
 import math
 from pathlib import Path
+import sys
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from calibration.reconstruction.set_residuals import valid_residuals
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = "mosaix-set-alignment-v1"
@@ -40,8 +46,8 @@ def _fields(record, *, text=(), counts=(), metrics=(), arrays=()):
 def _step(record):
     # ACTS metrics belong to the accepted tracks. The nested Pede metrics use a different NDF.
     step = _fields(record, text=("status", "reason"),
-                   counts=("iteration", "stage", "tracks", "resolved"),
-                   metrics=("cut", "mean_chi2", "chi2_ndf", "residual_um"), arrays=("delta", "errors", "proposal"))
+                   counts=("iteration", "stage", "tracks", "resolved", "acts_ndf_sum"),
+                   metrics=("cut", "mean_chi2", "chi2_ndf"), arrays=("delta", "errors", "proposal"))
     # Older UPDATE records stored the actual motion and common damping only.
     # Rejected or converged steps have zero motion, not a zero proposal.
     damping = record.get("metrics", {}).get("damping")
@@ -59,8 +65,10 @@ def _step(record):
         step["layer_chi2"] = values
     if "common_tfs" in record.get("metrics", {}):
         step["quality"] = _fields(record["metrics"], text=("pede_status", "warning"),
-                                  counts=("parent_tfs", "common_tfs", "rank", "downweighted_tracks"), metrics=(
-                                      "sigma_scale", "cv_gain", "cv_gain_se", "chi2_ndf"))
+                                  counts=("parent_tfs", "common_tfs", "rank", "downweighted_tracks",
+                                          "mille_ndf_sum"),
+                                  metrics=("sigma_scale", "cv_gain", "cv_gain_se", "chi2_ndf",
+                                           "cv_rms_gain_um", "cv_rms_se_um"))
         bounded = record["metrics"].get("geometry_converged")
         if isinstance(bounded, bool):
             step["quality"]["geometry_converged"] = bounded
@@ -85,6 +93,10 @@ def _progress(run):
     if (doc.get("schema") != SCHEMA or not doc.get("run_id")
             or not isinstance(data.get("sets"), list)):
         raise ValueError("Invalid set alignment summary")
+    if "chi2_diagnostic_only" in data:
+        if not isinstance(data["chi2_diagnostic_only"], bool):
+            raise ValueError("Invalid alignment chi-square policy")
+        doc["chi2_diagnostic_only"] = data["chi2_diagnostic_only"]
     doc["sets"] = []
     seen = set()
     for item in data["sets"]:
@@ -96,6 +108,10 @@ def _progress(run):
             raise ValueError("Invalid track set or iteration list")
         seen.add(row["set_id"])
         row["history"] = [_step(step) for step in item.get("history", [])]
+        residuals = item.get("stable_residuals")
+        if (row.get("status") == "STABLE" and row.get("calibration_id", "").strip()
+                and valid_residuals(residuals)):
+            row["stable_residuals"] = residuals
         doc["sets"].append(row)
     doc["sets"].sort(key=lambda item: item["set_id"])
     return doc

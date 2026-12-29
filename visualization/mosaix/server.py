@@ -121,9 +121,26 @@ def feed(route, directory, runs, windows):
     raise ValueError("Unknown monitoring feed")
 
 
-def planes_script(planes, bounds):
+def uses_track_sets(root):
+    """Identify a set replay even before progress.json exists or when it cannot be read."""
+    if (root / "set_alignment").exists():
+        return True
+    # Run 93 writes the workflow before it starts acquisition and the set worker.
+    workflow = root.parent.parent / "workflow.json"
+    if root.parent.name == "runs" and workflow.is_file() and not workflow.is_symlink():
+        try:
+            data = json.loads(workflow.read_bytes())
+            return isinstance(data, dict) and isinstance(data.get("sets"), dict)
+        except (OSError, ValueError):
+            # Do not present acquisition residuals as final while the mode is unknown.
+            return True
+    return False
+
+
+def planes_script(planes, bounds, set_mode=False):
     return (f"const daqPlanes = {json.dumps(planes)};\n"
-            f"const sensorBounds = {json.dumps(bounds)};")
+            f"const sensorBounds = {json.dumps(bounds)};\n"
+            f"window.mosaixSetMode = {json.dumps(set_mode)};")
 
 
 def validate_mask(command):
@@ -229,7 +246,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(403)
         route = self.path.partition("?")[0]
         if route == "/planes.js":
-            payload = planes_script(self.planes, self.bounds).encode()
+            set_mode = any(uses_track_sets(run) for run in (self.directory.parent, *self.runs))
+            payload = planes_script(self.planes, self.bounds, set_mode).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/javascript")
             self.send_header("Content-Length", str(len(payload)))
