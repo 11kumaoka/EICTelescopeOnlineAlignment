@@ -276,7 +276,14 @@ class DirectTFBuilder:
 
     def _packet(self, layer, packet, absolute, preceding):
         state = self.layers[layer]
-        decoded = decode(packet, verify_checksum=True, profile='plane0-20261217')
+        # Empty tile packets still count towards window coverage. Check their
+        # wrapper here and leave malformed packets to the full decoder.
+        if (len(packet.words) == 1 and packet.words[0] & 0xf000 == 0xe000
+                and 0 <= packet.tile_raw < 12 and packet.tag_raw == 16 * packet.tile_raw
+                and packet.words[0] & 255 == packet.window16 & 255):
+            pixels = []
+        else:
+            pixels = decode(packet, verify_checksum=True, profile='plane0-20261217')['pixels']
         late = preceding is not None and absolute < preceding
         if late:
             self.stats['data_older_than_preceding_trigger'] += 1
@@ -287,9 +294,11 @@ class DirectTFBuilder:
             published = i >= 0 and absolute < state.closed_ranges[i][1]
             reason = 'post_publication_data' if published else 'outside_tf_data'
             self.report(layer, reason, window=absolute, offset=packet.offset,
-                        tile=packet.tile_raw, pixels=decoded['pixels'])
+                        tile=packet.tile_raw, pixels=pixels)
             return
-        window = state.windows.setdefault(absolute, _Window())
+        window = state.windows.get(absolute)
+        if window is None:
+            window = state.windows[absolute] = _Window()
         if packet.raw in window.packets:
             self.report(layer, 'duplicate_data', window=absolute, offset=packet.offset)
             return
@@ -299,11 +308,11 @@ class DirectTFBuilder:
         self.buffered_packets += 1
         logical = state.gtas[packet.tile_raw]
         window.observed.add(logical)
-        if decoded['kind'] == 'empty':
+        if not pixels:
             window.empty.add(logical)
         else:
             items = window.late_hits if late else window.hits
-            for _, col, row in decoded['pixels']:
+            for _, col, row in pixels:
                 items.append(dict(source_id=f'layer{layer}', sequence=state.next_hit_id, tile=logical,
                                   pixel_x=col, pixel_z=row, signal=1, packet_offset=packet.offset))
                 state.next_hit_id += 1

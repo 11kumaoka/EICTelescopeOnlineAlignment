@@ -175,6 +175,13 @@ def iter_records(stream):
     yield from _records(stream, data_only=False)
 
 
+def iter_triggers(stream):
+    """Validate the mixed stream, omitting DATA construction during the sender's boundary scan."""
+    for record in _records(stream, data_only=False, skip_data=True):
+        if record.kind == 2:
+            yield record
+
+
 def _read_record_bytes(stream, prefix, layout, offset, name, kind):
     raw = prefix + stream.read(layout.size - len(prefix))
     if len(raw) != layout.size:
@@ -182,7 +189,7 @@ def _read_record_bytes(stream, prefix, layout, offset, name, kind):
     return raw
 
 
-def _records(stream, *, data_only):
+def _records(stream, *, data_only, skip_data=False):
     while True:
         offset = stream.tell()
         kind_bytes = stream.read(2)
@@ -211,6 +218,8 @@ def _records(stream, *, data_only):
         payload = stream.read(2 * count)
         if len(payload) != 2 * count:
             raise FormatError(offset, f'truncated_{name}_payload', kind=kind)
+        if skip_data and kind == 1:
+            continue
         words = struct.unpack(f'<{count}H', payload)
         if kind == 1:
             yield Record(offset, wrapper + payload, words, *fields)
@@ -410,7 +419,7 @@ class MixedStreamDecoder:
             pos = size
         try:
             while len(self.buffer) - pos >= 2:
-                kind = int.from_bytes(self.buffer[pos:pos + 2], 'little')
+                kind = struct.unpack_from('<H', self.buffer, pos)[0]
                 available = len(self.buffer) - pos
                 if kind in (1, 4):
                     if available < DATA_HEADER.size:
@@ -425,6 +434,16 @@ class MixedStreamDecoder:
                     raise FormatError(self.offset + pos, 'unknown_record_kind', kind=kind)
                 if available < size:
                     break
+                if kind == 1:
+                    # DATA has no additional framing checks. Keep the exact bytes
+                    # and global offset without re-reading through a temporary stream.
+                    raw = bytes(self.buffer[pos:pos + size])
+                    fields = DATA_HEADER.unpack_from(raw)[2:]
+                    words = struct.unpack_from(f'<{count}H', raw, DATA_HEADER.size)
+                    record = Record(self.offset + pos, raw, words, *fields)
+                    pos += size
+                    yield record
+                    continue
                 try:
                     record = next(iter_records(BytesIO(self.buffer[pos:pos + size])))
                 except FormatError as error:

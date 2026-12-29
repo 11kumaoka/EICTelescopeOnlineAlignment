@@ -14,8 +14,10 @@ try:
 except ImportError:
     zmq = None
 
+from mosaixReplayer.mxcr import DATA_HEADER, FormatError
 from mosaixReplayer.mxcr_export import header
-from mosaixReplayer.mxcr_filesink import send, trigger_boundaries, trigger_rounds
+from mosaixReplayer.mxcr_filesink import (_wait_for_builder, send, send_trigger_synchronized,
+                                          trigger_boundaries, trigger_rounds)
 from mosaixReplayer.tests.test_mxcr_tf import packet, trigger
 
 
@@ -30,6 +32,32 @@ class TriggerReplayTests(unittest.TestCase):
         self.assertEqual(stream.tell(), len(prefix + second + tail))
         with self.assertRaisesRegex(ValueError, 'Trigger ID regression'):
             list(trigger_boundaries(io.BytesIO(header({}) + trigger(3, 3) + trigger(2, 4)), 2))
+
+    def test_boundary_scan_rejects_truncated_data_and_invalid_status(self):
+        prefix = header({}) + trigger(1, 1) + packet(1, pixels=())
+        status = DATA_HEADER.pack(4, 2, 1, 0, 0, 0, 0, 0) + bytes(4)
+        for bad in (packet(2)[:10], packet(2)[:-1], status, trigger(2, 2)[:-1]):
+            stream = io.BytesIO(prefix + bad)
+            with self.assertRaises(FormatError) as err:
+                list(trigger_boundaries(stream, 0))
+            self.assertEqual(err.exception.offset, len(prefix))
+
+    def test_local_receipt_requires_fresh_clean_builder_output(self):
+        with TemporaryDirectory() as tmp:
+            receipt = Path(tmp) / 'summary.json'
+            with self.assertRaises(TimeoutError):
+                _wait_for_builder(receipt, 0)
+            receipt.write_text('{"clean_input": false}')
+            with self.assertRaisesRegex(ValueError, 'incomplete MXCR'):
+                _wait_for_builder(receipt, 0)
+            with patch.dict(sys.modules, {'zmq': SimpleNamespace()}):
+                with self.assertRaisesRegex(ValueError, 'fresh builder'):
+                    send_trigger_synchronized([], [], 32, 10, 1, end_marker=True,
+                                              builder_summary=receipt)
+            receipt.write_text('{"clean_')
+            with patch('mosaixReplayer.mxcr_filesink.time.sleep',
+                       side_effect=lambda _: receipt.write_text('{"clean_input": true}')):
+                _wait_for_builder(receipt, 1000)
 
     def test_missing_trigger_waits_without_inventing_data(self):
         self.assertEqual(list(trigger_rounds({0: [(1, 10), (2, 20), (4, 40)],

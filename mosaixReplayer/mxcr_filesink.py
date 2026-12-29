@@ -17,7 +17,7 @@ import time
 
 from research_common import digest
 from .plane_map import logical_rows
-from .mxcr import decode, iter_records, read_header, records
+from .mxcr import decode, iter_triggers, read_header, records
 
 ENVELOPE = struct.Struct('<8sIHHQQqq256s')
 MAX_CHUNK = 1024 * 1024
@@ -126,9 +126,7 @@ def trigger_boundaries(stream, layer):
     """
     read_header(stream)
     previous = None
-    for record in iter_records(stream):
-        if record.kind != 2:
-            continue
+    for record in iter_triggers(stream):
         trigger_id = record.trigger_id
         if previous is not None and trigger_id < previous:
             raise ValueError(f'Layer {layer}: Trigger ID regression {previous} -> '
@@ -160,15 +158,35 @@ def trigger_rounds(boundaries):
             heads[layer] = next(cursors[layer], None)
 
 
-def send_trigger_synchronized(rows, expected, chunk_size, timeout_ms, hwm, *, end_marker):
+def _wait_for_builder(summary, timeout_ms):
+    """Keep PUSH sockets open until the local builder consumes all end markers."""
+    deadline = time.monotonic() + timeout_ms / 1000
+    while True:
+        try:
+            receipt = json.loads(summary.read_bytes())
+        except (FileNotFoundError, json.JSONDecodeError):
+            # The builder creates its file exclusively and then writes the JSON.
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'No complete builder receipt: {summary}')
+            time.sleep(0.05)
+            continue
+        if receipt.get('clean_input') is not True:
+            raise ValueError(f'Builder reported incomplete MXCR input: {summary}')
+        return
+
+
+def send_trigger_synchronized(rows, expected, chunk_size, timeout_ms, hwm, *, end_marker,
+                              builder_summary=None):
     """Enqueue original byte ranges in shared Trigger-ID rounds.
 
     Unlike the independent workers, no source can enqueue a later trigger
     round before the current round's participating sources have enqueued their
-    complete ranges. PUSH/PULL still has no receiver-level acknowledgement.
+    complete ranges. The optional receipt is local to the builder, outside ZeroMQ.
     """
     import zmq
 
+    if builder_summary is not None and (not end_marker or builder_summary.exists()):
+        raise ValueError('Expected end markers and a fresh builder summary path')
     with zmq.Context() as context, ExitStack() as stack:
         states = {}
         boundaries = {}
@@ -242,6 +260,8 @@ def send_trigger_synchronized(rows, expected, chunk_size, timeout_ms, hwm, *, en
             for state in states.values():
                 state['sock'].send(b'')
         elapsed = time.monotonic_ns() - origin
+        if builder_summary is not None:
+            _wait_for_builder(builder_summary, timeout_ms)
         results = [dict(state['wanted'], **{k: state['row'][k] for k in ('layer', 'plane')
                                            if k in state['row']}, chunks=state['chunks'],
                         max_send_ns=state['max_send_ns'], enqueue_elapsed_ns=elapsed,
@@ -252,22 +272,25 @@ def send_trigger_synchronized(rows, expected, chunk_size, timeout_ms, hwm, *, en
     return dict(mode='periodic-trigger-synchronized', chunk_bytes=chunk_size,
                 sender_hwm=hwm, common_trigger_rounds=common,
                 incomplete_trigger_rounds=incomplete, sources=results,
-                completion='enqueued_only_verify_filesink_output')
+                completion=('builder_clean_input' if builder_summary is not None
+                            else 'enqueued_only_verify_filesink_output'))
 
 
 def send(config, chunk_size, timeout_ms, hwm, data_only, speed=1., *, end_marker=False,
-         trigger_synchronized=False):
+         trigger_synchronized=False, builder_summary=None):
     import zmq
 
     if not 1 <= chunk_size <= MAX_CHUNK or timeout_ms <= 0 or hwm <= 0 or not 0 < speed < math.inf:
         raise ValueError('Invalid chunk size, timeout or HWM')
     rows = load_sources(config)
+    if builder_summary is not None and not trigger_synchronized:
+        raise ValueError('Builder summary requires trigger-synchronized replay')
     if trigger_synchronized and (data_only or speed != 1. or any('index' in row for row in rows)):
         raise ValueError('Trigger-synchronized replay requires mixed MXCR without schedule or speed override')
     expected = [inspect_source(row, data_only) for row in rows]
     if trigger_synchronized:
         return send_trigger_synchronized(rows, expected, chunk_size, timeout_ms, hwm,
-                                         end_marker=end_marker)
+                                         end_marker=end_marker, builder_summary=builder_summary)
     for row, wanted in zip(rows, expected):
         if 'index' in row:
             if row.get('sha256') != wanted['sha256']:
@@ -452,6 +475,8 @@ def main():
                           help='send all layers through each Periodic Trigger ID before advancing')
     transmit.add_argument('--end-marker', action='store_true',
                           help='send an empty transport message to a direct MXCR TF Builder')
+    transmit.add_argument('--builder-summary', type=Path,
+                          help='wait for a new local builder summary before closing the sender')
     collect = commands.add_parser('capture')
     collect.add_argument('config', type=Path)
     collect.add_argument('output', type=Path)
@@ -466,7 +491,7 @@ def main():
         if args.command == 'send':
             result = send(args.config, args.chunk_size, args.timeout_ms, args.hwm, args.data_only,
                           args.speed, end_marker=args.end_marker,
-                          trigger_synchronized=args.trigger_synchronized)
+                          trigger_synchronized=args.trigger_synchronized, builder_summary=args.builder_summary)
         elif args.command == 'capture':
             result = capture(args.config, args.output, args.binary, args.timeout)
         else:

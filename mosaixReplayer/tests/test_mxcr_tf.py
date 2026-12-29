@@ -153,6 +153,37 @@ class DirectBuilderTests(unittest.TestCase):
         with self.assertRaisesRegex(FormatError, 'truncated_mxcr_stream'):
             broken.finish()
 
+    def test_data_fields_match_file_decoder_for_every_split(self):
+        raw = (packet(65535, pixels=(), tile=11) + trigger(4, 65536)
+               + packet(65536, pixels=((38, 5), (39, 6)), tile=5)
+               + heartbeat(65540) + packet(65537))
+        expected = list(iter_records(io.BytesIO(raw)))
+        for split in range(len(raw) + 1):
+            decoder = MixedStreamDecoder()
+            got = list(decoder.feed(HEADER + raw[:split])) + list(decoder.feed(raw[split:]))
+            decoder.finish()
+            # The stream includes the file header, unlike the reference above.
+            self.assertEqual([r.offset for r in got], [len(HEADER) + r.offset for r in expected])
+            self.assertEqual([r.raw for r in got], [r.raw for r in expected])
+            for r, ref in zip(got, expected):
+                self.assertEqual(vars(r), dict(vars(ref), offset=len(HEADER) + ref.offset))
+
+    def test_empty_tile_coverage_and_malformed_packets(self):
+        b = self.builder
+        self.pair(b, 1, [65535] * 6)
+        self.observer(b, 0, packet(65535, pixels=(), tile=11))
+        self.observer(b, 0, packet(65535, tile=5))
+        self.pair(b, 2, [65536] * 6)
+        (parent, _), = b.ready(0, eos=True)
+        window, = parent['frame']['layers']['layer0']['windows']
+        self.assertEqual(window['observed_tiles'], [5, 11])
+        self.assertEqual(window['explicit_empty_tiles'], [11])
+        self.assertEqual(window['data_packets'], 2)
+        for tag, tile, word in ((1, 0, 0xe000), (192, 12, 0xe000), (0, 0, 0xe001), (0, 0, 0xa000)):
+            raw = DATA_HEADER.pack(1, 1, 0, tag, tile, 0, 0, 0) + word.to_bytes(2, 'little')
+            with self.assertRaises(FormatError):
+                b._packet(0, read(raw), 65536, 65536)
+
     def test_ambiguous_wrap_is_audited(self):
         audit = []
         resolver = WindowResolver(self.policy, lambda reason, **row: audit.append((reason, row)))

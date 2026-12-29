@@ -352,7 +352,8 @@ def inside(folder):
                 (["--compact-stream"] if sets and not sets["debug"] else []))
             wait_for(run/"builder/ready.json", builder)
             start("replay", PYTHON+["-m","mosaixReplayer.mxcr_filesink","send",str(folder/"planes.json"),
-                "--trigger-synchronized","--chunk-size","32768","--hwm","1","--timeout-ms","120000","--end-marker"])
+                "--trigger-synchronized","--chunk-size","32768","--hwm","1","--timeout-ms","120000","--end-marker",
+                "--builder-summary",str(run/"builder/summary.json")])
             if sets:
                 start("set-worker", run93_sets.command(sets, run, run))
             print(f"Run 93 · target {size} accepted tracks per set · all six layers",
