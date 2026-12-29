@@ -44,7 +44,7 @@ function panel(offline, notify) {
     getElementById:id => id === 'set-alignment' ? root : (offline ? source : null),
     addEventListener(name, fn) { assert.equal(name, 'DOMContentLoaded'); fn(); }};
   class CustomEvent { constructor(type, {detail}) { Object.assign(this, {type,detail}); } }
-  vm.runInNewContext(source.script, {document, CustomEvent, Option:Node, pollAlignment(url, target, label, fn) {
+  root.renderResiduals = vm.runInNewContext(source.script + '\nrenderStableResiduals', {document, CustomEvent, Option:Node, pollAlignment(url, target, label, fn) {
     assert.ok(!offline);
     assert.equal(url, '/set_alignment.json');
     assert.equal(root, target);
@@ -91,7 +91,7 @@ test('accepted parent TFs and six-layer TFs are distinct and old reports still r
   assert.doesNotMatch(root.text(), /Accepted parent TFs/);
   feed.runs[0].sets = feed.runs[0].sets.filter(s => s.status !== 'STABLE');
   root.update(feed);
-  assert.match(root.text(), /No stable sets in this run/);
+  assert.match(root.text(), /0 \/ 1 stable/);
 });
 
 test('live feed hides on older runs and pins a set across progress updates', () => {
@@ -253,7 +253,13 @@ test('geometry convergence stays provisional until replay approval, with separat
 });
 
 test('residuals merge only verified final replays and clear on a run switch', () => {
-  const messages = [], root = panel(false, ev => messages.push(ev));
+  const messages = [], tracks = new Node('section');
+  let render;
+  const root = panel(false, ev => {
+    messages.push(ev);
+    if (ev.type === 'mosaix-set-run') render(tracks, ev.detail);
+  });
+  render = root.renderResiduals;
   const feed = JSON.parse(source.textContent), run = feed.runs[0];
   const [a, provisional, b] = run.sets;
   function hist(value, n) {
@@ -280,7 +286,8 @@ test('residuals merge only verified final replays and clear on a run switch', ()
   assert.equal(messages.at(-1).type, 'mosaix-set-run');
   assert.equal(messages.at(-1).detail, run);
   assert.doesNotMatch(root.table('Iterations').text(), /RMS/);
-  const cards = () => root.all().filter(n => n.className === 'set-residual-plot');
+  assert.doesNotMatch(root.text(), /Stable residuals/);
+  const cards = () => tracks.all().filter(n => n.className === 'set-residual-plot');
   assert.equal(cards().length, 12);
   assert.match(cards()[0].text(), /L0 · Global Y .*4 entries Mean 2.000 · σ 1.732/);
   assert.match(cards()[6].text(), /L0 · Global Z .*4 entries Mean -2.000 · σ 1.732/);
@@ -290,7 +297,37 @@ test('residuals merge only verified final replays and clear on a run switch', ()
   select(root,'Run',1);
   assert.equal(messages.at(-1).detail, feed.runs[1]);
   assert.equal(cards().length, 0);
-  assert.match(root.text(), /Waiting for the first stable set/);
+  assert.match(tracks.text(), /Waiting for the first stable set/);
   root.update({enabled:false,runs:[]});
   assert.equal(messages.at(-1).detail,null);
+});
+
+test('set fits show local iterations and one ACTS sum per set, including stable starts from an earlier set', () => {
+  const root = panel(false), feed = JSON.parse(source.textContent);
+  const sets = feed.runs[0].sets;
+  const [a,b,c] = sets;
+  a.history[0].mean_chi2 = 18;
+  a.history[1].mean_chi2 = 4;
+  b.history[0].mean_chi2 = 8;
+  c.history[0].mean_chi2 = 3;
+  c.history[0].tracks = 50;
+  sets.push({set_id:3, status:'INCOMPLETE', selected:13, history:[]});
+  root.update(feed);
+  assert.match(root.table('Track sets').text(), /Start \(v0\).*Set #0/);
+  const trace = () => root.table('Mean χ² per track by alignment iteration').all().filter(n => n.tag === 'circle');
+  assert.equal(trace().length, 2);
+  assert.notEqual(trace()[0].cx, trace()[1].cx);
+  assert.equal(trace()[1].fill, '#0959ec');
+  const sum = graph(root, 'Total χ² per track set');
+  assert.equal(sum.length, 3);
+  assert.match(sum[0].text(), /392 · Stable/);
+  assert.equal(sum[1].fill, 'none');
+  assert.match(sum[2].text(), /150 · Stable/);
+  sum[2].onclick();
+  assert.match(root.text(), /Set #2/);
+  assert.equal(trace().length, 1);
+  select(root, 'Fit set', 0);
+  assert.equal(trace().length, 2);
+  trace()[0].onclick();
+  assert.match(root.text(), /Iteration #1 · Geometry step/);
 });

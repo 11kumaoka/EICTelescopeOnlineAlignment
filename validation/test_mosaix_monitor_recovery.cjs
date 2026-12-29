@@ -58,8 +58,8 @@ async function dashboard(archive = false, setMode = false) {
     JSROOT:{ObjectPainter:class {addColor(){}}},
     CustomEvent:class { constructor(type,{detail}) { this.type = type; this.detail = detail; } },
     document:{getElementById:id=>id==='set-summary' ? null : get(id),querySelector:name=>root.querySelector(name),
-      addEventListener:(event,fn)=>{listeners[event]=fn;},
-      dispatchEvent:event=>listeners[event.type]?.(event),
+      addEventListener:(event,fn)=>{(listeners[event] ??= []).push(fn);},
+      dispatchEvent:event=>listeners[event.type]?.forEach(fn=>fn(event)),
       querySelectorAll:()=>[tab],createElement:()=>new Node(),createElementNS:()=>new Node()},
     clearTimeout:fn=>timers.delete(fn),setTimeout(fn,ms){timers.set(fn,ms);return fn;},
     async fetch(url) {
@@ -74,7 +74,7 @@ async function dashboard(archive = false, setMode = false) {
   const run = src => vm.runInContext(src,context);
   for (const file of ['alignment','set_alignment','fits','geometry','statistics','events','tracking','subtf','dashboard'])
     run(fs.readFileSync(path.join(__dirname,'../visualization/mosaix',file+'.js'),'utf8'));
-  listeners.DOMContentLoaded();
+  listeners.DOMContentLoaded.forEach(fn=>fn());
   await new Promise(setImmediate);
   const select = async view => {
     plots.dataset.view = view;
@@ -357,6 +357,7 @@ for (const archive of [false,true]) test((archive ? 'saved' : 'live') +
   assert.match(textOf(diagnostics.querySelector('.tracking-charts')),/Cluster χ²/);
   assert.equal(diagnostics.querySelector('.tracking-charts').children.length,1);
   assert.match(textOf(panel),/1 \/ 1 stable sets/);
+  assert.doesNotMatch(textOf(get('set-alignment')), /Stable residuals|Global Y/);
   assert.equal(textOf(panel).match(/1 entries/g).length,12);
   assert.match(textOf(panel),/L5 · Global Z/);
   if (archive) {
@@ -404,4 +405,30 @@ test('timed fits use actual track counts, cumulative plot coordinates and the se
   const [list,detail]=bottom.children;
   assert.match(textOf(detail),/25 tracks in set.*Time limit.*Windows 400–500/);
   assert.deepEqual(list.children[0].children.slice(1).map(row=>row.children[2].textContent),['12','62','87','91']);
+});
+
+for (const archive of [false,true]) test((archive ? 'saved' : 'live') +
+    ' Statistics opens before Alignment and keeps acquisition separate from the set fits', async()=>{
+  const {data,get,select,calls,warnings} = await dashboard(archive,true);
+  Object.assign(data['/statistics.json'][0].samples[0], {candidates:57343,tracks:8908,alignment:613});
+  const step = {status:'stable', mean_chi2:4, tracks:81, resolved:99, iteration:1};
+  const stable = {set_id:0,history:[{...step,status:'update',iteration:0},step],status:'STABLE'};
+  data['/set_alignment.json']={enabled:true,runs:[{run_id:'run93',run_number:93,sets:[stable]}]};
+  data['/fits.json']={enabled:true,runs:[{id:'run93',number:93,versions:[{version:0,
+    selection:{accepted:2,resolved:4,rejected:{outlier:2}},
+    rows:[{count:2,sequence:0,status:'pending',estimates:[]}]}]}]};
+  await select('statistics');
+  assert.equal(warnings('statistics')+warnings('sets'),'');
+  assert.ok(calls.includes('/set_alignment.json'));
+  const acquisition = get('statistics').children[2].children.find(card =>
+    card.children[0].textContent === 'Physics event candidates & tracks');
+  assert.match(textOf(acquisition), /Candidates 57,343.*Reconstructed 8,908.*Alignment 613.*Elapsed time \(s\)/);
+  assert.match(textOf(get('statistics')),/Geometry changes.*Re-tracked updates 1.*STABLE sets 1/);
+  assert.match(textOf(get('statistics')),/Resolved 99.*Alignment accepted 81/);
+  await select('alignment');
+  assert.equal(warnings('alignment')+warnings('sets'),'');
+  assert.match(textOf(get('fits')),/Acquisition selection.*2 \/ 4 tracks accepted/);
+  assert.doesNotMatch(textOf(get('fits')),/Pending|Not applied|No fitted/);
+  assert.match(textOf(get('set-alignment')),/Alignment fits.*Total χ² per track set/);
+  assert.ok(!calls.includes('/geometry.json'));
 });

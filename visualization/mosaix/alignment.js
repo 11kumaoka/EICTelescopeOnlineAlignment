@@ -297,7 +297,7 @@ function pollAlignment(url, panel, label, render, view = 'alignment', loadOnPaus
   let last, timer, updating = false;
   const shared = url === '/set_alignment.json' && setMode;
   const status = monitorStatus(label, shared ? 'sets' : view);
-  const visible = () => plots.dataset.view === view || (shared && plots.dataset.view === 'tracks');
+  const visible = () => plots.dataset.view === view || (shared && ['tracks', 'statistics'].includes(plots.dataset.view));
   function schedule() {
     clearTimeout(timer);
     if (paused || window.mosaixArchive || updating) return;

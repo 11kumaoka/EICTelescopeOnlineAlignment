@@ -81,7 +81,7 @@ strong {font-size:14px;font-weight:630}
 #plots[data-view=quality] [data-feed=quality]:not(:empty),
 #plots[data-view=events] [data-feed=events]:not(:empty),
 #plots[data-view=alignment] [data-feed=alignment]:not(:empty),
-#plots:is([data-view=tracks],[data-view=alignment]) [data-feed=sets]:not(:empty),
+#plots:is([data-view=tracks],[data-view=alignment],[data-view=statistics]) [data-feed=sets]:not(:empty),
 #plots[data-view=statistics] [data-feed=statistics]:not(:empty),
 #run-state:not([hidden]),
 .fit-summary .monitor-warning {display:block;padding:12px 14px;border-radius:6px;margin-bottom:12px}

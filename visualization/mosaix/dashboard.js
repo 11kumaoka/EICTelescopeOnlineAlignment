@@ -966,7 +966,7 @@ window.addEventListener('resize', () => {
 });
 refresh();
 startFits();
-startGeometry();
+if (!setMode) startGeometry();
 startStatistics();
 startEvents();
 startTrackingDiagnostics();

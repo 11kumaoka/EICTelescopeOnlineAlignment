@@ -168,21 +168,23 @@ function setAlignmentView(panel, standalone) {
     label.style.color = color;
     return label;
   }
-  function scatter(title, sets, points, signed, inspect) {
+  function scatter(title, sets, points, signed, inspect, byIteration = false) {
     const card = node('div', null, 'set-plot');
     const head = node('div', null, 'set-line');
     head.append(node('strong', title));
     card.append(head);
     const frame = node('div', null, 'set-graph');
-    const graph = svg('svg', {role:'img', 'aria-label':title + ' by track set'});
+    const axis = byIteration ? 'Alignment iteration' : 'Track set';
+    const graph = svg('svg', {role:'img', 'aria-label':title + ' by ' + axis.toLowerCase()});
     frame.append(graph);
-    card.append(frame, node('div', 'Track set', 'set-axis'));
-    const low = sets[0].set_id, high = sets.at(-1).set_id;
+    card.append(frame, node('div', axis, 'set-axis'));
+    const ticks = byIteration ? points.map(p => p.step.iteration) : sets.map(s => s.set_id);
+    const low = ticks[0], high = ticks.at(-1);
     const span = high - low + 1;
     const x = (id, offset = 0) => 100 * (id - low + .5 + offset) / span + '%';
-    const intervals = Math.min(sets.length - 1, signed ? 6 : 8);
+    const intervals = Math.min(ticks.length - 1, signed ? 6 : 8);
     for (let i = 0; i <= intervals; i++) {
-      const id = sets[Math.round(i * (sets.length - 1) / (intervals || 1))].set_id;
+      const id = ticks[Math.round(i * (ticks.length - 1) / (intervals || 1))];
       graph.append(svg('line', {x1:x(id), x2:x(id), y2:'100%', stroke:'#edf1f6'}),
         svg('text', {x:x(id), y:'100%', dy:18}, String(id)));
     }
@@ -202,14 +204,20 @@ function setAlignmentView(panel, standalone) {
         svg('text', {x:-9, y:pos, dy:4, 'text-anchor':'end'}, decimal(i * tick)));
     }
     const radius = span > 45 ? 2.2 : span > 20 ? 3 : signed ? 3.5 : 4.5;
+    let previous;
     for (const pt of points) {
       const {set, step, color, layerIndex, stable} = pt;
       // Separate layers slightly inside each set. All iterations share one x position.
       const offset = signed ? (layerIndex - 2.5) * Math.min(.14, .025 * span) : 0;
       const label = 'Set #' + set.set_id + ' · v' + step.iteration +
         (signed ? ' · L' + layerIndex : '') + ' · ' + title + ' ' + decimal(pt.y) +
-        (stable ? ' · Stable' : ' · ' + (fitStatus(set, step) ?? missing).replaceAll('_', ' '));
-      const marker = svg('circle', {cx:x(set.set_id, offset), cy:y(pt.y), r:radius,
+        (stable ? ' · Stable' : ' · ' + (fitStatus(set, step) ?? missing).replaceAll('_', ' ')) +
+        (signed ? '' : ' · ' + count(step.tracks) + ' accepted tracks');
+      const cx = x(byIteration ? step.iteration : set.set_id, offset), cy = y(pt.y);
+      if (byIteration && previous && previous.iteration + 1 === step.iteration)
+        graph.append(svg('line', {x1:previous.cx, y1:previous.cy, x2:cx, y2:cy, stroke:'#8bbebc'}));
+      previous = {iteration:step.iteration, cx, cy};
+      const marker = svg('circle', {cx, cy, r:radius,
         stroke:color, fill:stable ? stableColor : 'none', 'data-set':set.set_id,
         'data-iteration':step.iteration, 'aria-label':label});
       marker.append(svg('title', {}, label));
@@ -220,10 +228,7 @@ function setAlignmentView(panel, standalone) {
   }
 
   let selectedVersion, selectedMetric;
-  function charts(run, active, inspect, refresh) {
-    // Bound DOM work for long runs. A pinned set brings its own range into view.
-    const start = Math.max(0, Math.min(run.sets.indexOf(active) - 50, run.sets.length - 100));
-    const sets = run.sets.slice(start, start + 100);
+  function charts(run, sets, inspect, refresh) {
     const steps = sets.flatMap(s => s.history);
     if (!steps.length) return [];
     const versions = [...new Set(steps.map(s => s.iteration))].sort((a,b) => a-b);
@@ -293,12 +298,44 @@ function setAlignmentView(panel, standalone) {
     return [chart.card, controls, grid];
   }
 
+  function fitCharts(range, active, inspect) {
+    // The total is for a single reconstruction, never a sum over replays.
+    const measured = s => Number.isFinite(s.mean_chi2) && s.tracks > 0 && Number.isInteger(s.iteration);
+    const sets = range.filter(s => s.history.some(measured));
+    if (!sets.length) return [];
+    // A trailing incomplete set has no fit. Show a labelled convergence trace
+    // from the longest recorded fit in that case.
+    const fit = sets.includes(active) ? active : sets.reduce((a, b) => a.history.length >= b.history.length ? a : b);
+    function point(set, step, y) {
+      const stable = set.status === 'STABLE' && step === set.history.at(-1) && step.status === 'stable';
+      return {set, step, y, stable, color:stable ? stableColor : colors[0]};
+    }
+    const means = fit.history.filter(measured).map(step => point(fit, step, step.mean_chi2));
+    const mean = scatter('Mean χ² per track', null, means, false, inspect, true);
+    mean.head.append(choice('Fit set', sets.map(s => '#' + s.set_id), sets.indexOf(fit),
+      i => inspect(sets[i], sets[i].history.at(-1))));
+    const totals = [];
+    for (const set of range) {
+      const step = set.history.at(-1);
+      if (step && measured(step)) totals.push(point(set, step, step.mean_chi2 * step.tracks));
+    }
+    const total = scatter('Total χ² per track set', range, totals, false, inspect);
+    total.head.append(node('small', 'Latest iteration · Accepted tracks only'));
+    const title = node('div', null, 'set-line');
+    title.append(node('h2', 'Alignment fits'), node('small', 'ACTS · Click a point to inspect its fit'),
+      key('Trial', colors[0]), key('Stable', stableColor, true));
+    const pair = node('div', null, 'set-pair');
+    pair.append(mean.card, total.card);
+    return [title, pair];
+  }
+
   // Follow the latest set until the operator selects one. Keep that selection across polls.
   let selectedRun, pinned, iterationIndex, layer = 0;
   function publishRun(run) {
     if (!standalone) document.dispatchEvent?.(new CustomEvent('mosaix-set-run', {detail:run}));
   }
   return feed => {
+    if (!standalone) document.dispatchEvent?.(new CustomEvent('mosaix-set-feed', {detail:feed}));
     if (!feed.enabled || !feed.runs.length) {
       publishRun(null);
       panel.hidden = true;
@@ -316,6 +353,9 @@ function setAlignmentView(panel, standalone) {
       const sets = run.sets.slice().reverse();
       const stable = sets.filter(s => s.status === 'STABLE');
       const active = sets.find(s => s.set_id === pinned) ?? sets[0];
+      const sources = new Map(stable.filter(s => s.calibration_id).map(s => [s.calibration_id, s.set_id]));
+      const origin = s => sources.has(s.initial_id) ? 'Set #' + sources.get(s.initial_id) :
+        s.initial_id?.startsWith('v0-') || s.initial_id === 'nominal' ? 'Nominal' : missing;
       const title = node('div', null, 'set-line');
       title.append(node('h2', 'Track sets · Run ' + (run.run_number ?? missing)), badge(run.state));
       if (feed.runs.length > 1) {
@@ -330,15 +370,20 @@ function setAlignmentView(panel, standalone) {
         summary.append(node('small', 'Alignment χ² is diagnostic only · CKF cut unchanged'));
       }
       if (sets.length) summary.append(button('Follow latest', () => selectSet(undefined), pinned == null));
-      const parts = [title, summary];
+      const parts = [title, summary, node('small',
+        'Acquisition uses fixed geometry. Each set starts at its own v0, using the nominal geometry or a previous stable set.')];
       if (run.reason) parts.push(node('p', run.reason, 'set-reason'));
       if (active) {
         const id = active.set_id;
-        parts.push(...charts(run, active, (set, step) => {
+        function inspect(set, step) {
           pinned = set.set_id;
           iterationIndex = set.history.indexOf(step);
           display();
-        }, display));
+        }
+        // Bound both sets of charts to the same range around the selected set.
+        const start = Math.max(0, Math.min(run.sets.indexOf(active) - 50, run.sets.length - 100));
+        const range = run.sets.slice(start, start + 100);
+        parts.push(...charts(run, range, inspect, display));
         // Limit the number of live DOM rows, retaining the selected set across updates.
         function setTable(label, headers, entries, row) {
           const pageSize = 50;
@@ -362,10 +407,10 @@ function setAlignmentView(panel, standalone) {
         const lists = node('div', null, 'set-pair');
         const provisional = s => ['NOT_CONVERGED', 'GEOMETRY_CONVERGED'].includes(s.status) &&
           s.candidate_iteration != null;
-        lists.append(setTable('Track sets', ['Set', 'TF range', 'Tracks', 'Steps', 'Status'], sets, s => {
+        lists.append(setTable('Track sets', ['Set', 'TF range', 'Start (v0)', 'Accepted', 'Steps', 'Status'], sets, s => {
           const status = badge(s.status);
           if (provisional(s)) status.textContent += ' · Provisional v' + s.candidate_iteration;
-          return [count(s.first_tf) + ' – ' + count(s.last_tf), count(s.tracks), count(s.history.length), status];
+          return [count(s.first_tf) + ' – ' + count(s.last_tf), origin(s), count(s.tracks), count(s.history.length), status];
         }));
         const selected = node('div', null, 'set-detail');
         const info = node('div', null, 'set-line');
@@ -420,7 +465,7 @@ function setAlignmentView(panel, standalone) {
             selected.append(node('p', 'Iteration #' + step.iteration + ' · ' + step.reason, 'set-reason'));
         } else selected.append(node('p', 'No iterations recorded.'));
         lists.append(selected);
-        parts.push(lists);
+        parts.push(lists, ...fitCharts(range, active, inspect));
         const details = node('div', null, 'set-pair');
         if (step?.proposal || (step?.delta && step.status === 'update')) {
           const fit = node('div', null, 'set-detail');
@@ -459,9 +504,12 @@ function setAlignmentView(panel, standalone) {
             stable, s => [...pose(s.positions?.[layer] ?? Array(6).fill(null)), node('code', s.calibration_id || missing)]));
         }
       } else parts.push(node('p', run.state === 'RUNNING' ? 'Waiting for the first track set.' : 'No track sets recorded.'));
-      const residuals = node('section');
-      renderStableResiduals(residuals, run);
-      parts.push(residuals);
+      // The separate alignment report has no Tracks tab.
+      if (standalone) {
+        const residuals = node('section');
+        renderStableResiduals(residuals, run);
+        parts.push(residuals);
+      }
       if (!standalone) parts.push(node('small',
         'Calibration IDs apply to individual track sets. Acquisition snapshots retain their original geometry.'));
       panel.replaceChildren(...parts);

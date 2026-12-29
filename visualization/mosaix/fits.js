@@ -106,13 +106,27 @@ function startFits() {
   function render() {
     panel.hidden = !data.enabled;
     if (!data.enabled) return;
-    const run = data.runs.find(r => key(r) === runKey) ?? data.runs[0];
+    const run = data.runs.find(r => key(r) === runKey) ?? (setMode && runKey ? undefined : data.runs[0]);
+    if (setMode && !run?.versions?.length) {
+      panel.hidden = true;
+      panel.replaceChildren();
+      return;
+    }
     if (!run) {
       panel.replaceChildren(element('div', 'Waiting for alignment batches…', 'track-note'));
       return;
     }
     runKey = key(run);
     const group = run.versions.find(g => g.version === version) ?? run.versions.at(-1);
+    // In set mode these batches only delimit input. The set worker reports the
+    // actual fits and applied calibrations in /set_alignment.json.
+    if (setMode) {
+      const title = element('div', undefined, 'align-controls');
+      title.append(element('h2', 'Acquisition selection · Run ' + run.number),
+        element('span', 'These tracks define the set boundaries. Each set is then re-tracked independently.', 'track-note'));
+      panel.replaceChildren(title, fitSummary(run, group));
+      return;
+    }
     const rows = group.rows;
     const selected = rows.find(r => r.id === batch) ?? rows.filter(r => r.estimates.length).at(-1) ?? rows.at(-1);
     const controls = element('div', undefined, 'align-controls');
@@ -253,6 +267,10 @@ function startFits() {
     if (!measured.size) charts.append(element('div', 'N/A · No fitted parameters in this version.', 'track-note'));
   }
 
+  if (setMode) document.addEventListener('mosaix-set-run', ({detail: run}) => {
+    runKey = run ? JSON.stringify([run.run_id, run.run_number]) : undefined;
+    if (data) render();
+  });
   pollAlignment('/fits.json', panel, 'Fit', next => {
     data = next;
     render();
