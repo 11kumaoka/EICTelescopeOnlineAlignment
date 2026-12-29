@@ -41,11 +41,29 @@ def _step(record):
     # ACTS metrics belong to the accepted tracks. The nested Pede metrics use a different NDF.
     step = _fields(record, text=("status", "reason"),
                    counts=("iteration", "stage", "tracks", "resolved"),
-                   metrics=("cut", "chi2_ndf", "residual_um"), arrays=("delta", "errors"))
+                   metrics=("cut", "mean_chi2", "chi2_ndf", "residual_um"), arrays=("delta", "errors", "proposal"))
+    # Older UPDATE records stored the actual motion and common damping only.
+    # Rejected or converged steps have zero motion, not a zero proposal.
+    damping = record.get("metrics", {}).get("damping")
+    if (step.get("status") == "update" and "proposal" not in step
+            and "delta" in step and "errors" in step
+            and type(damping) in (int, float) and 0 < damping <= 1):
+        step["proposal"] = [[v / damping if v is not None and err is not None else None
+                             for v, err in zip(row, errors)]
+                            for row, errors in zip(step["delta"], step["errors"])]
+    values = record.get("layer_chi2")
+    if values is not None:
+        if not (isinstance(values, list) and len(values) == 6 and all(
+                v is None or type(v) in (int, float) and math.isfinite(v) for v in values)):
+            raise ValueError("Invalid layer chi-square")
+        step["layer_chi2"] = values
     if "common_tfs" in record.get("metrics", {}):
         step["quality"] = _fields(record["metrics"], text=("pede_status", "warning"),
-                                  counts=("parent_tfs", "common_tfs", "rank"), metrics=(
+                                  counts=("parent_tfs", "common_tfs", "rank", "downweighted_tracks"), metrics=(
                                       "sigma_scale", "cv_gain", "cv_gain_se", "chi2_ndf"))
+        bounded = record["metrics"].get("geometry_converged")
+        if isinstance(bounded, bool):
+            step["quality"]["geometry_converged"] = bounded
     if "decisions" in record:
         step["decisions"] = _fields(record["decisions"], counts=(
             "measurementCount", "duplicateLayer", "missingEndpoint", "outlier",
@@ -71,7 +89,8 @@ def _progress(run):
     seen = set()
     for item in data["sets"]:
         row = _fields(item, text=("initial_id", "calibration_id", "status", "reason", "close_reason"),
-                      counts=("set_id", "first_tf", "last_tf", "selected", "tracks"), arrays=("positions",))
+                      counts=("set_id", "first_tf", "last_tf", "selected", "tracks", "candidate_iteration"),
+                      arrays=("positions",))
         if ("set_id" not in row or row["set_id"] in seen or
                 not isinstance(item.get("history", []), list)):
             raise ValueError("Invalid track set or iteration list")

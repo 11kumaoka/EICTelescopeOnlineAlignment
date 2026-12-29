@@ -155,6 +155,33 @@ class SetTests(unittest.TestCase):
             self.assertEqual(coord.latest[0],-1)
             self.assertEqual(self.calls[-1]["geometry"],read(self.geometry))
 
+    def test_save_best_retracked_geometry_for_this_set_only(self):
+        def replay(*args, **kw):
+            result = self.replay(*args, **kw)
+            value = (6., 3., 4.)[kw["iteration"]]
+            return dict(result, chi2_ndf=value, residual_um=10*value)
+        with patch.object(runner.set_replay, "replay", replay), patch.object(
+                runner.set_fit, "fit_set", side_effect=[self.fit("update", .02),
+                self.fit("update", .02), self.fit("rejected"), self.fit("unobservable")]):
+            coord = runner.Coordinator(self.source, self.output, tracks=2, jobs=1)
+            first, second, tail = coord.process()["sets"]
+        self.assertEqual(first["status"], "NOT_CONVERGED")
+        self.assertEqual(first["candidate_iteration"], 1)
+        self.assertEqual(self.calls[3]["iteration"], 1)
+        self.assertEqual(self.calls[3]["geometry"], self.calls[1]["geometry"])
+        self.assertNotEqual(self.calls[3]["geometry"], self.calls[2]["geometry"])
+        self.assertEqual(coord.latest[0], -1)
+        self.assertEqual(second["initial_id"], first["initial_id"])
+        self.assertEqual(tail["initial_id"], first["initial_id"])
+        self.assertEqual(run93_sets.verify(self.output, self.source)["stable"], 0)
+        self.assertEqual(len(list(self.output.rglob("*.root"))), 3)
+        receipt = coord.root/"set-000000/calibration.json"
+        data = read(receipt)
+        data["final"]["accepted_digest"] = "changed"
+        receipt.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "Provisional"):
+            run93_sets.verify(self.output, self.source)
+
     def test_mismatch_never_published(self):
         def inconsistent(*args, **kw):
             result = self.replay(*args, **kw)
@@ -164,7 +191,7 @@ class SetTests(unittest.TestCase):
         with patch.object(runner.set_replay,"replay",inconsistent), \
              patch.object(runner.set_fit,"fit_set",return_value=self.fit()):
             coord = runner.Coordinator(self.source,self.output,tracks=1,search_cut=15.)
-            with self.assertRaisesRegex(ValueError,"approved"):
+            with self.assertRaisesRegex(ValueError,"selected iteration"):
                 coord.process(first_only=True)
         self.assertEqual(coord.progress["state"],"FAILED")
         self.assertFalse((coord.root/"set-000000").exists())
@@ -239,5 +266,6 @@ class SetTests(unittest.TestCase):
         sibling.mkdir()
         run93_sets.compact(self.base,self.source)
         self.assertTrue(sibling.exists())
+        self.assertEqual(run93_sets.verify(self.base, self.base)["stable"], 5)
         self.assertFalse(self.source.exists())
         self.assertEqual(len(list((self.base/"set_alignment").glob("*/reconstructed.root"))),5)

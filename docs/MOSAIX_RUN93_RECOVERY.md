@@ -24,15 +24,20 @@
 4. Set内の元のMXTFを毎回入力し、クラスタリング、時間選別、Seed探索、ACTS、Milleの方程式作成をやり直す。前回の飛跡がなかったTFも対象。採用本数が変わっても区間は動かさない。端のL0とL5を含む5層以上を要求し、内部のOutlierは1点まで許容する。外れた測定は方程式に入れない。
 5. 同じSet内で、採用した5層・6層の飛跡を合わせて異なる親TFが15件以上あれば、各層の測定数、行列のランクと推定誤差を確認する。6層飛跡だけの最低件数は設けない。親TF単位で5群に分け、各群を除いて求めた補正をその群の飛跡で検証する。χ²の改善量は5層なら6、6層なら8の自由度で割り、同じ親TFに複数の飛跡があれば平均する。全層を動かし、座標系の自由度を制約する。Y/Z、Y/Z/Rx、X/Y/Z/Rx、全6軸を検討し、誤差が大きい自由度は保留する。
 6. 候補の改善量から標準誤差の3倍を引いた値が0.01を超えたときだけ試行する。補正は1回につきX方向7.5 mmまたは最小層間隔の30%の小さい方、Y/Z方向0.5 mm、回転各6 mradを上限に全成分を同じ倍率で抑える。数cmのずれに対しても、同じ粒子を観測できる範囲と傾きの分布が必要。絶対位置やビーム軸方向の絶対スケールには測量が必要になる。
-7. 補正案が得られたときだけGeometryを更新して同じ区間を再Trackingする。元の測定誤差でPedeの警告がなく、Milleのχ²/NDFが1.25以下で、交差検証とパラメータ精度の基準を満たすことを確認する。収束したGeometryでACTSをもう一度実行し、採用されたTrackの状態と最終ROOTを照合して STABLE とする。情報不足、棄却、補正済みの自由度の喪失、反復上限の場合は NOT_CONVERGED と記録し、Set開始時のGeometryを使用する。再構成やファイルの検証エラーは FAILED として停止する。
+7. 補正案が得られたときだけGeometryを更新して同じ区間を再Trackingする。元の測定誤差でPedeの警告がなく、Milleのχ²/NDFが1.25以下で、交差検証とパラメータ精度の基準を満たすことを確認する。収束したGeometryでACTSをもう一度実行し、採用されたTrackの状態と最終ROOTを照合して STABLE とする。再構成やファイルの検証エラーは FAILED として停止する。
+8. 収束しなかったSetは NOT_CONVERGED と記録する。同じ区間で再Tracking済みの候補から、初回に比べ採用数が減らず、平均χ²/NDFと残差RMSがともに改善し、直前からの採用数減少が20%以内のものを選ぶ。該当する中でRMSが最小のGeometryだけをこのSetの最終ROOTに使い、再現性を照合する。候補がなければ開始時のGeometryを使う。後続Setに渡すのは STABLE だけ。
 
-取得時、各反復、安定版を引き継いだSet、最終ROOTの作成時に同じTracking条件を使う。各イベントでのSeed探索半径は3 mmと5 mm。CKFの1測定点あたりのχ²上限は起動時の `--search-cut` で指定し、既定値は10,000。大きなずれに対応するための広い設定で、誤った対応も含み得る。15を指定した場合は初回から15で固定する。Pedeの試行でのみ測定の大量棄却を避けるため誤差を一律拡大する場合がある。相対重みは保ち、元の誤差で独立計算した解と共分散を照合する。誤差を拡大したまま安定版にはできない。
+取得時、各反復、安定版を引き継いだSet、最終ROOTの作成時に同じTracking条件を使う。各イベントでのSeed探索半径は3 mmと5 mm。CKFの1測定点あたりのχ²上限は起動時の `--search-cut` で指定し、既定値は10,000。大きなずれに対応するための広い設定で、誤った対応も含み得る。15を指定した場合は初回から15で固定する。
+
+一部の飛跡に補正が引っ張られるのを抑えるため、Milleの局所パラメータを消去した飛跡ごとのχ²/NDFを q とし、8 とその中央値の大きい方を T とする。q > T のときだけ、その飛跡の全測定の重みに √(T/q) を掛ける。交差検証では学習側だけで T を決め、評価側の元の誤差で改善量を測る。Pedeの試行時に限り、大量棄却を避けるためさらに全誤差を同じ倍率で拡大する場合がある。共通倍率を戻した上で同じ重みで独立計算した解と共分散を照合する。共通倍率が1を超える試行は安定版にできない。品質判定と表示には元のχ²を使う。
 
 ## 結果の確認と保存
 
+- Alignmentタブ上部のグラフはすべて横軸がTrack Set番号。v0はそのSetの開始時、v1以降は補正後の再Trackingで、青い塗りつぶしは STABLE を確認した点。Metricで採用飛跡の平均χ²、飛跡ごとに割った平均χ²/NDF、L0〜L5の採用測定ごとの平均χ²を選べる。旧記録に平均χ²がない場合はχ²/NDFを表示する。
+- 補正量は各層に対してPedeが提案した符号付きの値で、上限を掛ける前の並進（µm）と回転（mrad）を示す。Iterationで各Setの最新の推定値または指定回を選ぶ。推定していない軸は空欄。旧記録はUPDATE時に限り移動量を制限倍率で割って復元する。点をクリックすると該当Setと反復の詳細が開く。
 - MonitoringのAlignmentタブでTrack setsを選び、反復ごとの採用数、χ²、交差検証、補正量、Pedeの状態を確認する。Accepted parent TFs は5層または6層の採用飛跡を含む親TFの数。Six-layer TFs はそのうち6層の採用飛跡を含む親TFの数。取得側のEvent displayとSnapshot statisticsはv0を表示する。取得時の `alignment.online=false` は旧方式の更新を止める設定で、別プロセスのSet処理は動作する。
 - 出力先は `result/run000093/sets-*/`。通常は `set_alignment/set-000000/` などに最終版の `reconstructed.root` と `calibration.json` の組を残す。Setごとの結果は別ファイルで保持する。小さな反復履歴、初期値、マスク、検証結果、`alignment.html`、`monitor.html` も残す。
-- ROOTの `MosaixPhysicsEvent` にある `sourceRunID`、`originalTFID`、`eventID` で元データと対応付ける。`trackSetID`、`initialCalibrationID`、`appliedCalibrationID`、`geometryHash`、`alignmentIteration`、`alignmentStatus` が較正履歴。再生内の `tfID` は0始まり、`alignmentVersion` は各スナップショット内で0になる。ファイル内の `MosaixTrackSet` にも較正情報を記録する。
+- ROOTの `MosaixPhysicsEvent` にある `sourceRunID`、`originalTFID`、`eventID` で元データと対応付ける。`trackSetID`、`initialCalibrationID`、`appliedCalibrationID`、`geometryHash`、`alignmentIteration`、`alignmentStatus` が較正履歴。alignmentIteration は保存したGeometryを評価した反復番号で、そのSetの開始時は0。未承認の候補を保存した場合は calibration.json の candidate_iteration にも記録する。再生内の `tfID` は0始まり、`alignmentVersion` は各スナップショット内で0になる。ファイル内の `MosaixTrackSet` にも較正情報を記録する。
 - 試行のROOTは作らない。初回取得の一時ファイルは全Setの検証とHTML保存が成功した後で自動削除する。既存のRunは削除しない。障害時は取得資料を保存する。`--debug` は新規の一時データも保持する。保存済みの入力を再利用するには `bash validation/start_run93_recovery.sh --from-run RUN_DIR --first-set` を使う。RUN_DIRには同じチェックアウト内のMXTF、親TF、Milleと時刻の記録があるRunを指定する。この場合、区間は保存済みの採用数から決め、再Trackingは概算座標から行う。保存版は `alignment.html` のみ作成する。
 
 ## 旧方式の比較資料

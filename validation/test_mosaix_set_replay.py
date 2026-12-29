@@ -79,7 +79,9 @@ class SetReplayTest(unittest.TestCase):
     def _journals(self, out):
         (out / 'mille').mkdir()
         (out / 'mille/v0.bin').write_bytes(b'test')
-        track = dict(states=[dict(residualMM=[.003, -.004])] * 5, chi2=8., ndf=4)
+        (out / 'mille/surfaces.json').write_text(json.dumps([dict(surface=91+j, layer=j) for j in range(6)]))
+        track = dict(states=[dict(residualMM=[.003, -.004], surface=91+j) for j in [5,4,3,1,0]],
+                     measurementChi2=[1., 1., 1., 2., 3.], chi2=8., ndf=4)
         rows = [dict(tfID=1, eventID=1, alignmentDecisions=['outlier'], resolvedTracks=[{}], alignmentTracks=[]),
                 dict(tfID=1, eventID=0, alignmentDecisions=['accepted'], resolvedTracks=[track], alignmentTracks=[track])]
         write_rows(out / 'tracks.jsonl', rows)
@@ -114,6 +116,8 @@ class SetReplayTest(unittest.TestCase):
             verify.assert_not_called()
             self.assertEqual((result['events'], result['resolved'], result['tracks']), (2, 2, 1))
             self.assertEqual(result['chi2_ndf'], 2.)
+            self.assertEqual(result['mean_chi2'], 8.)
+            self.assertEqual(result['layer_chi2'], [3., 2., None, 1., 1., 1.])
             self.assertAlmostEqual(result['residual_um'], math.sqrt(12.5))
             self.assertEqual(result, run('final', final=True, calibration_id='cal-7', status='STABLE'))
             verify.assert_called_once()

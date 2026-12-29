@@ -186,13 +186,31 @@ def _scale(values, bounds):
     return 1. / max(1., float(np.max(np.abs(values)/bounds)))
 
 
+def _weighted_rows(rows, *, for_pede=False):
+    """One Huber weight per track. Preserve coherent shifts across a whole Set."""
+    costs = [row[4] / (len(row[1]) - 4) for row in rows]
+    threshold = max(8., float(np.median(costs)))
+    for row, cost in zip(rows, costs):
+        if cost <= threshold:
+            yield row
+            continue
+        tf, block, normal, rhs, initial = row
+        weight = math.sqrt(threshold / cost)
+        if for_pede:
+            # A single factor for all coordinates commutes with profiling the track.
+            factor = 1. / math.sqrt(weight)
+            block = [(v, sigma * factor, local, glob) for v, sigma, local, glob in block]
+        yield tf, block, normal * weight, rhs * weight, initial * weight
+
+
 def _cross_validate(rows, keys, q, rules, bounds):
     """Score the same accepted tracks as Pede, with one vote per held-out TF."""
     folds = np.array_split(sorted({row[0] for row in rows}), rules["folds"])
     gains = []
     for group in folds:
         held = set(group)
-        train = [row for row in rows if row[0] not in held]
+        # Estimate weights on the training TFs alone. Score original, unweighted data.
+        train = list(_weighted_rows([row for row in rows if row[0] not in held]))
         n = sum(row[2] for row in train)[np.ix_(keys, keys)]
         b = sum(row[3] for row in train)[keys]
         delta, _, _ = _solve(n, b, q, rules["max_condition_number"])
@@ -242,8 +260,10 @@ def _stage(root, rows, identity, mapping, x, build, timeout, rules, result):
     keys, labels, q, constraints = _model(identity, x, mapping, stage)
     if any(sum(any(label in row[3] for row in block) for _, block, *_ in rows) < 5 for label in labels):
         raise _Weak("Fewer than five tracks for an active Pede parameter")
-    matrix = sum(row[2] for row in rows)[np.ix_(keys, keys)]
-    rhs = sum(row[3] for row in rows)[keys]
+    weighted = list(_weighted_rows(rows, for_pede=build is not None))
+    metrics["downweighted_tracks"] = sum(a[4] < b[4] for a, b in zip(weighted, rows))
+    matrix = sum(row[2] for row in weighted)[np.ix_(keys, keys)]
+    rhs = sum(row[3] for row in weighted)[keys]
     delta, reduced, cond = _solve(matrix, rhs, q, rules["max_condition_number"])
     cov = versioned_pede._covariance(reduced, q)
     if not np.isfinite(cov).all() or np.any(np.diag(cov) <= 0):
@@ -272,13 +292,19 @@ def _stage(root, rows, identity, mapping, x, build, timeout, rules, result):
     gain, se = _cross_validate(rows, keys, q, rules, bounds)
     if not (math.isfinite(gain) and math.isfinite(se)):
         raise ValueError("Nonfinite validation score")
-    sigma_scale = _sigma_scale(rows, keys, delta)
+    sigma_scale = _sigma_scale(weighted, keys, delta)
     metrics.update(sigma_scale=sigma_scale)
     metrics.update(cv_gain=gain, cv_gain_se=se)
     status = ["0"]
     if build is not None:
-        delta, status = _pede(root, rows, labels, constraints, delta, errors, q.shape[1], build, timeout, sigma_scale)
+        delta, status = _pede(root, weighted, labels, constraints, delta, errors, q.shape[1], build, timeout, sigma_scale)
         metrics["pede_status"] = status[0]
+        # The proposal is the undamped fit, even for a small or rejected step.
+        # Only delta below can move the geometry. Unfitted axes stay missing.
+        result["proposal"] = [[None]*6 for _ in range(6)]
+        for k, value in zip(labels, delta):
+            layer, axis = mapping[k]
+            result["proposal"][layer][mosaix.AXES.index(axis)] = float(value)
         if status[0] != "0":
             metrics["warning"] = " ".join(status[1:])
     scale = _scale(delta, bounds)
@@ -289,6 +315,8 @@ def _stage(root, rows, identity, mapping, x, build, timeout, rules, result):
 
     lower = gain - rules["min_significance"] * se
     metrics["cv_lower"] = lower
+    bounded = bool(np.all(np.abs(delta) + 1.96 * errors <= limits("max_plateau_bound")))
+    metrics["geometry_converged"] = bounded
     # An early, incomplete model can have large residuals. A known high-chi2
     # warning can only initiate a local trial, never certify a stable geometry.
     ok_trial = status[0] == "0" or (status[0] == "1" and
@@ -298,9 +326,9 @@ def _stage(root, rows, identity, mapping, x, build, timeout, rules, result):
         for k, value in zip(labels, delta):
             layer, axis = mapping[k]
             result["delta"][layer][mosaix.AXES.index(axis)] = float(value * scale)
-    elif (status[0] == "0" and sigma_scale == 1. and metrics["chi2_ndf"] <= rules["max_chi2_ndf"]
-          and lower >= -rules["max_cv_loss"]
-          and np.all(np.abs(delta) + 1.96 * errors <= limits("max_plateau_bound"))):
+    elif (status[0] == "0" and sigma_scale == 1.
+          and metrics["chi2_ndf"] <= rules["max_chi2_ndf"] and lower >= -rules["max_cv_loss"]
+          and bounded):
         result.update(status="stable", reason="Bounded shifts and validated residuals")
     else:
         reasons = []
@@ -312,7 +340,7 @@ def _stage(root, rows, identity, mapping, x, build, timeout, rules, result):
             reasons.append("Large residual chi-square")
         if lower < -rules["max_cv_loss"]:
             reasons.append("Validation loss")
-        if np.any(np.abs(delta) + 1.96 * errors > limits("max_plateau_bound")):
+        if not bounded:
             reasons.append("Shift not bounded")
         result.update(status="rejected", reason=". ".join(reasons))
 

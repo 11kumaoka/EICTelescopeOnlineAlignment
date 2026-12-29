@@ -5,7 +5,7 @@ import shutil
 import sys
 
 from calibration.alignment.set_intervals import intervals, read, set_windows
-from calibration.alignment.set_runner import MIN_SEARCH_CUT
+from calibration.alignment.set_runner import MIN_SEARCH_CUT, best_candidate
 from calibration.reconstruction.set_replay import geometry_hash
 from research_common import digest, write_json
 
@@ -101,7 +101,16 @@ def verify(output, run, *, first_only=False):
             raise ValueError(f"Inconsistent set output {index}")
         if any(step["cut"] != initial["settings"]["search_cut"] for step in row["history"]):
             raise ValueError("Tracking cut changed during set replay")
-        if row["status"] == "STABLE":
+        if "candidate_iteration" in row:
+            trial = best_candidate(row["history"])
+            if (row["status"] != "NOT_CONVERGED" or not trial
+                    or trial["iteration"] != row["candidate_iteration"]
+                    or trial["geometry_hash"] != receipt["geometry_hash"]
+                    or row["calibration_id"] != f"{identity}-set-{index:06d}-{receipt['geometry_hash']}"
+                    or any(trial[k] != receipt["final"][k]
+                           for k in ("events", "resolved", "tracks", "accepted_digest"))):
+                raise ValueError("Provisional geometry has no matching improved replay")
+        elif row["status"] == "STABLE":
             if (not row["history"]
                     or row["history"][-1]["status"] != "stable"
                     or row["history"][-1]["accepted_digest"] != receipt["final"]["accepted_digest"]):
@@ -150,7 +159,7 @@ def compact(folder, run):
     if result["selected"] != read(run/"verification.json")["selected"]:
         raise ValueError("Set totals disagree with acquisition")
     # No globbing over the source or older runs. Only files made by this launcher.
-    for name in ("manifest.json", "verification.json", "termination.json"):
+    for name in ("manifest.json", "verification.json", "termination.json", "boundary.json"):
         shutil.copyfile(run/name, folder/name)
     (run/"set_alignment").rename(folder/"set_alignment")
     for path in (run, folder/"navigation-probe", folder/"derivative-probe",

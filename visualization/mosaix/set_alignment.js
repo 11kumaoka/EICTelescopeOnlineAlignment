@@ -39,6 +39,7 @@ function setAlignmentView(panel, standalone) {
   function choice(label, values, selected, change) {
     const field = node('label', label);
     const select = node('select');
+    select.setAttribute('aria-label', label);
     for (const value of values) select.add(new Option(value));
     select.selectedIndex = selected;
     select.onchange = () => change(select.selectedIndex);
@@ -73,10 +74,149 @@ function setAlignmentView(panel, standalone) {
   function corrections(step) {
     const free = stages[step.stage]?.split(' ') ?? axes;
     const headers = axes.map((name, i) => 'Δ' + name + (i < 3 ? ' (µm)' : ' (mrad)'));
-    return table('Fit corrections', ['Layer', ...headers], step.delta.map((row, layer) => ({
+    return table('Fit corrections', ['Layer', ...headers], (step.proposal ?? step.delta).map((row, layer) => ({
       cells: ['L' + layer, ...row.map((v, axis) => !free.includes(axes[axis]) || v == null ? missing :
         scaled(v) + ' / ' + scaled(step.errors?.[layer]?.[axis]))]
     })));
+  }
+
+  // SVG percentages keep circles round and ticks legible even when the tab starts hidden.
+  const colors = ['#007976', '#6551bc', '#c15a14', '#2872c1', '#b33573', '#617c16'];
+  const stableColor = '#0959ec';
+  function svg(name, attributes, text) {
+    const el = document.createElementNS('http://www.w3.org/2000/svg', name);
+    for (const [k, v] of Object.entries(attributes)) el.setAttribute(k, v);
+    if (text != null) el.textContent = text;
+    return el;
+  }
+  function key(text, color, solid = false) {
+    const label = node('span', text, solid ? 'set-key set-filled' : 'set-key');
+    label.style.color = color;
+    return label;
+  }
+  function scatter(title, sets, points, signed, inspect) {
+    const card = node('div', null, 'set-plot');
+    const head = node('div', null, 'set-line');
+    head.append(node('strong', title));
+    card.append(head);
+    const frame = node('div', null, 'set-graph');
+    const graph = svg('svg', {role:'img', 'aria-label':title + ' by track set'});
+    frame.append(graph);
+    card.append(frame, node('div', 'Track set', 'set-axis'));
+    const low = sets[0].set_id, high = sets.at(-1).set_id;
+    const span = high - low + 1;
+    const x = (id, offset = 0) => 100 * (id - low + .5 + offset) / span + '%';
+    const intervals = Math.min(sets.length - 1, signed ? 6 : 8);
+    for (let i = 0; i <= intervals; i++) {
+      const id = sets[Math.round(i * (sets.length - 1) / (intervals || 1))].set_id;
+      graph.append(svg('line', {x1:x(id), x2:x(id), y2:'100%', stroke:'#edf1f6'}),
+        svg('text', {x:x(id), y:'100%', dy:18}, String(id)));
+    }
+    if (!points.length) {
+      graph.append(svg('text', {x:'50%', y:'50%'}, 'No estimate available'));
+      return {card, head};
+    }
+    const divisions = signed ? 2 : 4;
+    const peak = points.reduce((m, p) => Math.max(m, Math.abs(p.y)), 0) || 1;
+    const unit = 10 ** Math.floor(Math.log10(peak / divisions));
+    const tick = [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find(v => v * unit * divisions >= peak) * unit;
+    const top = divisions * tick, y = value => (1 - value / top) * (signed ? 50 : 100) + '%';
+    for (let i = signed ? -divisions : 0; i <= divisions; i++) {
+      const base = i === 0 && signed, pos = y(i * tick);
+      graph.append(svg('line', {x2:'100%', y1:pos, y2:pos, stroke:base ? '#72859a' : '#dfe6ee',
+        'stroke-dasharray':base ? '4 3' : 'none'}),
+        svg('text', {x:-9, y:pos, dy:4, 'text-anchor':'end'}, decimal(i * tick)));
+    }
+    const radius = span > 45 ? 2.2 : span > 20 ? 3 : signed ? 3.5 : 4.5;
+    for (const pt of points) {
+      const {set, step, color, layerIndex, stable} = pt;
+      // Separate layers slightly inside each set. All iterations share one x position.
+      const offset = signed ? (layerIndex - 2.5) * Math.min(.14, .025 * span) : 0;
+      const label = 'Set #' + set.set_id + ' · v' + step.iteration +
+        (signed ? ' · L' + layerIndex : '') + ' · ' + title + ' ' + decimal(pt.y) +
+        (stable ? ' · Stable' : ' · ' + step.status);
+      const marker = svg('circle', {cx:x(set.set_id, offset), cy:y(pt.y), r:radius,
+        stroke:color, fill:stable ? stableColor : 'none', 'data-set':set.set_id,
+        'data-iteration':step.iteration, 'aria-label':label});
+      marker.append(svg('title', {}, label));
+      marker.onclick = () => inspect(set, step);
+      graph.append(marker);
+    }
+    return {card, head};
+  }
+
+  let selectedVersion, selectedMetric;
+  function charts(run, active, inspect, refresh) {
+    // Bound DOM work for long runs. A pinned set brings its own range into view.
+    const start = Math.max(0, Math.min(run.sets.indexOf(active) - 50, run.sets.length - 100));
+    const sets = run.sets.slice(start, start + 100);
+    const steps = sets.flatMap(s => s.history);
+    if (!steps.length) return [];
+    const versions = [...new Set(steps.map(s => s.iteration))].sort((a,b) => a-b);
+    const versionColor = i => 'hsl(' + (105 + 45 * i / Math.max(1, versions.at(-1))) +
+      ', 74%, ' + (43 - 25 * i / Math.max(1, versions.at(-1))) + '%)';
+    // Old captures only have the mean of the ratios. Never convert it into a mean χ².
+    const metrics = [
+      {name:'Mean χ² per track', read:s => s.mean_chi2},
+      {name:'Mean χ²/NDF', read:s => s.chi2_ndf},
+      ...colors.map((_, i) => ({name:'L' + i + ' · Mean hit χ²', read:s => s.layer_chi2?.[i]}))
+    ].filter(m => steps.some(s => Number.isFinite(m.read(s))));
+    const partial = steps.some(s => s.tracks && !Number.isFinite(s.mean_chi2));
+    const selected = metrics.find(m => m.name === selectedMetric) ??
+      (partial ? metrics.find(m => m.name === 'Mean χ²/NDF') : undefined) ?? metrics[0];
+    const points = [];
+    if (selected) for (const set of sets) {
+      for (const step of set.history) {
+        const y = selected.read(step);
+        if (Number.isFinite(y)) points.push({set, step, y, color:versionColor(step.iteration),
+          stable:set.status === 'STABLE' && step === set.history.at(-1)});
+      }
+    }
+    const chart = scatter(selected?.name ?? 'Mean χ² per track', sets, points, false, inspect);
+    if (metrics.length > 1)
+      chart.head.replaceChildren(choice('Metric', metrics.map(m => m.name), metrics.indexOf(selected),
+        i => { selectedMetric = metrics[i].name; refresh(); }));
+    chart.head.append(node('small', partial ? 'ACTS · Mean χ² unavailable for some steps' : 'ACTS · Accepted tracks'));
+    if (run.sets.length > sets.length)
+      chart.head.append(node('small', 'Sets ' + sets[0].set_id + '–' + sets.at(-1).set_id));
+    const legend = node('div', null, 'set-keys');
+    versions.forEach((v, i) => {
+      if (versions.length <= 14 || i === 0 || i === versions.length-1) legend.append(key('v' + v, versionColor(v)));
+      else if (i === 1) legend.append(node('span', '…'));
+    });
+    legend.append(key('Stable', stableColor, true));
+    chart.head.append(legend);
+    const controls = node('div', null, 'set-line');
+    const grid = node('div', null, 'set-grid');
+    const proposed = steps.some(s => s.proposal);
+    if (!versions.includes(selectedVersion)) selectedVersion = undefined;
+    const labels = ['Latest available', ...versions.map(v => 'v' + v)];
+    controls.append(node('strong', proposed ? 'Proposed corrections' : 'Geometry steps'),
+      choice('Iteration', labels, versions.indexOf(selectedVersion)+1,
+        i => { selectedVersion = versions[i-1]; draw(); }),
+      node('small', proposed ? 'Fit estimates before step limits' : 'Recorded updates only · Step limits included'));
+    const layers = node('div', null, 'set-keys');
+    colors.forEach((color, i) => layers.append(key('L' + i, color)));
+    controls.append(layers);
+    function draw() {
+      const selected = sets.map(set => ({set, step:set.history.findLast(s =>
+        (selectedVersion == null || selectedVersion === s.iteration) &&
+        (proposed ? s.proposal : s.status === 'update' && s.delta))}));
+      grid.replaceChildren(...axes.map((axis, j) => {
+        const dots = [];
+        for (const {set, step} of selected) {
+          if (!step || !stages[step.stage]?.split(' ').includes(axis)) continue;
+          const rows = proposed ? step.proposal : step.delta;
+          colors.forEach((color, layerIndex) => {
+            const value = rows[layerIndex][j];
+            if (Number.isFinite(value)) dots.push({set, step, color, layerIndex, y:1000 * value});
+          });
+        }
+        return scatter('Δ' + axis + (j < 3 ? ' (µm)' : ' (mrad)'), sets, dots, true, inspect).card;
+      }));
+    }
+    draw();
+    return [chart.card, controls, grid];
   }
 
   // Follow the latest set until the operator selects one. Keep that selection across polls.
@@ -92,7 +232,7 @@ function setAlignmentView(panel, standalone) {
       const run = feed.runs.find(r => r.run_id === selectedRun) ?? feed.runs[0];
       if (run.run_id !== selectedRun) {
         selectedRun = run.run_id;
-        pinned = iterationIndex = undefined;
+        pinned = iterationIndex = selectedVersion = selectedMetric = undefined;
       }
       const sets = run.sets.slice().reverse();
       const stable = sets.filter(s => s.status === 'STABLE');
@@ -112,6 +252,11 @@ function setAlignmentView(panel, standalone) {
       if (run.reason) parts.push(node('p', run.reason, 'set-reason'));
       if (active) {
         const id = active.set_id;
+        parts.push(...charts(run, active, (set, step) => {
+          pinned = set.set_id;
+          iterationIndex = set.history.indexOf(step);
+          display();
+        }, display));
         // Limit the number of live DOM rows, retaining the selected set across updates.
         function setTable(label, headers, entries, row) {
           const pageSize = 50;
@@ -133,13 +278,18 @@ function setAlignmentView(panel, standalone) {
         const history = active.history;
         const step = history[iterationIndex] ?? history.at(-1);
         const lists = node('div', null, 'set-pair');
-        lists.append(setTable('Track sets', ['Set', 'TF range', 'Tracks', 'Steps', 'Status'], sets, s => [
-          count(s.first_tf) + ' – ' + count(s.last_tf), count(s.tracks), count(s.history.length), badge(s.status)
-        ]));
+        const provisional = s => s.status === 'NOT_CONVERGED' && s.candidate_iteration != null;
+        lists.append(setTable('Track sets', ['Set', 'TF range', 'Tracks', 'Steps', 'Status'], sets, s => {
+          const status = badge(s.status);
+          if (provisional(s)) status.textContent += ' · Provisional v' + s.candidate_iteration;
+          return [count(s.first_tf) + ' – ' + count(s.last_tf), count(s.tracks), count(s.history.length), status];
+        }));
         const selected = node('div', null, 'set-detail');
         const info = node('div', null, 'set-line');
         info.append(node('strong', 'Set #' + id), badge(active.status));
         if (active.selected != null) info.append(node('span', 'Initial selection ' + count(active.selected)));
+        if (provisional(active))
+          info.append(node('strong', 'Saved provisional geometry · v' + active.candidate_iteration + ' · Not inherited'));
         if (active.close_reason) info.append(node('span', boundaries[active.close_reason] ?? active.close_reason));
         if (active.reason) info.append(node('span', active.reason, 'set-reason'));
         selected.append(info, node('code', 'Initial · ' + (active.initial_id || missing)),
@@ -155,6 +305,14 @@ function setAlignmentView(panel, standalone) {
           selected.append(node('small', 'ACTS · Accepted tracks only · RMS of smoothed residuals in both local coordinates.'));
           if (step.quality) {
             const q = step.quality;
+            if (q.geometry_converged != null || q.downweighted_tracks != null) {
+              const within = q.geometry_converged ? 'Geometry within tolerance' : 'Geometry outside tolerance';
+              selected.append(node('small', [
+                q.geometry_converged == null ? '' : within,
+                q.geometry_converged && active.status !== 'STABLE' ? 'Quality not approved' : '',
+                q.downweighted_tracks == null ? '' : 'Downweighted tracks ' + count(q.downweighted_tracks)
+              ].filter(Boolean).join(' · ')));
+            }
             selected.append(node('small', 'Mille χ²/NDF ' + decimal(q.chi2_ndf) +
               (q.parent_tfs == null ? '' : ' · Accepted parent TFs ' + count(q.parent_tfs)) +
               ' · Six-layer TFs ' + count(q.common_tfs) + ' · Rank ' + count(q.rank) +
@@ -172,16 +330,31 @@ function setAlignmentView(panel, standalone) {
         lists.append(selected);
         parts.push(lists);
         const details = node('div', null, 'set-pair');
-        if (step?.delta) {
+        if (step?.proposal || (step?.delta && step.status === 'update')) {
           const fit = node('div', null, 'set-detail');
-          fit.append(node('strong', 'Iteration #' + step.iteration + ' · Geometry step / fit uncertainty'),
+          const label = step.proposal ? 'Proposed correction' : 'Geometry step';
+          fit.append(node('strong', 'Iteration #' + step.iteration + ' · ' + label + ' / fit uncertainty'),
             corrections(step));
+          if (step.proposal && step.status === 'update' && step.delta) {
+            const free = stages[step.stage]?.split(' ') ?? axes;
+            const moves = step.delta.map((row, i) => row.map((v, j) =>
+              !free.includes(axes[j]) || step.proposal[i][j] == null ? missing : scaled(v)));
+            const more = node('details');
+            more.append(node('summary', 'Geometry step after limits'),
+              table('Geometry step after limits', ['Layer', ...axes.map((a, j) =>
+                'Δ' + a + (j < 3 ? ' (µm)' : ' (mrad)'))], moves.map((values, i) =>
+                  ({cells:['L' + i, ...values]}))));
+            fit.append(more);
+          }
           details.append(fit);
         }
-        if (active.status === 'STABLE' && active.positions) {
+        if (active.positions && (active.status === 'STABLE' || provisional(active))) {
           const geometry = node('div', null, 'set-detail');
-          geometry.append(node('strong', 'Set #' + id + ' · Stable positions and rotation corrections'),
-            table('Stable geometry', ['Layer', ...poseHeaders], active.positions.map((row, i) =>
+          const label = provisional(active) ? 'Provisional' : 'Stable';
+          const version = provisional(active) ? ' · v' + active.candidate_iteration + ' · Provisional · not inherited'
+            : ' · Stable positions and rotation corrections';
+          geometry.append(node('strong', 'Set #' + id + version),
+            table(label + ' geometry', ['Layer', ...poseHeaders], active.positions.map((row, i) =>
               ({cells:['L' + i, ...pose(row)]}))));
           details.append(geometry);
         }

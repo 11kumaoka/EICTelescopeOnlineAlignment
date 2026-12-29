@@ -83,7 +83,10 @@ def _rebase(stream, target, first_tf, count):
 def _statistics(directory, count, run_number):
     """Check the ACTS and Mille journals, including children with no selected tracks."""
     accepted = resolved = 0
-    ratios, squares, fingerprints = [], [], []
+    chi2, ratios, squares, fingerprints = [], [], [], []
+    surface_map = directory / 'mille/surfaces.json'
+    layers = {s['surface']: s['layer'] for s in json.loads(surface_map.read_bytes())} if surface_map.exists() else {}
+    layer_chi2 = [[] for _ in range(LAYERS)]
     decisions = Counter()
     events = {}
     with (directory / 'tracks.jsonl').open('rb') as rows:
@@ -106,7 +109,12 @@ def _statistics(directory, count, run_number):
                 # measurements, fitted states, outliers or per-track statistics.
                 payload = json.dumps([*key, i, track], sort_keys=True, allow_nan=False, separators=(',', ':'))
                 fingerprints.append(hashlib.sha256(payload.encode()).digest())
+                chi2.append(track['chi2'])
                 ratios.append(track['chi2'] / track['ndf'])
+                # Both arrays are written in the same ACTS state order, including backward tracks.
+                if layers and 'measurementChi2' in track:
+                    for state, value in zip(track['states'], track['measurementChi2'], strict=True):
+                        layer_chi2[layers[state['surface']]].append(value)
                 # Both local coordinates of smoothed (biased) measurement
                 # residuals. Outliers have no measurement state in this list.
                 for state in track['states']:
@@ -130,6 +138,8 @@ def _statistics(directory, count, run_number):
         raise ValueError('Incomplete Mille journal or binary')
     return dict(events=total, resolved=resolved, tracks=accepted, decisions=dict(decisions),
                 accepted_digest=hashlib.sha256(b''.join(sorted(fingerprints))).hexdigest(),
+                mean_chi2=math.fsum(chi2) / accepted if accepted else None,
+                layer_chi2=[math.fsum(a) / len(a) if a else None for a in layer_chi2],
                 chi2_ndf=chisq / accepted if accepted else None,
                 residual_um=1_000 * math.sqrt(sumsq / (2 * len(squares))) if squares else None)
 

@@ -27,7 +27,7 @@ class SetFitTest(unittest.TestCase):
         self.error_scale = 1.
 
     def sample(self, *, shift=0., spread=.08, n=60, children=1, partial=0,
-               centers=X, dx=None, noise=0., yzrx=None, vary_missing=False):
+               centers=X, dx=None, noise=0., yzrx=None, vary_missing=False, bad_first=False):
         rng = np.random.default_rng(567)
         scatter = np.random.default_rng(9).normal(size=(n, 6, 2))*noise
         x = np.asarray(centers) - np.mean(centers)
@@ -47,6 +47,8 @@ class SetFitTest(unittest.TestCase):
                 sy, sz = rng.normal(size=2)*spread
                 y0, z0 = rng.normal(size=2)*6.
                 residuals = np.column_stack((sy*dx - dy, sz*dx)) + scatter[i]
+                if bad_first and i == 0:
+                    residuals[2, 0] += .5
                 if yzrx is not None:
                     residuals[:, 0] -= -yzrx[:, 0] + yzrx[:, 2]*(z0+sz*x)
                     residuals[:, 1] -= -yzrx[:, 1] - yzrx[:, 2]*(y0+sy*x)
@@ -140,6 +142,8 @@ class SetFitTest(unittest.TestCase):
         self.assertEqual(out['metrics']['common_tfs'], 50)
         self.assertEqual(out['metrics']['rank'], 8)
         delta = np.asarray(out['delta'])
+        np.testing.assert_allclose([a[1] for a in out['proposal']], dy, atol=1e-7)
+        self.assertIsNone(out['proposal'][0][0])
         np.testing.assert_allclose(delta[:, 1], dy * .5/max(abs(dy)), atol=1e-7)
         np.testing.assert_allclose(delta[:, [0, 2, 3, 4, 5]], 0., atol=1e-9)
         self.assertLess(abs(np.sum(delta)), 1e-7)
@@ -169,10 +173,22 @@ class SetFitTest(unittest.TestCase):
             self.assertEqual(out["status"], "unobservable")
             run.assert_not_called()
 
+    def test_single_large_track_does_not_drive_geometry_or_certify_a_fit(self):
+        self.sample(n=100, bad_first=True)
+        out = self.fit()
+        self.assertEqual(out['tracks'], 100)
+        self.assertEqual(out['metrics']['downweighted_tracks'], 1)
+        self.assertEqual(out['status'], 'rejected')
+        self.assertGreater(out['metrics']['chi2_ndf'], 1.25)
+        self.assertLess(abs(out['proposal'][2][1]), .001)
+        self.assertFalse(np.any(out['delta']))
+
     def test_stages_and_covariance(self):
         self.sample()
         out = self.fit()
         self.assertEqual(out['status'], 'stable')
+        self.assertEqual(out['metrics']['downweighted_tracks'], 0)
+        self.assertTrue(out['metrics']['geometry_converged'])
         self.assertEqual([t['rank'] for t in out['trials']], [8, 13, 17, 27])
         self.assertEqual(out['axes'], list(mosaix.AXES))
         self.assertEqual(out['next_stage'], 3)

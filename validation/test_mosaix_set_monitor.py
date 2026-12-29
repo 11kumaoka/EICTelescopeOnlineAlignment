@@ -45,6 +45,20 @@ class SetMonitorTest(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.run = Path(temp.name)
 
+    def test_proposals_and_track_statistics(self):
+        from visualization.mosaix.set_monitor import _step
+        old = dict(sample()["sets"][0]["history"][0], metrics={"damping": .5})
+        self.assertEqual(_step(old)["proposal"][0], [None, .024, -.05, None, None, None])
+        self.assertNotIn("proposal", _step(dict(old, status="rejected")))
+        layer = [1., 2., None, 1., 1., 3.]
+        step = _step(dict(old, status="stable", mean_chi2=8., layer_chi2=layer,
+                          proposal=old["delta"], metrics=dict(common_tfs=20, geometry_converged=True)))
+        self.assertEqual(step["proposal"], old["delta"])
+        self.assertEqual((step["mean_chi2"], step["chi2_ndf"], step["layer_chi2"]), (8., 4.3, layer))
+        self.assertTrue(step["quality"]["geometry_converged"])
+        with self.assertRaises(ValueError):
+            _step(dict(old, layer_chi2=layer[:5]))
+
     def test_integration(self):
         route = "/set_alignment.json"
         self.assertIn(route, server.FEEDS)

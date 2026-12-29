@@ -44,9 +44,25 @@ def _bytes(root):
     return total
 
 
-def _compare(approved, final):
-    if any(approved[k] != final[k] for k in ("events", "resolved", "tracks", "accepted_digest")):
-        raise ValueError("Final ACTS replay did not reproduce the approved selection")
+def best_candidate(history):
+    """Keep only a remeasured improvement, never the next untested proposal."""
+    if not history or not history[0]["tracks"]:
+        return None
+    baseline = history[0]
+    best = None
+    for previous, step in zip(history, history[1:]):
+        if (previous["status"] != "update" or step["tracks"] < baseline["tracks"]
+                or step["tracks"] < .8 * previous["tracks"]
+                or step["chi2_ndf"] >= baseline["chi2_ndf"]
+                or step["residual_um"] >= (best or baseline)["residual_um"]):
+            continue
+        best = step
+    return best
+
+
+def _compare(selected, final):
+    if any(selected[k] != final[k] for k in ("events", "resolved", "tracks", "accepted_digest")):
+        raise ValueError("Final ACTS replay did not reproduce the selected iteration")
 
 
 class Coordinator:
@@ -155,21 +171,26 @@ class Coordinator:
                           first_tf=row["first_tf"], count=row["last_tf"]-row["first_tf"]+1,
                           initial_id=initial_id, seed_mm=self.settings["seed_mm"], build=self.build,
                           cut=self.settings["search_cut"], preferred_mm=self.settings["preferred_mm"])
-            geometry, status, reason, approved, fit = self.iterate(row, temp, initial, stream, common)
+            geometry, status, reason, selected, fit = self.iterate(row, temp, initial, stream, common)
+            iteration = selected["iteration"] if selected else 0
             gh = set_replay.geometry_hash(geometry)
+            if selected and selected["geometry_hash"] != gh:
+                raise ValueError("Selected trial geometry changed")
             cid = f"{self.rid}-{name}-{gh}"
             final = temp/"final"
             final.mkdir()
             stats = set_replay.replay(final, stream, geometry, self.mask, **common,
-                                      iteration=len(row["history"]), calibration_id=cid,
+                                      iteration=iteration, calibration_id=cid,
                                       status=status, final=True)
-            if approved is not None:
-                _compare(approved, stats)
+            if selected is not None:
+                _compare(selected, stats)
             root = final/"reconstructed.root"
             if not root.stat().st_size or digest(stream) != row["wire_sha256"]:
                 raise ValueError("Missing ROOT output or changed input")
             record = dict(row, status=status, reason=reason, calibration_id=cid,
                           positions=_positions(geometry), tracks=stats["tracks"])
+            if status == "NOT_CONVERGED" and selected is not None:
+                record["candidate_iteration"] = iteration
             ready = temp/"ready"
             ready.mkdir()
             root.rename(ready/root.name)
@@ -206,6 +227,8 @@ class Coordinator:
         if row["close_reason"] == "end":
             return initial, "INCOMPLETE", "End of input before limit", None, None
         stage, geometry, previous_tracks = 0, initial, None
+        # Only small pose records are retained in memory, never trial ROOT files.
+        poses = []
         highest_update = -1
         reason = "Iteration limit reached"
         for i in range(self.settings["iterations"]):
@@ -221,14 +244,16 @@ class Coordinator:
                            delta=[[0.]*6 for _ in range(6)])
             if fit["status"] == "stable" and fit["stage"] < highest_update:
                 fit.update(status="rejected", reason="Previously fitted axes no longer observable")
-            step = dict(stats, iteration=i, cut=common["cut"], **{k:fit[k] for k in (
-                "stage", "reason", "status", "metrics", "delta", "errors", "trials")})
+            poses.append(geometry)
+            step = dict(stats, iteration=i, cut=common["cut"], geometry_hash=set_replay.geometry_hash(geometry),
+                        proposal=fit.get("proposal"), **{k:fit[k] for k in (
+                            "stage", "reason", "status", "metrics", "delta", "errors", "trials")})
             self.report(row, history=row["history"]+[step], tracks=stats["tracks"],
                         positions=_positions(geometry), reason=fit["reason"])
             if not self.debug:
                 shutil.rmtree(trial)
             if fit["status"] == "stable":
-                return geometry, "STABLE", fit["reason"], stats, fit
+                return geometry, "STABLE", fit["reason"], step, fit
             if fit["status"] != "update":
                 reason = fit["reason"]
                 break
@@ -240,6 +265,10 @@ class Coordinator:
                 reason = f"Invalid proposed geometry: {error}"
                 break
             stage = fit["next_stage"]
+        best = best_candidate(row["history"])
+        if best:
+            i = best["iteration"]
+            return poses[i], "NOT_CONVERGED", reason+f"; saved provisional v{i} for this set only", best, None
         return initial, "NOT_CONVERGED", reason+"; retained initial calibration", None, None
 
 
