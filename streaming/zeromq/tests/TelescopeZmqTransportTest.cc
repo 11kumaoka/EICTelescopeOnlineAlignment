@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -84,42 +85,66 @@ makeRawHeader(std::uint8_t kind, std::uint8_t encoding, std::uint64_t streamId,
   return header;
 }
 
+// A ROUTER lets the fixture observe a retry before replying to the original
+// REQ. A REP would have to reply first, making the test depend on a sleep.
 struct RawRequest {
-  std::uint8_t kind{};
-  std::uint64_t streamId{};
-  std::uint64_t sequence{};
-  std::vector<std::uint8_t> payload;
+  zmq::message_t route;
+  zmq::message_t correlation;
+  std::uint8_t kind;
 };
 
-RawRequest receiveRawRequest(zmq::socket_t &socket) {
-  zmq::message_t headerFrame;
-  if (!socket.recv(headerFrame) || headerFrame.size() != 32 ||
-      !socket.get(zmq::sockopt::rcvmore)) {
-    throw std::runtime_error("raw protocol v3 request headerが不正です");
+zmq::message_t receivePart(zmq::socket_t &socket, const char *name, bool more) {
+  zmq::message_t frame;
+  if (!socket.recv(frame)) {
+    throw std::runtime_error(std::string("timeout waiting for ") + name);
   }
-  zmq::message_t payloadFrame;
-  if (!socket.recv(payloadFrame) || socket.get(zmq::sockopt::rcvmore)) {
-    throw std::runtime_error("raw protocol v3 request payloadが不正です");
+  if (socket.get(zmq::sockopt::rcvmore) != more) {
+    throw std::runtime_error(std::string("unexpected multipart boundary at ") +
+                             name);
   }
-  const auto *header = static_cast<const std::uint8_t *>(headerFrame.data());
-  if (header[0] != 'E' || header[1] != 'T' || header[2] != 'Z' ||
-      header[3] != '1' || header[6] == 3 ||
-      readU64(header, 24) != payloadFrame.size()) {
-    throw std::runtime_error("raw protocol v3 request envelopeが不正です");
-  }
-  std::vector<std::uint8_t> payload(payloadFrame.size());
-  if (!payload.empty()) {
-    std::memcpy(payload.data(), payloadFrame.data(), payload.size());
-  }
-  return {header[6], readU64(header, 8), readU64(header, 16),
-          std::move(payload)};
+  return frame;
 }
 
-void sendRawAcknowledgement(zmq::socket_t &socket, const RawRequest &request) {
-  const auto header =
-      makeRawHeader(3, 0, request.streamId, request.sequence, 0);
+RawRequest receiveRawRequest(zmq::socket_t &socket, std::uint64_t streamId,
+                             std::span<const std::uint8_t> data) {
+  auto route = receivePart(socket, "routing id", true);
+  auto correlation = receivePart(socket, "request id", true);
+  const auto delimiter = receivePart(socket, "delimiter", true);
+  if (route.empty() || correlation.size() != sizeof(std::uint32_t) ||
+      !delimiter.empty()) {
+    throw std::runtime_error("invalid correlated REQ envelope");
+  }
+  const auto header = receivePart(socket, "request header", true);
+  if (header.size() != 32) {
+    throw std::runtime_error("request header size=" +
+                             std::to_string(header.size()) + ", expected 32");
+  }
+  const auto payload = receivePart(socket, "request payload", false);
+  const auto kind = static_cast<const std::uint8_t *>(header.data())[6];
+  // The only valid requests are the identical DATA(0) and empty EOS(1).
+  const bool isData = kind == 1;
+  const auto expected = makeRawHeader(isData ? 1 : 2, isData ? 1 : 0, streamId,
+                                      isData ? 0 : 1, isData ? data.size() : 0);
+  if (std::memcmp(header.data(), expected.data(), expected.size()) != 0 ||
+      payload.size() != (isData ? data.size() : 0) ||
+      (!payload.empty() &&
+       std::memcmp(payload.data(), data.data(), data.size()) != 0)) {
+    throw std::runtime_error("unexpected protocol v3 DATA or EOS contents");
+  }
+  return {std::move(route), std::move(correlation), kind};
+}
+
+void sendRawAcknowledgement(zmq::socket_t &socket, const RawRequest &request,
+                            std::uint64_t streamId, std::uint64_t sequence) {
+  const auto header = makeRawHeader(3, 0, streamId, sequence, 0);
   const std::array<std::uint8_t, 0> empty{};
-  if (!socket.send(zmq::buffer(header), zmq::send_flags::sndmore) ||
+  const auto more = zmq::send_flags::sndmore;
+  const auto &id = request.correlation;
+  const auto &route = request.route;
+  if (!socket.send(zmq::buffer(route.data(), route.size()), more) ||
+      !socket.send(zmq::buffer(id.data(), id.size()), more) ||
+      !socket.send(zmq::buffer(empty), more) ||
+      !socket.send(zmq::buffer(header), more) ||
       !socket.send(zmq::buffer(empty), zmq::send_flags::none)) {
     throw std::runtime_error("raw protocol v3 ACK送信がtimeoutしました");
   }
@@ -294,60 +319,76 @@ int main() {
       throw std::runtime_error("protocol v3でeventが欠落しました");
     }
 
-    // A delayed reply must make the REQ sender retry the same sequence. The
-    // correlation option must reject replies for abandoned attempts.
+    // Withhold the first ACK until an actual retry arrives. Use a generous
+    // connection/ACK timeout for emulated builds. The retry is event-driven.
+    constexpr std::uint64_t retryStream = 0x9988776655443322ULL;
     zmq::context_t delayedContext(1);
-    zmq::socket_t delayedServer(delayedContext, zmq::socket_type::rep);
+    zmq::socket_t delayedServer(delayedContext, zmq::socket_type::router);
     delayedServer.set(zmq::sockopt::linger, 0);
-    delayedServer.set(zmq::sockopt::rcvtimeo, 2000);
-    delayedServer.set(zmq::sockopt::sndtimeo, 2000);
+    delayedServer.set(zmq::sockopt::rcvtimeo, 5000);
+    delayedServer.set(zmq::sockopt::sndtimeo, 5000);
     delayedServer.bind("tcp://127.0.0.1:*");
     const auto delayedEndpoint = delayedServer.get(zmq::sockopt::last_endpoint);
-    std::exception_ptr delayedServerError;
-    std::size_t delayedDataRequests = 0;
+    auto retryOptions = acknowledgedOptions;
+    retryOptions.timeout = std::chrono::milliseconds(1000);
+    retryOptions.acknowledgementRetries = 5;
+    std::string senderError, serverError;
+    std::uint64_t delayedRetryCount = 0;
     std::jthread delayedThread([&] {
       try {
-        for (;;) {
-          const auto request = receiveRawRequest(delayedServer);
-          if (request.kind == 1) {
-            ++delayedDataRequests;
-            if (delayedDataRequests == 1) {
-              std::this_thread::sleep_for(std::chrono::milliseconds(140));
-            }
-          }
-          sendRawAcknowledgement(delayedServer, request);
-          if (request.kind == 2) {
-            break;
-          }
-        }
-      } catch (...) {
-        delayedServerError = std::current_exception();
+        eic::telescope::streaming::transport::TimeframeSender retryingSender(
+            delayedEndpoint, retryOptions);
+        retryingSender.beginStream(retryStream);
+        retryingSender.sendTimeframe(serialized.bytes);
+        retryingSender.endStream();
+        delayedRetryCount = retryingSender.acknowledgementRetryCount();
+      } catch (const std::exception &error) {
+        senderError = error.what();
       }
     });
-    auto retryOptions = acknowledgedOptions;
-    retryOptions.timeout = std::chrono::milliseconds(50);
-    retryOptions.acknowledgementRetries = 5;
-    std::exception_ptr delayedSenderError;
-    std::uint64_t delayedRetryCount = 0;
+
+    std::size_t dataRequests = 0;
     try {
-      eic::telescope::streaming::transport::TimeframeSender retryingSender(
-          delayedEndpoint, retryOptions);
-      retryingSender.beginStream(0x9988776655443322ULL);
-      retryingSender.sendTimeframe(serialized.bytes);
-      retryingSender.endStream();
-      delayedRetryCount = retryingSender.acknowledgementRetryCount();
-    } catch (...) {
-      delayedSenderError = std::current_exception();
+      const auto first =
+          receiveRawRequest(delayedServer, retryStream, serialized.bytes);
+      if (first.kind != 1) {
+        throw std::runtime_error("expected DATA before EOS");
+      }
+      ++dataRequests;
+      for (;;) {
+        const auto request =
+            receiveRawRequest(delayedServer, retryStream, serialized.bytes);
+        if (request.kind == 2) {
+          if (dataRequests < 2) {
+            throw std::runtime_error("EOS before DATA retry");
+          }
+          sendRawAcknowledgement(delayedServer, request, retryStream, 1);
+          break;
+        }
+        ++dataRequests;
+        if (dataRequests == 2) {
+          if (std::memcmp(first.correlation.data(), request.correlation.data(),
+                          first.correlation.size()) == 0) {
+            throw std::runtime_error("retry reused the abandoned request id");
+          }
+          // Use a wrong sequence for the stale reply. It must be discarded by
+          // REQ_CORRELATE before the application inspects its ACK header.
+          sendRawAcknowledgement(delayedServer, first, retryStream, 99);
+        }
+        sendRawAcknowledgement(delayedServer, request, retryStream, 0);
+      }
+    } catch (const std::exception &error) {
+      serverError = error.what();
     }
     delayedThread.join();
-    if (delayedServerError != nullptr) {
-      std::rethrow_exception(delayedServerError);
+    if (!senderError.empty() || !serverError.empty()) {
+      throw std::runtime_error(
+          "protocol v3 retry DATA requests=" + std::to_string(dataRequests) +
+          " sender=" + (senderError.empty() ? "OK" : senderError) +
+          " server=" + (serverError.empty() ? "OK" : serverError));
     }
-    if (delayedSenderError != nullptr) {
-      std::rethrow_exception(delayedSenderError);
-    }
-    if (delayedDataRequests < 2 || delayedRetryCount == 0) {
-      throw std::runtime_error("protocol v3 ACK timeout後に再送しませんでした");
+    if (delayedRetryCount == 0 || delayedRetryCount + 1 != dataRequests) {
+      throw std::runtime_error("protocol v3 DATA retry count mismatch");
     }
 
     // The production receiver must re-ACK an exact duplicate without
