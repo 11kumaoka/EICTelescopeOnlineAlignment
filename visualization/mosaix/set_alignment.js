@@ -267,13 +267,16 @@ function setAlignmentView(panel, standalone) {
     chart.head.append(legend);
     const controls = node('div', null, 'set-line');
     const grid = node('div', null, 'set-grid');
+    const fromStart = run.sets.some(set => set.history.some(s => s.run_proposal));
     const proposed = steps.some(s => s.proposal);
     if (!versions.includes(selectedVersion)) selectedVersion = undefined;
     const labels = ['Latest available', ...versions.map(v => 'v' + v)];
-    controls.append(node('strong', proposed ? 'Proposed corrections' : 'Geometry steps'),
+    controls.append(node('strong', fromStart ? 'Proposed displacement from initial geometry' :
+      proposed ? 'Proposed corrections' : 'Geometry steps'),
       choice('Iteration', labels, versions.indexOf(selectedVersion)+1,
         i => { selectedVersion = versions[i-1]; draw(); }),
-      node('small', proposed ? 'Fit estimates before step limits' : 'Recorded updates only · Step limits included'));
+      node('small', fromStart ? 'Zero = each layer at run start · Includes the proposed step before limits' :
+        proposed ? 'Per-iteration estimates · Run reference unavailable' : 'Recorded updates only · Step limits included'));
     const layers = node('div', null, 'set-keys');
     colors.forEach((color, i) => layers.append(key('L' + i, color)));
     controls.append(layers);
@@ -285,7 +288,8 @@ function setAlignmentView(panel, standalone) {
         const dots = [];
         for (const {set, step} of selected) {
           if (!step || !stages[step.stage]?.split(' ').includes(axis)) continue;
-          const rows = proposed ? step.proposal : step.delta;
+          const rows = fromStart ? step.run_proposal : proposed ? step.proposal : step.delta;
+          if (!rows) continue;
           colors.forEach((color, layerIndex) => {
             const value = rows[layerIndex][j];
             if (Number.isFinite(value)) dots.push({set, step, color, layerIndex, y:1000 * value});

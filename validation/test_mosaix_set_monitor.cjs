@@ -331,3 +331,26 @@ test('set fits show local iterations and one ACTS sum per set, including stable 
   trace()[0].onclick();
   assert.match(root.text(), /Iteration #1 · Geometry step/);
 });
+
+test('displacement plots use the run origin while the detailed fit stays incremental', () => {
+  const root = panel(false), feed = JSON.parse(source.textContent);
+  const [first, other] = feed.runs[0].sets;
+  for (const [i, s] of first.history.entries()) {
+    s.stage = 2;
+    s.proposal = Array(6).fill([.068, 0, 0, .001, null, null]);
+    s.run_proposal = Array(6).fill([i ? -7.471 : -7.539, 0, 0, -.007, null, null]);
+  }
+  other.history[0].proposal = first.history[0].proposal;
+  other.history[0].stage = 2;
+  root.update(feed);
+  assert.match(root.text(), /Zero = each layer at run start/);
+  const xs = graph(root, 'ΔX (µm)');
+  assert.equal(xs.length, 6);
+  assert.match(xs[0].text(), /ΔX \(µm\) -7471/);
+  assert.equal(graph(root, 'ΔRy (mrad)').length, 0);
+  assert.match(graph(root, 'ΔRx (mrad)')[0].text(), /-7/);
+  xs[0].onclick();
+  assert.match(root.table('Fit corrections').text(), /L0 68 \/ 2/);
+  select(root, 'Iteration', 1);
+  assert.match(graph(root, 'ΔX (µm)')[0].text(), /-7539/);
+});

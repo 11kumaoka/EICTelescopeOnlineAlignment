@@ -59,6 +59,33 @@ class SetMonitorTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             _step(dict(old, layer_chi2=layer[:5]))
 
+    def test_common_origin_uses_applied_steps_and_the_actual_stable_parent(self):
+        from geometry.transforms import axis_rotation, multiply, rotation_log
+        doc = sample()
+        a, b, c = doc["sets"]
+        first, last = a["history"]
+        a["initial_id"] = b["initial_id"] = "v0-start"
+        first.update(iteration=0, proposal=[[1., -2., 0., .1, None, None]] * 6,
+                     delta=[[.5, -1., 0., .05, 0., 0.]] * 6, stage=2)
+        last.update(iteration=1, proposal=[[.02, 0., 0., 0., None, None]] * 6, stage=2)
+        b["history"][0].update(iteration=0, proposal=[[2., 0., 0., 0., None, None]] * 6)
+        c["history"][0].update(iteration=0, proposal=[[-.3, .5, 0., 0., .1, 0.]] * 6)
+        write(self.run, doc)
+        a, b, c = set_monitor([self.run])["runs"][0]["sets"]
+        self.assertEqual(a["history"][0]["run_proposal"][0][:2], [1., -2.])
+        self.assertEqual(a["history"][1]["run_proposal"][0][:2], [.52, -1.])
+        self.assertEqual(a["history"][1]["run_proposal"][0][4:], [None, None])
+        self.assertEqual(b["history"][0]["run_proposal"][0][0], 2.)
+        target = c["history"][0]["run_proposal"][0]
+        self.assertEqual(target[:2], [.2, -.5])
+        expected = rotation_log(multiply(axis_rotation('y', .1), axis_rotation('x', .05)))
+        for value, reference in zip(target[3:], expected):
+            self.assertAlmostEqual(value, reference)
+        self.assertEqual(c["history"][0]["proposal"][0][0], -.3)
+        doc["sets"][0]["history"][0]["iteration"] = 2
+        write(self.run, doc)
+        self.assertNotIn("run_proposal", set_monitor([self.run])["runs"][0]["sets"][2]["history"][0])
+
     def test_geometry_policy_and_ndf_totals(self):
         doc = dict(sample(), chi2_diagnostic_only=True)
         row = doc["sets"][0]

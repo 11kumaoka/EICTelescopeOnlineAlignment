@@ -12,6 +12,7 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from calibration.reconstruction.set_residuals import valid_residuals
+from geometry.transforms import multiply, rotation_exp, rotation_log
 
 HERE = Path(__file__).resolve().parent
 SCHEMA = "mosaix-set-alignment-v1"
@@ -79,6 +80,43 @@ def _step(record):
     return step
 
 
+def _offset(previous, increment):
+    """Global motion of each sensor plane about its mean tile centre, as in set_replay.compose."""
+    result = []
+    for pose, change in zip(previous, increment):
+        values = [v if v is not None else 0. for v in change]
+        shift = [pose[i] + values[i] for i in range(3)]
+        rotation = multiply(rotation_exp(values[3:]), rotation_exp(pose[3:]))
+        result.append(shift + list(rotation_log(rotation)))
+    return result
+
+
+def _run_proposals(sets):
+    """Follow actual calibration ancestry. Only applied steps can change the next starting pose."""
+    stable = {}
+    for row in sets:
+        source = row.get("initial_id", "")
+        offset = [[0.] * 6 for _ in range(6)] if source.startswith("v0-") else stable.get(source)
+        if offset is None:
+            continue
+        for index, step in enumerate(row["history"]):
+            # An incomplete history cannot establish a displacement from the run origin.
+            if step.get("iteration") != index:
+                break
+            if "proposal" in step:
+                target = _offset(offset, step["proposal"])
+                step["run_proposal"] = [
+                    [None if v is None else value for v, value in zip(change, pose)]
+                    for change, pose in zip(step["proposal"], target)]
+            if step.get("status") == "update" and "delta" in step:
+                offset = _offset(offset, step["delta"])
+            elif (step.get("status") == "stable" and index == len(row["history"]) - 1
+                  and row.get("status") == "STABLE" and row.get("calibration_id")):
+                stable[row["calibration_id"]] = offset
+            else:
+                break
+
+
 def _progress(run):
     path = Path(run) / "set_alignment" / "progress.json"
     if path.parent.is_symlink() or path.is_symlink():
@@ -114,6 +152,7 @@ def _progress(run):
             row["stable_residuals"] = residuals
         doc["sets"].append(row)
     doc["sets"].sort(key=lambda item: item["set_id"])
+    _run_proposals(doc["sets"])
     return doc
 
 
