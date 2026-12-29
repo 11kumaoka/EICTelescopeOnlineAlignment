@@ -85,7 +85,7 @@ def compare(run, profile="navigation"):
                 diagnostics[a["direction"] + "/" + a["status"]] += 1
             for t,dec in zip(tracks,decisions):
                 if t["outliers"] and dec=="accepted":
-                    if profile!="recovery" or t["measurements"]!=5 or t["outliers"]!=1:
+                    if profile not in ("recovery", "cold") or t["measurements"]!=5 or t["outliers"]!=1:
                         raise RuntimeError("Unexpected recovered alignment entry")
                     diagnostics["accepted_five_plus_one"] += 1
             excluded += decisions.count('nonFiniteDerivative')

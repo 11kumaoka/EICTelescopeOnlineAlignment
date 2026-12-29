@@ -4,6 +4,8 @@
 Launch from the checkout that contains result/run000093 with the verified
 baseline and local dependencies. The host uses the pinned Linux container.
 Use --check for a host-only configuration and raw-input check.
+Use --profile cold --coarse-from DIR to estimate X/Y/Z/Rx from raw pixels.
+Use --profile survey --freeze for the uncorrected six-plane starting point.
 Use --profile recovery for the Run 93 measured layout, additional seeds,
 both CKF directions and controlled single-outlier five-point fits.
 Use --freeze to record v0 only, without Pede or online geometry publication.
@@ -41,7 +43,7 @@ def source():
 
 COMMIT = "d8d26f698efd6bd4d6c3ac3ab31ce4c0cb6d0371"
 ORDER = [1, 0, 2, 6, 3, 4]
-SIZE = 50
+SIZE = 100
 PYTHON = [sys.executable, "-Bu"]
 CONTROL = PYTHON + ["-m", "calibration.mosaix_run_control"]
 
@@ -100,15 +102,27 @@ def validate_inputs():
 
 
 PROFILES = {"standard":"0", "navigation":"0", "layers":"0", "geometry":"0",
-            "seeds":"seeds", "backward":"backward", "combined":"1", "recovery":"1"}
+            "seeds":"seeds", "backward":"backward", "combined":"1", "recovery":"1",
+            "cold":"1", "survey":"0"}
+FIVE_POINT = ("recovery", "cold")
 
 
 def prepare(folder, profile="standard", coarse_from=None, freeze=False):
     from calibration import mosaix_run_control as rc
     ORIGINAL = source()
     BASE = ORIGINAL.parents[1]
-    with_shape = profile not in ("standard","navigation")
-    if with_shape:
+    if profile in ("cold", "survey"):
+        from calibration.alignment import mosaix_cold_start as cold
+        if profile == "survey":
+            check(freeze and not coarse_from, "Survey requires --freeze and no --coarse-from")
+            shutil.copyfile(cold.NOMINAL, folder/"geometry.json")
+        else:
+            check(coarse_from, "Cold start requires --coarse-from with a verified time sample")
+            stats = cold.prepare(coarse_from, folder, original=ORIGINAL)
+            print("Survey X (mm)", stats["survey_x_mm"], "Y = Z = 0",
+                  "\nEstimated v0 X (mm)", [round(x, 4) for x in stats["layer_x_mm"]],
+                  "\nHoldout before", stats["holdout_before"], "after", stats["holdout_final"], flush=True)
+    elif profile not in ("standard", "navigation"):
         from calibration.alignment import mosaix_bootstrap
         check(profile != "layers" or coarse_from, "The layers-only study requires --coarse-from")
         stats = (mosaix_bootstrap.prepare(coarse_from, ORIGINAL, folder, use_shape=profile!="layers")
@@ -128,7 +142,7 @@ def prepare(folder, profile="standard", coarse_from=None, freeze=False):
                           fit_only=False, online=not freeze, mode="xyzrxyz", fixed_layers=[])
     if profile != "standard":
         c["tracking"]["recovery"] = PROFILES[profile]
-    if profile=="recovery":
+    if profile in FIVE_POINT:
         c["alignment"]["max_outliers"] = 1
     check(c["run_number"] == 93 and c["geometry"]["pose"] == "corrected" and
           c["endpoint"] == "tcp://127.0.0.1:5556" and c["monitoring"]["builder_acquisition"]
@@ -236,9 +250,9 @@ def inside(folder):
            check=True)
     if search:
         from validation.run93_navigation import probe, compare
-        if profile == "recovery":
+        if profile in FIVE_POINT:
             from validation.run93_five_point import probe as five_point_probe
-            five_point_probe(folder, ORIGINAL)
+            five_point_probe(folder, ORIGINAL, SIZE)
         os.environ["MOSAIX_RECOVERY_TRACKING"] = mode
         probe(folder, ORIGINAL, backward=mode in ("1","backward"))
     saved = rc.configure(folder/"run.json")
@@ -284,7 +298,7 @@ def inside(folder):
             wait_for(run/"builder/ready.json", builder)
             start("replay", PYTHON+["-m","mosaixReplayer.mxcr_filesink","send",str(folder/"planes.json"),
                 "--trigger-synchronized","--chunk-size","32768","--hwm","1","--timeout-ms","120000","--end-marker"])
-            print("Run 93 · 50 accepted tracks per batch · all six layers",
+            print(f"Run 93 · {SIZE} accepted tracks per batch · all six layers",
                   "· fixed geometry v0" if frozen else "· measured feedback", flush=True)
             tick = 0
             while any(p.poll() is None for _, p in processes):
@@ -295,7 +309,8 @@ def inside(folder):
                     if path.is_file():
                         data = read(path)
                         print(time.strftime("%H:%M:%S"), "v", data["version"], data["state"],
-                              data["reason"], "fits", data["batches"], flush=True)
+                              data["reason"], "fits", data["batches"], "warnings", data["warnings"],
+                              "decisions", data["decisions"], "updates", data["updates"], flush=True)
                 time.sleep(1)
             healthy()
             report = read(run/"verification.json")
@@ -403,16 +418,29 @@ def validate_geometry(folder, run, original, profile):
     from io import BytesIO
     config = read(folder/"geometry.json")
     alignment = read(run/"alignment.json")
-    check(read(run/"manifest.json")["config"]["tracking"].get("recovery","0")==PROFILES[profile],
+    manifest = read(run/"manifest.json")
+    check(read(folder/"workflow.json")["tracks"] == SIZE
+          == manifest["config"]["alignment"]["accepted_tracks_per_batch"]
+          == manifest["parameters"]["MosaixMille:acceptedTracksPerBatch"],
+          "Run 93 alignment batch size mismatch")
+    check(manifest["config"]["tracking"].get("recovery","0")==PROFILES[profile],
           "Tracking mode mismatch")
     check(alignment["require_endpoints"] and alignment["fixed_layers"]==[]
-          and alignment.get("max_outliers",0)==int(profile=="recovery")
+          and alignment.get("max_outliers",0)==int(profile in FIVE_POINT)
           and read(run/"geometry.json")==config, "Frozen geometry or selection mismatch")
     if profile in ("standard","navigation"):
         check(sha(run/"geometry.json")==sha(original/"geometry.json"), "Baseline mismatch")
+    elif profile == "survey":
+        from calibration.alignment.mosaix_cold_start import NOMINAL
+        check(sha(run/"geometry.json") == sha(NOMINAL) and not manifest["config"]["alignment"]["online"],
+              "Survey must be frozen at the nominal layout")
     else:
-        check(read(folder/"bootstrap.json")["geometry_sha256"]==sha(original/"geometry.json"),
-              "Changed bootstrap source")
+        report = read(folder/"bootstrap.json")
+        check(report["geometry_sha256"]==sha(original/"geometry.json"), "Changed bootstrap source")
+        if profile == "cold":
+            from calibration.alignment.mosaix_cold_start import NOMINAL
+            check(report["nominal_sha256"] == sha(folder/"survey.json") == sha(NOMINAL)
+                  and report["v0_sha256"] == sha(run/"geometry.json"), "Changed survey or fitted v0")
     xml = BytesIO()
     Geometry(config,pose="corrected").compact(acts_metadata=True).write(
         xml,encoding="utf-8",xml_declaration=True)

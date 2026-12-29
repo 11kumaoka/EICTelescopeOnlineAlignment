@@ -39,7 +39,7 @@ def check_reference(report):
         raise ValueError('Mille reference differs from the independent five-point fit')
 
 
-def verify(dest):
+def verify(dest, batch_size=50):
     row, = map(json.loads, (dest/'tracks.jsonl').read_text().splitlines())
     track, = row['resolvedTracks']
     if (row['measurements'] != 6 or row['alignmentDecisions'] != ['accepted']
@@ -53,7 +53,7 @@ def verify(dest):
     doc = json.loads((folder/'v0-batch-0.incomplete.json').read_text())
     entry, = doc['events']
     block, = records(folder/'v0-batch-0.incomplete.mille.dat')
-    if (doc['pede_eligible'] is not False or doc['batch_size'] != 50
+    if (doc['pede_eligible'] is not False or doc['batch_size'] != batch_size
             or any(doc['identity'].get(k) != v for k, v in settings(dest/'alignment.json').items())
             or any(r['used_layers'] != USED or r['excluded_layers'] != [2] for r in (entry, report))
             or sorted(eq['source'] for eq in report['equations']) != sorted(s['measurement'] for s in track['states'])):
@@ -64,7 +64,7 @@ def verify(dest):
                 outlier_chi2=track['outlierChi2'], mille_rows=len(block))
 
 
-def probe(folder, original):
+def probe(folder, original, batch_size):
     """Replay one isolated association with the original geometry and forward CKF."""
     from calibration.reconstruction.mosaix import reconstruct
     from validation.check_mosaix_closure import frame
@@ -88,8 +88,8 @@ def probe(folder, original):
                            '-PMosaixTimeframeSplitter:event_identification=time',
                            '-PMosaixTimeframeSplitter:min_track_hits=3',
                            '-PMosaixTimeframeSplitter:search_time_ns=50000',
-                           '-PMosaixMille:versioned=1', '-PMosaixMille:acceptedTracksPerBatch=50',
+                           '-PMosaixMille:versioned=1', f'-PMosaixMille:acceptedTracksPerBatch={batch_size}',
                            '-PMosaixMille:diagnostics=1', f'-PMosaixSplitting:alignmentConfig={path}'])
-    summary = verify(dest)
+    summary = verify(dest, batch_size)
     (dest/'probe-summary.json').write_text(json.dumps(summary, indent=2, allow_nan=False))
     print('Isolated five-point refit verified:', summary, flush=True)

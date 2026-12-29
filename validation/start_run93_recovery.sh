@@ -18,8 +18,8 @@ case "${1:-}" in
       echo 'Missing verified Navigation replay. Use --coarse-from with the Python module.' >&2
       exit 1
     fi
-    # The same input and v0 for all variants. Keep one EIC process active at a time.
-    for profile in navigation layers geometry seeds backward combined recovery; do
+    # The same raw input with frozen v0 per variant. Keep one EIC process active at a time.
+    for profile in navigation layers geometry seeds backward combined recovery cold; do
       echo "Frozen Run 93 comparison · $profile"
       if [[ "$profile" == navigation ]]; then
         "$python" -Bu -m validation.replay_mosaix_run93 --profile "$profile" --freeze --no-monitor --compare-with "$prior"
@@ -30,8 +30,8 @@ case "${1:-}" in
     exit 0 ;;
   *) echo 'Usage: bash validation/start_run93_recovery.sh [--check|--freeze|--compare]' >&2; exit 2 ;;
 esac
-if [[ -d "$prior" ]]; then
-  exec "$python" -Bu -m validation.replay_mosaix_run93 --profile recovery --coarse-from "$prior" "$@"
+if [[ -f "$prior/verification.json" ]]; then
+  exec "$python" -Bu -m validation.replay_mosaix_run93 --profile cold --coarse-from "$prior" "$@"
 fi
-echo 'No prior child journal. Using the validated Run 93 preset for this exact geometry.'
-exec "$python" -Bu -m validation.replay_mosaix_run93 --profile recovery "$@"
+echo 'No time sample. First run with --profile survey --freeze, then --profile cold --coarse-from RUN_DIR.' >&2
+exit 1
