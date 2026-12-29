@@ -25,6 +25,23 @@ async function check(run, screenshot) {
     const current = data.events.findLast(e=>e.tracks.length);
     const id = e => [e.run,e.tf,e.event].join('/');
     const choice = page.locator('#events select');
+    if (data.final?.status === 'ready' && data.final.events.length) {
+      const rows = data.final.events;
+      const first = rows.findLast(e=>e.tracks.length) ?? rows.at(-1);
+      assert.equal(await choice.inputValue(),id(first));
+      assert((await page.locator('.event-info').textContent()).includes(first.calibration));
+      const paired = rows.findLast(e=>e.acquisitionEvent != null);
+      if (paired) {
+        await choice.selectOption(id(paired));
+        await page.click('#event-acquisition');
+        assert.equal(await choice.inputValue(),id({...paired,event:paired.acquisitionEvent}));
+        await page.click('#event-final');
+        assert.equal(await choice.inputValue(),id(paired));
+        assert.equal(await page.locator('#event-y g line').count(),paired.tracks.length);
+      }
+      await page.click('#event-acquisition');
+      await page.click('#event-track');
+    }
     assert.equal(await choice.inputValue(),id(current));
     for (const axis of ['y','z']) {
       const projection = page.locator('#event-'+axis);

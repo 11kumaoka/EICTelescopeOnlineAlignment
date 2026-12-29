@@ -20,6 +20,7 @@ struct TrackCandidateFinder {
     double maxInitialSlope = 0.10;        // transverse mm / beam-axis mm
     double maxResidual = 1.;              // mm, deliberately configurable
     double preferredSeedResidual = 0.;    // mm, optional narrower first pass for time-selected seeds
+    bool shortSeeds = true;              // allow 4/5-layer alternatives when recovery is enabled
   };
   struct Hit {
     size_t hitId;                // index in parent RecHit collection
@@ -44,10 +45,10 @@ struct TrackCandidateFinder {
   static PhysicsEventMap find(const std::vector<Hit>& hits, const ConfigT& config,
                               bool spatialOnly = false);
 
-  // Spatial search for one time-selected child. Preserve the original seed
-  // order, then optionally append new six-layer paths from the second choice.
-  // If configured, keep the preferred pass first and append only unseen paths
-  // from the full radius. The two searches do not suppress each other's hits.
+  // Spatial search for one time-selected child. Keep the preferred pass
+  // first, followed by unseen paths from the full radius. Both include
+  // six-layer alternatives in recovery mode. Append shorter alternatives
+  // last so enabling them does not renumber any existing seeds.
   static std::vector<std::vector<size_t>> seedPaths(const std::vector<Hit>& hits,
                                                     const ConfigT& config, bool recover);
 

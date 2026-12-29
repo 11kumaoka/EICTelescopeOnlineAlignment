@@ -85,7 +85,8 @@ const eventReasons = {
   unknown:'No resolved track · Stage unavailable', unavailable:'Not recorded',
   finderError:'Track finding failed', noCandidate:'No candidate', noMeasurement:'No usable measurement',
   tooFewMeasurements:'Too few measurements', smoothingFailed:'Smoothing failed',
-  extrapolationFailed:'Extrapolation failed', duplicate:'Duplicate'
+  extrapolationFailed:'Extrapolation failed', duplicate:'Duplicate',
+  missingSeedHit:'Not all seed hits were used'
 };
 
 function eventReason(key) {
@@ -141,7 +142,7 @@ function showTrackDetails(panel, event, cutoff) {
   for (const [i,track] of event.tracks.entries()) {
     const title = element('div',undefined,'event-track-detail');
     const name = element('b','Track '+(i+1)+(track.seed == null ? '' : ' · Seed #'+track.seed)+
-      (track.direction ? ' · '+track.direction : ''));
+      (track.direction ? ' · '+track.direction : '')+(track.tileRetry ? ' · Tile retry' : ''));
     name.style.color = eventColor(i);
     title.append(name, element('span','χ² / NDF = '+track.chi2.toFixed(2)+' / '+track.ndf),
       element('span','Alignment · '+eventReason(track.alignment),track.alignment === 'accepted' ? 'event-accepted':''));
@@ -169,7 +170,7 @@ function showTrackDetails(panel, event, cutoff) {
     details.append(element('summary','CKF attempts ('+event.attempts.length+') · Local prediction residuals and σ in µm · Before ambiguity resolution'));
     for (const a of event.attempts) {
       const item = element('div',undefined,'event-track-detail');
-      item.append(element('b','Seed #'+a.seed+' · '+a.direction),element('span',eventReason(a.status)),
+      item.append(element('b','Seed #'+a.seed+' · '+a.direction+(a.tileRetry?' · Tile retry':'')),element('span',eventReason(a.status)),
         element('span',a.measurements+' used · '+a.outliers+' outliers'));
       if (a.error) item.append(element('span',a.error));
       const visits = [...(a.states || []), ...(a.nonSourceStates || [])];
@@ -203,6 +204,9 @@ function startEvents() {
   const card = element('article');
   card.innerHTML = `
     <div class="event-bar">
+      <div class="event-source" role="group" aria-label="Reconstruction">
+        <button id="event-acquisition">Acquisition</button><button id="event-final">Final</button>
+      </div>
       <button id="event-back">‹ Previous</button><select aria-label="Physics event"></select>
       <button id="event-next">Next ›</button>
       <button id="event-track">Latest with track</button><button id="event-last">Latest event</button>
@@ -213,6 +217,8 @@ function startEvents() {
       </div>
       <strong></strong>
     </div>
+    <div class="event-empty" role="status" hidden></div>
+    <div class="event-report">
     <div class="event-key">
       <span>Active sensor</span><span>Raw hit</span><span>Track</span><span>Cluster used in fit</span>
       <span>Outlier</span><span>Other cluster</span>
@@ -232,14 +238,16 @@ function startEvents() {
         <svg id="event-dz" viewBox="0 0 640 202" role="img"></svg></div>
     </div>
     <div class="event-details"></div>
-    <div class="event-note">★ Run 93 examples stay in the list · Hover for coordinates · Sensor thickness exaggerated · Run distributions in Tracks</div>`;
+    <div class="event-note">★ Run 93 examples stay in the list · Hover for coordinates · Sensor thickness exaggerated · Run distributions in Tracks</div>
+    </div>`;
   const find = selector => card.querySelector(selector);
   const pick = find('select'), previous = find('#event-back'), next = find('#event-next');
   const tracked = find('#event-track'), latest = find('#event-last');
+  const acquisition = find('#event-acquisition'), final = find('#event-final');
   const key = e => [e.run,e.tf,e.event].join('/');
   const xz = find('#event-xz'), xy = find('#event-xy'), both = find('#event-both');
   const zoom = find('.event-zoom button'), ranges = [0,25,50,100,200,500];
-  let data, mode = 'track', selected, axis = 0, range = 0;
+  let feed, data, isFinal, mode = 'track', selected, axis = 0, range = 0;
   function residuals(e) {
     const values = e.tracks.flatMap(t=>clusterRows(t).flatMap(c=>c.residualUm || []));
     find('.event-zoom').hidden = !values.length;
@@ -252,12 +260,30 @@ function startEvents() {
   }
   function show(i) {
     const e = data.events[i];
-    selected = key(e);
     pick.selectedIndex = i;
-    previous.disabled = i === 0;
-    next.disabled = i === data.events.length - 1;
+    pick.disabled = latest.disabled = !data.events.length;
+    previous.disabled = !e || i === 0;
+    next.disabled = !e || i === data.events.length - 1;
+    both.disabled = xy.disabled = xz.disabled = !e;
     tracked.setAttribute('aria-pressed', mode === 'track');
     latest.setAttribute('aria-pressed', mode === 'latest');
+    const empty = find('.event-empty');
+    empty.hidden = Boolean(e);
+    find('.event-report').hidden = !e;
+    if (!e) {
+      find('strong').textContent = '';
+      const target = selected ? ' for TF '+selected.tf+' / Event '+selected.event : '';
+      const last = data.events.at(-1);
+      const waiting = isFinal && (feed.final?.status === 'pending' ||
+        (last && selected && last.run === selected.run && last.tf < selected.tf));
+      const unavailable = isFinal && (!feed.final || feed.final.status === 'unavailable');
+      empty.textContent = (unavailable ? 'Final reconstruction unavailable' :
+        waiting ? 'Waiting for final reconstruction' :
+        'No verified '+(isFinal?'final':'acquisition')+' match in this list')+target+'.'+
+        (last ? ' Select another event or choose Latest event to browse this list.' : '');
+      return;
+    }
+    selected = {isFinal, run:e.run, tf:e.tf, event:e.event, acquisitionEvent:e.acquisitionEvent};
     both.setAttribute('aria-pressed', axis === 0);
     xy.setAttribute('aria-pressed', axis === 1);
     xz.setAttribute('aria-pressed', axis === 2);
@@ -275,8 +301,15 @@ function startEvents() {
     }
     find('.event-planes').className = 'event-planes'+(axis?' event-single':'');
     const info = find('.event-info');
-    info.replaceChildren(element('b','Run '+e.run+' · Geometry v'+e.version),
+    const source = isFinal ? 'Final · Set #'+e.set+' · '+e.setStatus : 'Acquisition · Geometry v'+e.version;
+    info.replaceChildren(element('b','Run '+e.run+' · '+source),
       element('span','Seeds '+(e.seedCount ?? '—')+' → CKF tracks '+(e.ckfCount ?? '—')+' → Resolved '+e.tracks.length));
+    if (e.tileRetrySeeds) info.append(element('span','Tile retry · '+e.tileRetrySeeds+(e.tileRetrySeeds === 1?' seed':' seeds')));
+    if (isFinal) {
+      if (e.acquisitionEvent == null) info.append(element('span','No verified acquisition match in this list.'));
+      else if (e.acquisitionEvent !== e.event) info.append(element('span','Matched to acquisition Event '+e.acquisitionEvent));
+      info.append(element('code','Applied calibration · '+e.calibration));
+    }
     if (missing) info.append(element('span','Outlier IDs unavailable in this run. Other clusters may include outliers.'));
     residuals(e);
     showTrackDetails(find('.event-details'),e,data.cutoff);
@@ -284,9 +317,15 @@ function startEvents() {
   function follow() {
     const index = data.events.findLastIndex(e=>e.tracks.length);
     tracked.disabled = index < 0;
-    const pinned = data.events.findIndex(e=>key(e) === selected);
-    if (mode === 'manual' && pinned < 0) mode = 'track';
-    show(mode === 'manual' ? pinned : mode === 'track' && index >= 0 ? index : data.events.length-1);
+    if (mode !== 'manual') return show(mode === 'track' && index >= 0 ? index : data.events.length-1);
+    // A new geometry can split a time cluster differently. Only use the
+    // acquisition ID verified from the hits when crossing between sources.
+    const matches = data.events.filter(e => {
+      if (e.run !== selected.run || e.tf !== selected.tf) return false;
+      if (isFinal === selected.isFinal) return e.event === selected.event;
+      return isFinal ? e.acquisitionEvent === selected.event : selected.acquisitionEvent === e.event;
+    });
+    show(matches.length === 1 ? data.events.indexOf(matches[0]) : -1);
   }
   function choose(i) {
     mode = 'manual';
@@ -301,13 +340,28 @@ function startEvents() {
   both.onclick = () => { axis = 0; show(pick.selectedIndex); };
   zoom.onclick = () => { range = (range+1)%ranges.length; residuals(data.events[pick.selectedIndex]); };
   xy.onclick = () => { axis = 1; show(pick.selectedIndex); };
+  function switchSource(value) {
+    if (isFinal === value) return;
+    isFinal = value;
+    if (selected) mode = 'manual';
+    render(feed);
+  }
+  acquisition.onclick = () => switchSource(false);
+  final.onclick = () => switchSource(true);
   function render(result) {
-    if (!result?.events.length) {
+    if (!result?.events.length && !result?.final?.events?.length) {
       panel.textContent = result ? 'Waiting for matching physics events and tracks…' :
         'Event display requires children.jsonl, tracks.jsonl and geometry.json in the snapshot run directory.';
       return;
     }
-    data = result;
+    feed = result;
+    const ready = result.final?.status === 'ready' && result.final.events.length > 0;
+    isFinal ??= ready;
+    find('.event-source').hidden = !result.final && !isFinal;
+    final.textContent = ready ? 'Final' : result.final?.status === 'pending' ? 'Final · Pending' : 'Final · Unavailable';
+    acquisition.setAttribute('aria-pressed', !isFinal);
+    final.setAttribute('aria-pressed', isFinal);
+    data = isFinal ? (ready ? result.final : {events:[]}) : result;
     pick.replaceChildren(...data.events.map(e =>
       new Option((e.example ? '★ ' : '')+'TF '+e.tf+' / Event '+e.event+(e.tracks.length ? ' ●' : ''), key(e))));
     follow();

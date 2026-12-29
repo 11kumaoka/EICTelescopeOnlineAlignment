@@ -15,14 +15,14 @@ profile=sets
 compare=0
 while (( $# )); do
   case "$1" in
-    --check|--first-set|--debug|--no-monitor) args+=("$1"); shift ;;
+    --check|--first-set|--debug|--no-monitor|--compare-tracking) args+=("$1"); shift ;;
     --freeze) profile=direct; args+=("$1"); shift ;;
     --direct) profile=direct; shift ;;
     --compare) compare=1; shift ;;
     --tracks|--set-seconds|--jobs|--iterations|--search-cut|--from-run)
       if (( $# < 2 )); then echo "Missing value for $1" >&2; exit 2; fi
       args+=("$1" "$2"); shift 2 ;;
-    *) echo 'Usage: bash validation/start_run93_recovery.sh [--tracks N] [--set-seconds S] [--jobs N] [--iterations N] [--search-cut X] [--from-run DIR [--first-set]] [--no-monitor] [--check] [--debug] [--direct|--compare|--freeze]' >&2; exit 2 ;;
+    *) echo 'Usage: bash validation/start_run93_recovery.sh [--tracks N] [--set-seconds S] [--jobs N] [--iterations N] [--search-cut X] [--from-run DIR [--first-set]] [--no-monitor] [--check] [--debug] [--compare-tracking] [--direct|--compare|--freeze]' >&2; exit 2 ;;
   esac
 done
 launch=("$python" -Bu -m validation.replay_mosaix_run93)

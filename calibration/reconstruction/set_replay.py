@@ -210,6 +210,7 @@ def _offsets(stream):
 
 
 def _verify_frames(directory, spec, frames):
+    from visualization.mosaix.event_monitor import EXAMPLES, LIMIT
     with (directory / 'children.jsonl').open('rb') as children, (directory / 'tracks.jsonl').open('rb') as tracks:
         child_pos, track_pos = _offsets(children), _offsets(tracks)
         expected = {}
@@ -223,6 +224,14 @@ def _verify_frames(directory, spec, frames):
         if (len(expected) != spec['count'] or sum(expected.values()) != len(child_pos)
                 or child_pos.keys() != track_pos.keys() or len(child_pos) != spec['events']):
             raise ValueError('Incomplete parent or child audit for final replay')
+        # The final journals can be very large and JANA workers can flush out
+        # of order. Keep only offsets, and only use them after ROOT validation.
+        keys = sorted(child_pos)
+        selected = set(keys[-LIMIT:])
+        if child_pos and spec['runNumber'] == 93:
+            selected.update((tf-spec['firstTF'], event) for tf, event in EXAMPLES
+                            if (tf-spec['firstTF'], event) in child_pos)
+        offsets = [(child_pos[key], track_pos[key]) for key in sorted(selected)]
         for frame in frames:
             meta = json.loads(str(frame.get_parameter('MosaixPhysicsEvent')))
             key = tf, event = unsigned(meta['tfID']), unsigned(meta['eventID'])
@@ -238,6 +247,7 @@ def _verify_frames(directory, spec, frames):
             verify_frame(frame, meta, json.loads(children.readline()), json.loads(tracks.readline()))
         if child_pos:
             raise ValueError('Missing final PODIO events')
+        return offsets
 
 
 def _verify_root(directory):
@@ -265,12 +275,13 @@ def _verify_root(directory):
                 or json.loads(str(result.Get('MosaixTrackSet').GetString())) != spec):
             raise ValueError('Incorrect file-level MOSAIX set metadata')
     reader = root_io.Reader(path)
-    _verify_frames(directory, spec, reader.get('events') if spec['events'] else ())
+    offsets = _verify_frames(directory, spec, reader.get('events') if spec['events'] else ())
+    write_json(directory/'display-offsets.json', offsets)
 
 
 def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, first_tf, count,
            iteration, calibration_id='', initial_id='', status='TRIAL', final=False, seed_mm=5.,
-           preferred_mm=1., cut=15., workers=1, build=None, provider=None):
+           preferred_mm=1., cut=15., workers=1, build=None, provider=None, tracking_variant=None):
     """One set, one local snapshot (version 0), no mailbox or live geometry changes.
 
     The caller owns a fresh scratch directory and retains only the verified
@@ -312,12 +323,15 @@ def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, fir
         '-PMosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask=63',
         '-PMosaixMille:versioned=0',
     ]
+    if final and tracking_variant is not None:
+        raise ValueError('Tracking comparisons cannot publish calibrations')
     if final:
         spec = dict(sourceRunID=run_id, runNumber=run_number, trackSetID=set_id, firstTF=first_tf,
                     count=count, initialCalibrationID=initial_id, appliedCalibrationID=calibration_id,
                     geometryHash=geometry_hash(geometry), alignmentIteration=iteration, alignmentStatus=status,
                     sourceWireSHA256=digest(stream), maskSHA256=digest(mask), ckfChi2Cut=cut,
-                    seedRadiusMM=seed_mm, preferredSeedRadiusMM=preferred_mm)
+                    seedRadiusMM=seed_mm, preferredSeedRadiusMM=preferred_mm,
+                    shortSeeds=True, tileRetry=True)
         write_json(directory / 'provenance.json', spec)
         options.extend([f'-PMosaixTimeframeSplitter:set_provenance={directory}/provenance.json',
                         f'-PMosaixTimeframeSplitter:parent_audit={directory}/parents.jsonl'])
@@ -326,7 +340,8 @@ def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, fir
         _rebase(Path(stream), local, first_tf, count)
         reconstruct(build, provider, directory, local, count, cut, workers=workers, extra=options,
                     mxtf=True, run_id=run_id, run_number=run_number, recovery='1',
-                    write_podio=final, child_audit=final)
+                    write_podio=final, child_audit=final or tracking_variant is not None,
+                    enhanced_tracking=True if tracking_variant is None else tracking_variant)
     stats = _statistics(directory, count, run_number,
                         stable_model=model if final and status == 'STABLE' else None)
     if final:

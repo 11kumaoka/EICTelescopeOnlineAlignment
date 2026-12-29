@@ -1,5 +1,6 @@
 """Live child events and Run 93 examples in both global X–Z and X–Y."""
 from functools import lru_cache
+from hashlib import sha256
 from itertools import product
 import json
 import os
@@ -13,7 +14,8 @@ from .tracking_monitor import no_track_stage, residual_um, saved_seeds, seed_sou
 
 LIMIT = 200
 EXAMPLES = {(6371, 0), (8813, 0), (10631, 0), (50320, 0), (51286, 0),
-            (42348, 1), (10339, 0), (7935, 1), (56138, 1)}
+            (42348, 1), (10339, 0), (7935, 1), (56138, 1),
+            (99985, 0), (99906, 0), (99961, 0), (4581, 1), (99805, 0)}
 _TF = re.compile(rb'"tfID"\s*:\s*(?:' + b'|'.join(str(k).encode() for k, _ in EXAMPLES) + rb')\b')
 _LOCK = threading.Lock()
 
@@ -79,6 +81,10 @@ def detector(root, geometry, version):
     else:
         return None
 
+    return tiles, plane_bounds(geometry, tiles)
+
+
+def plane_bounds(geometry, tiles):
     width, height, _ = geometry.tile_size_mm
     corners = [(a * width / 2, b * height / 2, 0) for a, b in product((-1, 1), repeat=2)]
     def project_bounds(layer, axis):
@@ -96,7 +102,18 @@ def detector(root, geometry, version):
     planes = [dict(x=sum(t.translation[0] for t in layer) / TILES,
                    spans=project_bounds(layer, 2), ySpans=project_bounds(layer, 1))
               for layer in tiles]
-    return tiles, planes
+    return planes
+
+
+def identity(child):
+    # Re-splitting a TF can renumber the children. Match by the detector data,
+    # including multiplicity and times, independently of geometry and ordering.
+    raw = sorted(child['rawHits'])
+    rec = sorted((p['cellID'], p['timeNS']) for p in child['recHits']
+                 if 'cellID' in p and 'timeNS' in p)
+    if not raw or len(rec) != len(child['recHits']):
+        return None
+    return sha256(json.dumps([raw, rec], separators=(',', ':')).encode()).hexdigest()
 
 
 def project(child, fitted, geometry, tiles, seeds=None):
@@ -128,6 +145,7 @@ def project(child, fitted, geometry, tiles, seeds=None):
             require(len(excluded) == count)
         require(len(track['positionMM']) == len(track['momentumGeV']) == 3)
         tracks.append(dict(position=track['positionMM'], momentum=track['momentumGeV'],
+                           tileRetry=track.get('tileRetry', False),
                            chi2=track['chi2'], ndf=track['ndf'],
                            clusters=[cluster(i, track) for i in indices],
                            seed=track.get('seed'), direction=track.get('trackingDirection'),
@@ -141,7 +159,8 @@ def project(child, fitted, geometry, tiles, seeds=None):
     count = diagnostics.get('seedCount')
     if count is None and seeds is not None:
         count = seeds.get(child.get('physicsEventNumber'))
-    return dict(run=child['run'], tf=child['tfID'], event=child['eventID'],
+    return dict(run=child['run'], tf=child['tfID'], event=child['eventID'], identity=identity(child),
+                tileRetrySeeds=diagnostics.get('tileRetrySeeds', 0),
                 seedCount=count, ckfCount=len(fitted['tracks']) if 'tracks' in fitted else None,
                 stage=no_track_stage(fitted, count), attempts=diagnostics.get('attempts', []),
                 version=child['alignmentVersion'], raw=raw, clusters=len(rec), tracks=tracks,
@@ -158,7 +177,79 @@ def event_monitor(root):
     require(not directory.is_symlink())
     paths.append(directory if directory.is_dir() else root)
     stamps = tuple((s.st_ino, s.st_size, s.st_mtime_ns) for s in map(lambda p: p.stat(), paths))
-    return _events(root, stamps, seed_source(root))
+    live = _events(root, stamps, seed_source(root))
+    folder = root / 'set_alignment'
+    if not folder.exists() or folder.is_symlink():
+        return live
+    try:
+        path = folder / 'events.json'
+        if not path.exists():
+            progress = read(folder / 'progress.json')
+            return dict(live, final={'status': 'pending' if progress['state']=='RUNNING' else 'unavailable'})
+        stat = path.lstat()
+        final = _final(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns), read(root/'manifest.json')['run_id'])
+        return dict(live, final=match_events(live, final))
+    except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
+        # A bad or stale sidecar must never prevent displaying the acquisition.
+        return dict(live, final={'status': 'unavailable'})
+
+
+@lru_cache(maxsize=2)
+def _final(path, stamp, run_id):
+    data = read(path)
+    require(data['run_id'] == run_id)
+    for event in data['events']:
+        require(str(event['set']) in data['planes'] and event['version']==event['set'])
+    return data
+
+
+def match_events(live, final):
+    def index(events):
+        matches = {}
+        for e in events:
+            if e.get('identity'):
+                key = e['run'], e['tf'], e['identity']
+                matches[key] = e['event'] if key not in matches else None
+        return matches
+    before, after = index(live['events']), index(final['events'])
+    rows = []
+    for event in final['events']:
+        key = event['run'], event['tf'], event.get('identity')
+        original = before.get(key) if after.get(key) is not None else None
+        rows.append(dict(event, acquisitionEvent=original))
+    return dict(final, events=rows, status='ready' if rows else 'pending')
+
+
+def verified_display(directory, geometry, spec):
+    """Use the identical child/track rows just checked against the final PODIO frames."""
+    model = Geometry(geometry, pose='corrected')
+    tiles = [[model.tile_pose(i, t) for t in range(TILES)] for i in range(LAYERS)]
+    rows = []
+    with (directory/'children.jsonl').open('rb') as children, (directory/'tracks.jsonl').open('rb') as tracks:
+        for cpos, tpos in read(directory/'display-offsets.json'):
+            children.seek(cpos)
+            tracks.seek(tpos)
+            child, fit = json.loads(children.readline()), json.loads(tracks.readline())
+            require(all(child[k] == spec[k] for k in ('sourceRunID', 'trackSetID', 'geometryHash',
+                                                       'appliedCalibrationID', 'alignmentStatus')))
+            require((child['tfID'], child['eventID']) == (fit['tfID'], fit['eventID']))
+            require(child['originalTFID'] == spec['firstTF'] + child['tfID'])
+            event = project(dict(child, tfID=child['originalTFID']), fit, model, tiles)
+            event.update(version=spec['trackSetID'], set=spec['trackSetID'],
+                         calibration=spec['appliedCalibrationID'], setStatus=spec['alignmentStatus'])
+            rows.append(event)
+    return dict(run_id=spec['sourceRunID'], cutoff=spec['ckfChi2Cut'], events=rows,
+                planes={str(spec['trackSetID']): plane_bounds(model, tiles)})
+
+
+def merge_display(previous, incoming):
+    """One bounded cache per run, even when later sets finish first."""
+    require(previous['run_id'] == incoming['run_id'] and previous['cutoff'] == incoming['cutoff'])
+    rows = sorted(previous['events'] + incoming['events'], key=lambda e: (e['tf'], e['event']))
+    require(len(rows) == len({(e['tf'], e['event']) for e in rows}))
+    kept = [e for e in rows[:-LIMIT] if e['example']] + rows[-LIMIT:]
+    planes = {**previous['planes'], **incoming['planes']}
+    return dict(incoming, events=kept, planes={str(e['set']): planes[str(e['set'])] for e in kept})
 
 
 @lru_cache(maxsize=2)

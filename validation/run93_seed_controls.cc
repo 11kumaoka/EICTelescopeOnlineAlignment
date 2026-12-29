@@ -2,50 +2,70 @@
 #include "TrackCandidateFinder.h"
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <iostream>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 using Finder = eicrecon::telescope::splitting::TrackCandidateFinder;
 using Event = std::vector<Finder::Hit>;
 
 struct Counts {
-  size_t events = 0, withSeeds = 0, seeds = 0, withSix = 0, six = 0, exact = 0;
-  void add(const std::vector<std::vector<size_t>>& paths, size_t background, bool injected) {
+  size_t events = 0, withSeeds = 0, seeds = 0, withSix = 0, exact = 0;
+  std::array<size_t, 7> lengths{};
+  void add(const std::vector<std::vector<size_t>>& paths, size_t background, size_t injected) {
     ++events;
     withSeeds += !paths.empty();
     seeds += paths.size();
-    bool hasSix = false;
+    const auto previousSix = lengths[6];
     for (const auto& path : paths) {
-      if (path.size() != 6) continue;
-      ++six;
-      hasSix = true;
-      // The last six hit IDs, one on each plane, belong to the injected line.
-      exact += injected && std::all_of(path.begin(), path.end(), [&](size_t id){ return id >= background; });
+      ++lengths.at(path.size());
+      // Injected IDs form the suffix. A path with extra background hits
+      // or only a subset of the injected line is not a complete match.
+      exact += path.size() == injected &&
+               std::all_of(path.begin(), path.end(), [&](size_t id){ return id >= background; });
     }
-    withSix += hasSix;
+    withSix += lengths[6] > previousSix;
   }
 };
 
-void compare(const Event& hits, std::array<Counts, 2>& stats, bool injected = false) {
-  const auto old = Finder::seedPaths(hits, {}, false);
-  const auto recovered = Finder::seedPaths(hits, {}, true);
-  if (old.size() > recovered.size() || !std::equal(old.begin(), old.end(), recovered.begin()) ||
-      !std::all_of(recovered.begin()+old.size(), recovered.end(), [](const auto& path){return path.size()==6;}))
-    throw std::runtime_error("Recovery changed existing seeds or added a short seed");
-  const auto background = hits.size() - (injected ? 6 : 0);
+using Trials = std::array<Counts, 3>;
+void compare(const Event& hits, Trials& stats, Finder::ConfigT cfg, size_t injected = 0) {
+  const auto old = Finder::seedPaths(hits, cfg, false);
+  cfg.shortSeeds = false;
+  const auto recovered = Finder::seedPaths(hits, cfg, true);
+  cfg.shortSeeds = true;
+  const auto extended = Finder::seedPaths(hits, cfg, true);
+  // Existing six-point recovery may insert paths between the preferred
+  // and full radii. New short paths must follow every original seed.
+  for (const auto& path : old)
+    if (std::find(recovered.begin(), recovered.end(), path) == recovered.end())
+      throw std::runtime_error("Legacy recovery lost a baseline seed");
+  if (recovered.size() > extended.size() || !std::equal(recovered.begin(), recovered.end(), extended.begin()))
+    throw std::runtime_error("Short recovery reordered a seed");
+  for (auto it = extended.begin()+recovered.size(); it != extended.end(); ++it)
+    if ((it->size()!=4 && it->size()!=5) || std::find(extended.begin(), it, *it)!=it)
+      throw std::runtime_error("Invalid additional seed");
+  const auto background = hits.size() - injected;
   stats[0].add(old, background, injected);
   stats[1].add(recovered, background, injected);
+  stats[2].add(extended, background, injected);
 }
 
-int main() {
+int main(int argc, char** argv) {
   std::ios::sync_with_stdio(false);
   std::cin.tie(nullptr);
+  Finder::ConfigT cfg;
+  if (argc == 3) {
+    cfg.maxResidual = std::stod(argv[1]);
+    cfg.preferredSeedResidual = std::stod(argv[2]);
+  } else if (argc != 1) return 1;
   size_t n = 0;
   if (!(std::cin >> n) || n < 6) return 1;
   std::vector<Event> measured(n);
   std::vector<size_t> tf(n);
-  std::array<std::array<Counts, 2>, 3> stats{};
+  std::array<Trials, 5> stats{};
   for (size_t i=0; i<n; ++i) {
     size_t count;
     if (!(std::cin >> tf[i] >> count)) return 1;
@@ -54,8 +74,12 @@ int main() {
       if (!(std::cin >> h.layer >> h.x >> h.y >> h.z)) return 1;
       measured[i].push_back(h);
     }
-    compare(measured[i], stats[0]);
+    compare(measured[i], stats[0], cfg);
   }
+  // Keep the mixed background intact and remove only truth points. Cycle
+  // through all 15 two-plane omissions and all six single-plane omissions.
+  std::array<std::vector<unsigned>, 7> masks;
+  for (unsigned m=0; m<64; ++m) masks[std::popcount(m)].push_back(m);
   for (size_t i=0; i<n; ++i) {
     Event mixed;
     std::array<size_t, 6> donors{};
@@ -72,16 +96,23 @@ int main() {
     std::sort(donors.begin(), donors.end());
     if (std::adjacent_find(donors.begin(), donors.end()) != donors.end())
       throw std::runtime_error("Repeated donor TF in control sample");
-    compare(mixed, stats[1]);
-    for (size_t layer=0; layer<6; ++layer) {
-      Finder::Hit h{mixed.size(),layer,0,0,0,0,50000};
-      if (!(std::cin >> h.x >> h.y >> h.z)) return 1;
-      mixed.push_back(h);
+    compare(mixed, stats[1], cfg);
+    std::array<Finder::Hit, 6> line{};
+    for (auto& h : line) if (!(std::cin >> h.x >> h.y >> h.z)) return 1;
+    const auto background = mixed.size();
+    for (size_t count=4; count<=6; ++count) {
+      mixed.resize(background);
+      const auto mask = masks[count][i % masks[count].size()];
+      for (size_t layer=0; layer<6; ++layer) if (mask & (1u<<layer)) {
+        const auto& h = line[layer];
+        mixed.push_back({mixed.size(),layer,h.x,h.y,h.z,0,50000});
+      }
+      compare(mixed, stats[count-2], cfg, count);
     }
-    compare(mixed, stats[2], true);
   }
   for (const auto& sample : stats)
     for (const auto& c : sample)
       std::cout << c.events << ' ' << c.withSeeds << ' ' << c.seeds << ' '
-                << c.withSix << ' ' << c.six << ' ' << c.exact << '\n';
+                << c.withSix << ' ' << c.lengths[6] << ' ' << c.exact << ' '
+                << c.lengths[4] << ' ' << c.lengths[5] << '\n';
 }

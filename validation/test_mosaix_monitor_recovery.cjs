@@ -175,11 +175,12 @@ const textOf = node => [node.textContent, ...node.children.map(textOf)].join(' '
 test('dual event views and zoom keep one event, with predicted and displayed residuals distinct',async()=>{
   const {get,data,select,warnings} = await dashboard();
   const panel = get('events'), first = data['/events.json'].events[0];
-  first.tracks.push({position:[0,0,0],momentum:[1,0,0],seed:1,direction:'backward',
+  first.tileRetrySeeds=1;
+  first.tracks.push({position:[0,0,0],momentum:[1,0,0],seed:1,direction:'backward',tileRetry:true,
     chi2:1,ndf:2,alignment:'accepted',measurementChi2:[1],outlierChi2:[20],
     clusters:[{index:2,layer:0,position:[0,0,0],residualUm:[0,0]}],outlierCount:1,
     outlierClusters:[{index:4,layer:1,position:[1,-.0906,.03],residualUm:[-90.6,30]}]});
-  first.attempts=[{seed:1,direction:'backward',status:'accepted',measurements:1,outliers:1,
+  first.attempts=[{seed:1,direction:'backward',status:'accepted',tileRetry:true,measurements:1,outliers:1,
     nonSourceStates:[{traversal:0,hole:true,insideBounds:false,surfaceId:'9987'}],
     states:[{traversal:1,insideBounds:true,predictedLocalMM:[1,2],innovationCovarianceMM2:[[.0004,0],[0,.0001]],measurement:4,cluster:4,outlier:true,chi2:20,residualMM:[.078,.05],sigmaMM:[.02,.01]}]}];
   first.clusters=2;
@@ -190,6 +191,8 @@ test('dual event views and zoom keep one event, with predicted and displayed res
   assert.equal(warnings('events'),'');
   const part = k=>panel.children[0].querySelector(k);
   assert.match(textOf(part('.event-details')),/Alignment · Accepted/);
+  assert.match(textOf(part('.event-info')),/Tile retry · 1 seed/);
+  assert.equal(textOf(part('.event-details')).match(/Tile retry/g).length,2);
   assert.match(textOf(part('.event-details')),/Δ\(78.0, 50.0\) σ\(20.0, 10.0\)/);
   assert.match(textOf(part('.event-details')),/Hole · Outside tile.*Inside tile/);
   assert.match(textOf(part('.event-details')),/-90.6/);
@@ -206,6 +209,88 @@ test('dual event views and zoom keep one event, with predicted and displayed res
   assert.equal(part('.event-zoom').hidden,true);
   assert.match(textOf(part('.event-details')),/Too few measurements/);
   assert.match(textOf(part('.event-info')),/Seeds 2 → CKF tracks 0/);
+  assert.doesNotMatch(textOf(part('.event-info')),/Tile retry/);
+});
+
+function finalEvents(source) {
+  const planes = source.planes[0].map(p=>({...p, x:p.x+10}));
+  return {status:'ready', planes:{6:planes}, events:source.events.map((e,i)=>({
+    ...e, version:6, set:6, setStatus:'INCOMPLETE', calibration:'applied-from-set-5',
+    event:i, acquisitionEvent:e.event, tracks:i ? [] : [{
+      position:[10,0,0], momentum:[1,0,0], chi2:1, ndf:2,
+      clusters:[{index:0, layer:0, position:[10,0,0], residualUm:[1,2]}]
+    }]
+  }))};
+}
+
+test('saved display opens Final with its own geometry, verified acquisition ID and applied calibration',async()=>{
+  const {get,data,select,warnings}=await dashboard(true,true);
+  const source=data['/events.json'];
+  source.final=finalEvents(source);
+  await select('events');
+  assert.equal(warnings('events'),'');
+  const part = k=>get('events').children[0].querySelector(k);
+  assert.equal(part('#event-final').attrs['aria-pressed'],true);
+  assert.equal(part('select').value,'93/1/0');
+  assert.match(textOf(part('.event-info')),/Final · Set #6 · INCOMPLETE.*Matched to acquisition Event 1.*applied-from-set-5/);
+  assert.match(textOf(part('#event-z')),/10\.00 mm/);
+  assert.match(part('strong').textContent,/1 track /);
+  part('#event-xy').onclick();
+  part('#event-acquisition').onclick();
+  assert.equal(part('select').value,'93/1/1');
+  assert.match(textOf(part('.event-info')),/Acquisition · Geometry v0/);
+  assert.doesNotMatch(textOf(part('#event-y')),/10\.00 mm/);
+  assert.match(part('strong').textContent,/0 tracks /);
+  part('#event-final').onclick();
+  assert.equal(part('select').value,'93/1/0');
+  assert.equal(part('#event-z').attrs.style,'display:none');
+  assert.match(textOf(part('#event-y')),/10\.00 mm/);
+  assert.equal(part('#event-xy').attrs['aria-pressed'],true);
+});
+
+test('live event waits for its matched final, allows browsing older sets and rejects an unverified ID',async()=>{
+  const {get,data,select,warnings}=await dashboard(false,true);
+  const source=data['/events.json'];
+  source.final={status:'pending'};
+  await select('events');
+  const part = k=>get('events').children[0].querySelector(k);
+  assert.equal(part('#event-acquisition').attrs['aria-pressed'],true);
+  part('#event-final').onclick();
+  assert.match(part('.event-empty').textContent,/Waiting for final reconstruction for TF 1 \/ Event 2/);
+  assert.equal(part('.event-report').hidden,true);
+  assert.equal(part('#event-last').disabled,true);
+  source.final=finalEvents(source);
+  source.final.events.forEach(e=>e.tf=0);
+  await select('events');
+  assert.equal(part('select').selectedIndex,-1);
+  assert.equal(part('#event-last').disabled,false);
+  assert.match(part('.event-empty').textContent,/Waiting for final reconstruction/);
+  source.final=finalEvents(source);
+  await select('events');
+  assert.equal(part('select').value,'93/1/1');
+  assert.equal(part('.event-report').hidden,false);
+  part('#event-acquisition').onclick();
+  assert.equal(part('select').value,'93/1/2');
+  // A reused event ID on its own must never select an unrelated event.
+  Object.assign(source.final.events[1],{event:2,acquisitionEvent:null});
+  await select('events');
+  part('#event-final').onclick();
+  assert.equal(part('select').selectedIndex,-1);
+  assert.match(part('.event-empty').textContent,/No verified final match/);
+  assert.equal(part('.event-report').hidden,true);
+  part('#event-last').onclick();
+  assert.equal(part('select').value,'93/1/2');
+  assert.equal(part('.event-report').hidden,false);
+  part('#event-acquisition').onclick();
+  assert.match(part('.event-empty').textContent,/No verified acquisition match/);
+  part('#event-track').onclick();
+  source.final={status:'unavailable'};
+  await select('events');
+  part('#event-final').onclick();
+  assert.match(part('.event-empty').textContent,/Final reconstruction unavailable/);
+  part('#event-acquisition').onclick();
+  assert.equal(part('.event-report').hidden,false);
+  assert.equal(warnings('events'),'');
 });
 
 test('tracks diagnostics separate versions, point types, stages and preserve filters',async()=>{

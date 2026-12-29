@@ -236,6 +236,11 @@ class SetReplayTest(unittest.TestCase):
         self.assertIn('-Ptelescope_zmq_source:alignment_first_sequence=2', command)
         self.assertFalse(any('podio' in arg or 'mailbox' in arg for arg in command))
 
+    def test_variant_does_not_leak_into_final_replay(self):
+        with self.assertRaisesRegex(ValueError, 'cannot publish'):
+            sr.replay(self.root/'unsafe', self.source, self.config, self.mask, **self.kwargs,
+                      final=True, calibration_id='cal-7', tracking_variant=False)
+
     def test_readback_checks_every_parent_including_empty(self):
         rows = self._journals(self.root)
         spec = dict(firstTF=41, count=2, runNumber=93, sourceRunID='run-93-test', events=2,
@@ -255,7 +260,12 @@ class SetReplayTest(unittest.TestCase):
 
         frames = [Frame(eventID=i) for i in range(2)]
         with patch.object(sr, 'verify_frame') as check:
-            sr._verify_frames(self.root, spec, frames)
+            offsets = sr._verify_frames(self.root, spec, frames)
+            self.assertEqual(len(offsets), 2)
+            with (self.root/'children.jsonl').open('rb') as journal:
+                for i, (pos, _) in enumerate(offsets):
+                    journal.seek(pos)
+                    self.assertEqual(json.loads(journal.readline())['eventID'], i)
             self.assertEqual([item.args[2]['eventID'] for item in check.call_args_list], [0, 1])
             for bad in (frames[:1], frames * 2):
                 with self.assertRaises(ValueError):

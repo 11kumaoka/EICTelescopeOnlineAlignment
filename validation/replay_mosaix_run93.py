@@ -252,6 +252,8 @@ def inside(folder):
     search = profile!="standard"
     mode = PROFILES[profile]
     os.environ.pop("MOSAIX_RECOVERY_TRACKING",None)
+    if sets:
+        os.environ.update(MOSAIX_SHORT_SEEDS="1", MOSAIX_TILE_RETRY="1")
     if not (sets and "archive" in sets):
         ORIGINAL = source()
         check([s["plane"] for s in load_sources(folder/"planes.json")] == ORDER, "Wrong wiring")
@@ -284,14 +286,21 @@ def inside(folder):
            env=dict(os.environ, MOSAIX_PEDE_TEST_OUTPUT=str((folder/"pede-preflight").resolve())),
            check=True)
     if sets:
+        for library, switch in (("MosaixSplitting", b"MOSAIX_SHORT_SEEDS"),
+                                ("MosaixTracking", b"MOSAIX_TILE_RETRY")):
+            check(switch in Path(f"build/step1/{library}.so").read_bytes(), f"Rebuild {library} for Run 93")
         check(b"cholesky_mm" in Path("build/step1/MosaixMille.so").read_bytes(),
               "Rebuild MosaixMille with the measurement factors for set validation")
         sp.run(PYTHON + ["-m","unittest","validation.test_mosaix_set_fit",
-                         "validation.test_mosaix_set_replay","validation.test_mosaix_set_runner"],
+                         "validation.test_mosaix_set_replay","validation.test_mosaix_set_runner",
+                         "validation.test_mosaix_events", "validation.test_run93_tracking"],
                check=True)
         if "archive" in sets:
             os.environ["MOSAIX_RECOVERY_TRACKING"] = mode
             sp.run(run93_sets.command(sets, sets["archive"], folder), check=True)
+            if sets.get("compare_tracking"):
+                from validation.run93_tracking import compare
+                compare(Path(sets["archive"]), folder, folder/"tracking-comparison.json")
             return
     if search:
         from validation.run93_navigation import probe, compare
@@ -392,6 +401,9 @@ def inside(folder):
                                excluded_trigger_ids=removed, acquisition_resolved=report["tracks"])
                 save(folder/"summary.json", summary)
                 print("Verified", summary, flush=True)
+                if sets.get("compare_tracking"):
+                    from validation.run93_tracking import compare
+                    compare(run, run, folder/"tracking-comparison.json")
                 return
             events = event_monitor(run)
             fits = run_data(run)
@@ -551,7 +563,7 @@ def host(args):
     os.chdir(args.repo.resolve())
     sys.path.insert(0,str(Path.cwd()))
     from validation import run93_sets
-    if (args.from_run or args.first_set or args.debug) and not args.iterative:
+    if (args.from_run or args.first_set or args.debug or args.compare_tracking) and not args.iterative:
         raise ValueError("Use --iterative for set replay options")
     sets = run93_sets.configure(args) if args.iterative else None
     frozen = bool(sets) or args.freeze
@@ -659,6 +671,8 @@ if __name__=="__main__":
     parser.add_argument("--compare-with",type=Path,help="Run with the same event keys for track-level comparisons")
     parser.add_argument("--coarse-from",type=Path,help="Verified constant-v0 source run folder")
     parser.add_argument("--iterative",action="store_true")
+    parser.add_argument("--compare-tracking", action="store_true",
+                        help="Replay old and new tracking on identical set geometries and mixed TF controls")
     parser.add_argument("--from-run",type=Path,help="Existing capture under this checkout, read-only")
     parser.add_argument("--first-set",action="store_true")
     parser.add_argument("--jobs",type=int,default=2)

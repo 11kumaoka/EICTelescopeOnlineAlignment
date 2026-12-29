@@ -118,11 +118,16 @@ public:
       const double start = hit.getTime();
       points.push_back({i, paths.layers[i], p.x, p.y, p.z, start, start + hit.getTimeError()});
     }
+    auto search = *paths.seedSearch;
     bool recover = false;
 #ifdef MOSAIX_RUN93_FULL_SEARCH
-    recover = paths.activeLayerMask==0x3f && MosaixRecovery::configured().extraSeeds;
+    if (paths.activeLayerMask==0x3f) {
+      const auto recovery = MosaixRecovery::configured();
+      recover = recovery.extraSeeds;
+      search.shortSeeds = recovery.shortSeeds;
+    }
 #endif
-    for (const auto& path : TrackCandidateFinder::seedPaths(points, *paths.seedSearch, recover))
+    for (const auto& path : TrackCandidateFinder::seedPaths(points, search, recover))
       emit(path);
   }
 };

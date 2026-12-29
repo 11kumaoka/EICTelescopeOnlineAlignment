@@ -250,20 +250,28 @@ TrackCandidateFinder::PhysicsEventMap TrackCandidateFinder::find(const std::vect
 std::vector<std::vector<size_t>> TrackCandidateFinder::seedPaths(
     const std::vector<Hit>& hits, const ConfigT& cfg, bool recover) {
   std::vector<std::vector<size_t>> seeds;
+  std::vector<std::vector<size_t>> deferred;
   std::set<std::vector<size_t>> seen;
+  const size_t minAlternative = cfg.shortSeeds ? 4 : 6;
   auto collect = [&](const ConfigT& pass, bool secondChoice) {
     // Deduplicate independently in each search. Replacing the original
     // search would lose good paths during the shared-core suppression.
     for (const auto& candidate : findCandidates(hits, pass, true, secondChoice)) {
       for (const auto* path : {&candidate.forwardHitIds, &candidate.backwardHitIds}) {
-        if (secondChoice && path->size()!=6) continue;
+        if (secondChoice && path->size()<minAlternative) continue;
+        // A short alternative at the preferred radius can be an original
+        // seed at full radius. Let all original paths claim their IDs first.
+        if (secondChoice && path->size()<6) {
+          deferred.push_back(*path);
+          continue;
+        }
         if (seen.insert(*path).second) seeds.push_back(*path);
       }
     }
   };
   auto searchRadius = [&](const ConfigT& pass) {
     collect(pass, false);
-    if (recover && pass.nLayers==6 && hits.size()>=6) collect(pass, true);
+    if (recover && pass.nLayers==6 && hits.size()>=minAlternative) collect(pass, true);
   };
   if (cfg.preferredSeedResidual != 0.) {
     if (!(cfg.preferredSeedResidual > 0. && cfg.preferredSeedResidual < cfg.maxResidual))
@@ -273,6 +281,8 @@ std::vector<std::vector<size_t>> TrackCandidateFinder::seedPaths(
     searchRadius(preferred);
   }
   searchRadius(cfg);
+  for (auto& path : deferred)
+    if (seen.insert(path).second) seeds.push_back(std::move(path));
   return seeds;
 }
 

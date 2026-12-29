@@ -26,6 +26,8 @@ def configure(args):
         raise ValueError("Invalid set limits or CKF search cut")
     cfg = dict(tracks=args.tracks, seconds=args.set_seconds, iterations=args.iterations,
                jobs=args.jobs, debug=args.debug, search_cut=args.search_cut)
+    if getattr(args, 'compare_tracking', False):
+        cfg['compare_tracking'] = True
     if args.from_run:
         source = args.from_run.resolve().relative_to(Path.cwd())
         manifest = read(source/"manifest.json")

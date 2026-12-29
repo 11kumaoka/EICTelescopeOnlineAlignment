@@ -2,9 +2,12 @@
 
 Run from the repository root with python3 -m validation.run93_seed_controls RUN.
 Shift the donor child independently for each detector layer. Inject one line
-per mixed event with exactly one pixel-center hit per active plane. This is a
-conditional association test. It excludes time splitting, masking, merging,
-inefficiency, scattering, CKF and ambiguity resolution.
+per mixed event on six planes, then repeat with one or two truth hits omitted.
+The mixed background is identical in all trials. Only an exact hit set counts
+as a truth match. Mixed seeds measure accidental combinations at the seed stage.
+This excludes time splitting, masking, merging, scattering, CKF and ambiguity
+resolution. For Run 93 wide searches use --preferred-residual-mm 3
+--max-residual-mm 5.
 """
 import argparse
 import json
@@ -86,7 +89,9 @@ def compiler():
     return ['c++']
 
 
-def evaluate(run, seed=93):
+def evaluate(run, seed=93, *, max_residual_mm=1., preferred_residual_mm=0.):
+    if not (0 <= preferred_residual_mm < max_residual_mm < float('inf')):
+        raise ValueError('Expected 0 <= preferred radius < maximum radius in mm')
     with TemporaryDirectory() as tmp:
         exe, data = Path(tmp)/'controls', Path(tmp)/'input'
         subprocess.run([*compiler(), '-std=c++20', '-O2', '-I', SPLIT,
@@ -94,18 +99,27 @@ def evaluate(run, seed=93):
         with data.open('w') as stream:
             prepare(run, stream, seed)
         with data.open() as stream:
-            result = subprocess.check_output([exe], stdin=stream, text=True)
+            result = subprocess.check_output([exe, str(max_residual_mm), str(preferred_residual_mm)],
+                                             stdin=stream, text=True)
     rows = iter(result.splitlines())
     report = dict(run_id=run.name, seed=seed, stage='spatial_seed_only',
-                  donor_shift='floor(layer * children / 6)', truth_endpoint_yz_mm=[-7, 7])
-    for sample in ('measured', 'mixed', 'injected'):
+                  max_residual_mm=max_residual_mm, preferred_residual_mm=preferred_residual_mm,
+                  donor_shift='floor(layer * children / 6)', truth_endpoint_yz_mm=[-7, 7],
+                  modes=dict(baseline='first choice', recovery='six-point alternatives',
+                             extended='four- to six-point alternatives'))
+    for sample, injected in [('measured', 0), ('mixed', 0), ('injected_four', 4),
+                             ('injected_five', 5), ('injected', 6)]:
         report[sample] = {}
-        for mode in ('baseline', 'recovery'):
-            events, seeded, paths, complete, six, exact = map(int, next(rows).split())
+        for mode in report['modes']:
+            events, seeded, paths, complete, six, exact, four, five = map(int, next(rows).split())
             item = dict(events=events, events_with_seed=seeded, seeds=paths,
-                        events_with_six=complete, six_point_seeds=six)
-            if sample == 'injected':
-                item.update(exact_truth_seeds=exact, exact_fraction=exact/events, other_six=six-exact)
+                        events_with_six=complete, six_point_seeds=six,
+                        four_point_seeds=four, five_point_seeds=five)
+            if injected:
+                item.update(injected_layers=injected, exact_truth_seeds=exact,
+                            exact_fraction=exact/events, other_same_length=(four, five, six)[injected-4]-exact)
+                if injected == 6:
+                    item['other_six'] = six - exact
             report[sample][mode] = item
     return report
 
@@ -114,5 +128,8 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('run', type=Path)
     parser.add_argument('--seed', type=int, default=93)
+    parser.add_argument('--max-residual-mm', type=float, default=1.)
+    parser.add_argument('--preferred-residual-mm', type=float, default=0.)
     args = parser.parse_args()
-    print(json.dumps(evaluate(args.run, args.seed), indent=2, allow_nan=False))
+    print(json.dumps(evaluate(args.run, args.seed, max_residual_mm=args.max_residual_mm,
+                              preferred_residual_mm=args.preferred_residual_mm), indent=2, allow_nan=False))

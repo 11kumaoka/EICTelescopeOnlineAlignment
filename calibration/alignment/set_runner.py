@@ -14,6 +14,7 @@ from calibration.reconstruction import set_replay
 from calibration.reconstruction.set_residuals import valid_residuals
 from geometry.mosaix import Geometry
 from research_common import REPO, digest
+from visualization.mosaix.event_monitor import merge_display, verified_display
 
 MIN_SEARCH_CUT = 15.
 DEFAULT_SEARCH_CUT = 10000.
@@ -92,6 +93,7 @@ class Coordinator:
         self.lock = threading.RLock()
         self.v0 = "v0-"+set_replay.geometry_hash(self.start)
         self.latest = (-1, self.v0, self.start)
+        self.display = dict(run_id=self.rid, cutoff=search_cut, events=[], planes={})
         self.progress = dict(schema="mosaix-set-alignment-v1", run_id=self.rid, run_number=self.number,
                              state="RUNNING", track_limit=tracks, chi2_diagnostic_only=True,
                              sets=[], peak_scratch_bytes=0)
@@ -186,6 +188,9 @@ class Coordinator:
                                       status=status, final=True)
             if selected is not None:
                 _compare(selected, stats)
+            display = None
+            if (final/'display-offsets.json').is_file():
+                display = verified_display(final, geometry, read(final/'set.json'))
             root = final/"reconstructed.root"
             if not root.stat().st_size or digest(stream) != row["wire_sha256"]:
                 raise ValueError("Missing ROOT output or changed input")
@@ -215,6 +220,9 @@ class Coordinator:
                 if status == "STABLE" and row["last_tf"] > self.latest[0]:
                     self.latest = (row["last_tf"], cid, geometry)
                 self.report(row, **record)
+                if display is not None:
+                    self.display = merge_display(self.display, display)
+                    _write(self.root/'events.json', self.display)
             print(name, status, reason, flush=True)
         except Exception as error:
             if not self.debug and temp.is_dir():

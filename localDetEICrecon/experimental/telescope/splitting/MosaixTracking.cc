@@ -45,6 +45,7 @@ class MosaixTrackAudit final : public JEventProcessor {
     const Acts::ProxyAccessorBase<unsigned int, true> seedNumber("seed");
 #ifdef MOSAIX_RUN93_FULL_SEARCH
     const Acts::ProxyAccessorBase<unsigned int, true> backwardFlag("mosaixBackward");
+    const Acts::ProxyAccessorBase<unsigned int, true> tileRetryFlag("mosaixTileRetry");
 #endif
     for (const auto track : container) {
       auto indices = nlohmann::json::array();
@@ -103,6 +104,7 @@ class MosaixTrackAudit final : public JEventProcessor {
                          {"states", std::move(residuals)}});
 #ifdef MOSAIX_RUN93_FULL_SEARCH
       records.back()["trackingDirection"] = backwardFlag(track) ? "backward" : "forward";
+      if (tileRetryFlag(track)) records.back()["tileRetry"] = true;
 #endif
     }
     return records;
@@ -188,9 +190,11 @@ public:
                             {"outliers",a.outliers},{"states",std::move(states)},
                             {"nonSourceStates",std::move(nonSourceStates)}};
       if (!a.error.empty()) branch["error"] = a.error;
+      if (a.tileRetry) branch["tileRetry"] = true;
       attempts.push_back(std::move(branch));
     }
     record["trackingDiagnostics"] = {{"seedCount",diagnostics->seedCount},
+                                      {"tileRetrySeeds",diagnostics->tileRetrySeeds},
                                       {"attempts",std::move(attempts)}};
 #endif
     for (const auto& failure : decisions->derivativeFailures) {

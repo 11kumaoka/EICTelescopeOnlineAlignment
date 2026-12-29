@@ -1,5 +1,6 @@
 #pragma once
 
+#include "MosaixTileRetry.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -30,6 +31,11 @@ class MosaixPassMatches {
   std::map<Ids, std::size_t> bestSize;
 
 public:
+  bool covers(const MosaixTileRetry& retry) const {
+    return std::any_of(usedSets.begin(), usedSets.end(),
+                       [&](const Ids& ids) { return retry.coveredBy(ids); });
+  }
+
   bool duplicate(Ids used, Ids excluded, bool backward) {
     std::sort(used.begin(),used.end());
     if (backward && usedSets.count(used)) return true;
@@ -75,9 +81,11 @@ struct MosaixCkfDiagnostics {
     std::string error;
     // Only states retained on this terminal branch. Not a navigator trace.
     std::vector<NonSourceState> nonSourceStates{};
+    bool tileRetry = false;
   };
   bool capture = false;
   std::size_t seedCount = 0;
+  std::size_t tileRetrySeeds = 0;
   std::vector<Attempt> attempts;
 };
 

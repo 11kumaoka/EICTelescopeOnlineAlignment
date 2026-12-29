@@ -25,12 +25,15 @@ def podio_options(directory):
 def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=(), live=None,
                 source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False, mxtf=False,
                 stage_timer=False, child_audit=False, run_number=42, run_id='closure',
-                write_podio=True, recovery=None):
+                write_podio=True, recovery=None, enhanced_tracking=None):
     ready = directory/'ready.json'
     env = environment(build)
     env['LD_PRELOAD'] = str(provider)
     if recovery is not None:
         env['MOSAIX_RECOVERY_TRACKING'] = recovery
+    if enhanced_tracking is not None:
+        mode = '1' if enhanced_tracking else '0'
+        env.update(MOSAIX_SHORT_SEEDS=mode, MOSAIX_TILE_RETRY=mode)
     with TemporaryDirectory() as tmp, (directory/'eicrecon.log').open('x') as log:
         endpoint = f'ipc://{tmp}/closure'
         # Schedule the boundary after EOS so all events have the immutable v0 geometry.

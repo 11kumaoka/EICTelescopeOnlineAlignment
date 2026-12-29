@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <tuple>
@@ -191,6 +192,43 @@ void inspectBranch(const ActsExamples::TrackContainer::TrackProxy& track,
   traversalOrder(attempt.nonSourceStates);
 }
 
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+// Evaluate the actual aligned surfaces in the event context. One measurement
+// is produced per rec hit, in rec-hit order. Verify the PODIO relations before
+// using their indices, even though missing relations cannot qualify for retry.
+std::optional<eicrecon::telescope::MosaixTileRetry> edgeSeed(
+    std::size_t index, const edm4eic::TrackSeed& seed,
+    const ActsExamples::TrackParameters& initial, const edm4eic::Measurement2DCollection& measurements,
+    const Acts::TrackingGeometry& geometry, const Acts::GeometryContext& gctx) {
+  using eicrecon::telescope::MosaixTileRetry;
+  if (seed.getHits().size() != 4 && seed.getHits().size() != 5) return std::nullopt;
+  const auto start = initial.position(gctx);
+  const auto direction = initial.direction();
+  const auto edge = Acts::BoundaryTolerance::AbsoluteEuclidean(MosaixTileRetry::edgeMM);
+  MosaixTileRetry retry;
+  retry.seed = index;
+  for (const auto hit : seed.getHits()) {
+    const auto id = hit.getObjectID();
+    if (id.index < 0 || static_cast<std::size_t>(id.index) >= measurements.size())
+      return std::nullopt;
+    const auto m = measurements.at(id.index);
+    if (m.getHits().size() != 1 || m.getHits()[0].getObjectID() != id) return std::nullopt;
+    const auto* surface = geometry.findSurface(Acts::GeometryIdentifier{m.getSurface()});
+    if (!surface || !surface->geometryId().sensitive() ||
+        !surface->insideBounds(Acts::Vector2(m.getLoc().a, m.getLoc().b),
+                               Acts::BoundaryTolerance::None())) return std::nullopt;
+    const auto crosses = [&](const Acts::BoundaryTolerance& bounds) {
+      const auto hit = surface->intersect(gctx, start, direction, bounds).closest();
+      return hit.isValid() && hit.pathLength() > 0.;
+    };
+    const bool inside = crosses(Acts::BoundaryTolerance::None());
+    if (!retry.add(id.index, m.getSurface(), inside, inside || crosses(edge))) return std::nullopt;
+  }
+  if (!retry.eligible()) return std::nullopt;
+  return retry;
+}
+#endif
+
 } // anonymous namespace
 
 namespace eicrecon::telescope {
@@ -201,6 +239,10 @@ using namespace Acts::UnitLiterals;
 std::shared_ptr<::eicrecon::CKFTracking::CKFTrackingFunction> makeMosaixAllSurfaces(
     std::shared_ptr<const Acts::TrackingGeometry>,
     std::shared_ptr<const Acts::MagneticFieldProvider>, const Acts::Logger&);
+std::shared_ptr<::eicrecon::CKFTracking::CKFTrackingFunction> makeMosaixTileRetry(
+    std::shared_ptr<const Acts::TrackingGeometry>,
+    std::shared_ptr<const Acts::MagneticFieldProvider>, const Acts::Logger&,
+    const MosaixTileRetry&);
 #endif
 
 void CKFTracking::init() {
@@ -253,7 +295,9 @@ void CKFTracking::process(const Input& input, const Output& output,
   ActsExamples::TrackParametersContainer acts_init_trk_params;
   ActsExamples::TrackParametersContainer backwardSeeds;
 #ifdef MOSAIX_RUN93_FULL_SEARCH
-  const bool tryBackward = audit && MosaixRecovery::configured().backward;
+  const auto recovery = MosaixRecovery::configured();
+  const bool tryBackward = audit && recovery.backward;
+  const bool tryTiles = tryBackward && recovery.extraSeeds && MosaixTileRetry::configured();
 #endif
   for (const auto& track_seed : *init_trk_seeds) {
 
@@ -383,33 +427,38 @@ void CKFTracking::process(const Input& input, const Output& output,
   acts_tracks.addColumn<unsigned int>("mosaixBackward");
   acts_tracks_temp.addColumn<unsigned int>("mosaixBackward");
   Acts::ProxyAccessor<unsigned int> backwardFlag("mosaixBackward");
+  acts_tracks.addColumn<unsigned int>("mosaixTileRetry");
+  acts_tracks_temp.addColumn<unsigned int>("mosaixTileRetry");
+  Acts::ProxyAccessor<unsigned int> tileRetryFlag("mosaixTileRetry");
 #endif
 
   // Run the original seed order to completion before appending reverse
   // branches. Preserve every baseline candidate and its seed index.
   MosaixPassMatches matches;
-  auto runPass = [&](const ActsExamples::TrackParametersContainer& starts, bool backward) {
+  auto runPass = [&](const ActsExamples::TrackParametersContainer& starts, bool backward,
+                     const CKFTrackingFunction& finder, const MosaixTileRetry* retry = nullptr) {
     options.propagatorPlainOptions.direction = backward ? Acts::Direction::Backward()
                                                        : Acts::Direction::Forward();
-    for (std::size_t iseed = 0; iseed < starts.size(); ++iseed) {
+    const auto stop = retry ? retry->seed + 1 : starts.size();
+    for (std::size_t iseed = retry ? retry->seed : 0; iseed < stop; ++iseed) {
+      auto record = [&](const char* status, std::string error = {}) -> MosaixCkfDiagnostics::Attempt* {
+        if (!capture) return nullptr;
+        audit->attempts.push_back({iseed, backward, status, 0, 0, {}, std::move(error)});
+        audit->attempts.back().tileRetry = retry != nullptr;
+        return &audit->attempts.back();
+      };
       acts_tracks_temp.clear();
-      auto result = (*m_trackFinderFunc)(starts.at(iseed), options, acts_tracks_temp);
+      auto result = finder(starts.at(iseed), options, acts_tracks_temp);
       if (!result.ok()) {
         debug("Track finding failed for seed {} with error {}", iseed, result.error().message());
-        if (capture) audit->attempts.push_back(
-            {iseed, backward, "finderError", 0, 0, {}, result.error().message()});
+        if (capture) record("finderError", result.error().message());
         continue;
       }
-      if (capture && result.value().empty())
-        audit->attempts.push_back({iseed, backward, "noCandidate", 0, 0, {}, {}});
+      if (result.value().empty()) record("noCandidate");
 
       for (auto& track : result.value()) {
-        MosaixCkfDiagnostics::Attempt* branch = nullptr;
-        if (capture) {
-          audit->attempts.push_back({iseed, backward, "accepted", 0, 0, {}, {}});
-          branch = &audit->attempts.back();
-          inspectBranch(track, *branch);
-        }
+        auto* branch = record("accepted");
+        if (branch) inspectBranch(track, *branch);
         auto lastMeasurement = Acts::findLastMeasurementState(track);
         if (!lastMeasurement.ok()) {
           if (branch) branch->status = "noMeasurement";
@@ -456,7 +505,11 @@ void CKFTracking::process(const Input& input, const Output& output,
           }
           if (ids.size()!=track.nMeasurements() || excluded.size()!=track.nOutliers())
             throw std::runtime_error("Inconsistent MOSAIX measurements in bidirectional fit");
-          if (matches.duplicate(std::move(ids), std::move(excluded), backward)) {
+          if (retry && !retry->coveredBy(ids)) {
+            if (branch) branch->status = "missingSeedHit";
+            continue;
+          }
+          if (matches.duplicate(std::move(ids), std::move(excluded), backward || retry)) {
             if (branch) branch->status = "duplicate";
             continue;
           }
@@ -464,14 +517,31 @@ void CKFTracking::process(const Input& input, const Output& output,
         seedNumber(track) = iseed;
 #ifdef MOSAIX_RUN93_FULL_SEARCH
         backwardFlag(track) = backward ? 1u : 0u;
+        tileRetryFlag(track) = retry ? 1u : 0u;
 #endif
         auto acts_tracks_proxy = acts_tracks.makeTrack();
         acts_tracks_proxy.copyFrom(track);
       }
     }
   };
-  runPass(acts_init_trk_params, false);
-  if (!backwardSeeds.empty()) runPass(backwardSeeds, true);
+  runPass(acts_init_trk_params, false, *m_trackFinderFunc);
+  if (!backwardSeeds.empty()) runPass(backwardSeeds, true, *m_trackFinderFunc);
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+  // Only retry missing 4/5-hit paths after both original passes. Keep the
+  // original seed, cuts, covariance, field, reference and ambiguity resolution.
+  if (tryTiles) {
+    const auto geometry = m_geoSvc->trackingGeometry();
+    for (std::size_t i = 0; i < acts_init_trk_params.size(); ++i) {
+      auto retry = edgeSeed(i, init_trk_seeds->at(i), acts_init_trk_params.at(i),
+                            *meas2Ds, *geometry, gctx);
+      if (!retry || matches.covers(*retry)) continue;
+      ++audit->tileRetrySeeds;
+      const auto finder = makeMosaixTileRetry(geometry, m_BField, acts_logger(), *retry);
+      runPass(acts_init_trk_params, false, *finder, &*retry);
+      if (!matches.covers(*retry)) runPass(backwardSeeds, true, *finder, &*retry);
+    }
+  }
+#endif
 
   // Allocate new const containers and assign pointers to outputs
   *output_track_states = new Acts::ConstVectorMultiTrajectory(std::move(*trackStateContainer));

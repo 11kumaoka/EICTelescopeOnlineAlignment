@@ -8,7 +8,10 @@ main:has([data-view=events]) :is(#summary,#timestamp,#notice,footer) {display:no
 .event-bar button:hover {background:#ddf7f5}
 .event-bar [aria-pressed=true] {background:#086d6b;color:white}
 .event-bar button:disabled {cursor:default;opacity:.45}
-.event-projection {display:flex;gap:4px}
+.event-projection,.event-source:not([hidden]) {display:flex;gap:4px}
+.event-source {padding-right:12px;border-right:1px solid var(--border)}
+.event-empty {padding:20px;color:var(--muted)}
+.event-info code {font-size:12px;overflow-wrap:anywhere;color:#405872}
 .event-projection button {min-width:56px}
 .event-bar strong,.event-key b {margin-left:auto}
 .event-key {gap:24px;padding-bottom:0}

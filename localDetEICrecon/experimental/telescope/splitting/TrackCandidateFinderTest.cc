@@ -144,9 +144,17 @@ int main() {
     check(Recovery::parse("1").extraSeeds && Recovery::parse("1").backward, "full recovery");
     check(Recovery::parse("seeds").extraSeeds && !Recovery::parse("seeds").backward, "seed trial");
     check(!Recovery::parse("backward").extraSeeds && Recovery::parse("backward").backward, "reverse trial");
+    check(Recovery::parse("1").shortSeeds && Recovery::parse("seeds").shortSeeds &&
+          !Recovery::parse("0").shortSeeds && !Recovery::parse("backward").shortSeeds,
+          "short alternatives require seed recovery");
+    const auto legacy = Recovery::parse("1", "0");
+    check(legacy.backward && legacy.extraSeeds && !legacy.shortSeeds, "six-point comparison");
     bool invalid = false;
     try { Recovery::parse("yes"); } catch (const std::invalid_argument&) { invalid = true; }
     check(invalid, "reject unknown trial");
+    invalid = false;
+    try { Recovery::parse("1", "yes"); } catch (const std::invalid_argument&) { invalid = true; }
+    check(invalid, "reject invalid short-seed setting");
     pass("Run 93 ablation controls");
   }
   {
@@ -166,14 +174,16 @@ int main() {
     add(5,9.632,-5.650,4); add(5,10.544,-.554,6); add(5,10.225,-.221,6);
     const std::vector<size_t> expected{5,10,13,14,17,20};
     check(Finder::seedPaths(points,cfg,false).empty(), "Run 93 baseline");
-    auto paths = Finder::seedPaths(points,cfg,true);
+    auto legacy = cfg;
+    legacy.shortSeeds = false;
+    auto paths = Finder::seedPaths(points,legacy,true);
     check(std::count(paths.begin(),paths.end(),expected)==1, "missing alternative seed");
     for (const auto& path:paths) check(path.size()==6,"only add six-layer seeds");
     std::reverse(points.begin(),points.end());
-    check(Finder::seedPaths(points,cfg,true)==paths, "recovery permutation");
+    check(Finder::seedPaths(points,legacy,true)==paths, "recovery permutation");
     for (size_t l=0;l<6;++l) points.push_back(hit(100+l,l,40.));
     const auto base=Finder::seedPaths(points,cfg,false);
-    const auto extended=Finder::seedPaths(points,cfg,true);
+    const auto extended=Finder::seedPaths(points,legacy,true);
     check(!base.empty() && extended.size()>base.size() &&
           std::equal(base.begin(),base.end(),extended.begin()), "preserve original seed order");
     pass("TF 10339 additive second-choice recovery");
@@ -186,7 +196,7 @@ int main() {
     points.push_back(hit(202,2,-40.));
     const std::vector<size_t> edge{200,201,202};
     for (double radius : {1.,3.}) {
-      auto combined=cfg;
+      auto combined=legacy;
       combined.preferredSeedResidual=radius;
       combined.maxResidual=5.;
       for (bool recover : {false,true}) {
@@ -194,10 +204,19 @@ int main() {
         want.push_back(edge);
         check(Finder::seedPaths(points,combined,recover)==want,
               "preferred seed order, deduplication and inclusive 5 mm edge");
+        auto enabled=combined;
+        enabled.shortSeeds=true;
+        const auto more=Finder::seedPaths(points,enabled,recover);
+        check(more.size()>=want.size() && std::equal(want.begin(),want.end(),more.begin()),
+              "short recovery must preserve both original radius passes");
+        check(!recover ? more==want : more.size()>want.size(), "short recovery control");
+        for (auto it=more.begin()+want.size(); it!=more.end(); ++it)
+          check((it->size()==4 || it->size()==5) && std::find(more.begin(),it,*it)==it,
+                "unique short alternatives only");
       }
     }
-    check(Finder::seedPaths(points,cfg,true)==extended,"legacy 1 mm seed search unchanged");
-    auto wide=cfg;
+    check(Finder::seedPaths(points,legacy,true)==extended,"legacy 1 mm seed search unchanged");
+    auto wide=legacy;
     wide.maxResidual=5.;
     points.back().z=-.001;
     check(Finder::seedPaths(points,wide,true)==extended,"outside radial 5 mm seed cut");
@@ -209,6 +228,47 @@ int main() {
       check(threw,"reject invalid preferred seed radius");
     }
     pass("Run 93 preferred and wide seed passes");
+  }
+  {
+    auto wide=cfg;
+    wide.maxResidual=5.;
+    wide.preferredSeedResidual=3.;
+    // Five input hits from four distinct layers. The two possibilities on
+    // layer 1 must both be explored, even though there are fewer than six hits.
+    std::vector<Hit> h{hit(0,0,0),hit(1,1,0),hit(2,2,0),hit(3,3,0),hit(4,1,-2.5)};
+    const std::vector<std::vector<size_t>> want{{0,1,2,3},{0,2,3,4}};
+    check(Finder::seedPaths(h,wide,true)==want, "four-point recovery in a small event");
+    wide.nLayers=5;
+    check(Finder::seedPaths(h,wide,true)==Finder::seedPaths(h,wide,false),
+          "other detector configurations unchanged");
+    pass("short alternatives with fewer than six input hits");
+  }
+  {
+    // Run 93 TF 4581 / Event 1, final geometry, rounded to 1 µm.
+    const double x[] = {264.903,292.474,325.264,379.428,414.777,448.154};
+    std::vector<Hit> points;
+    auto add=[&](size_t l,double y,double z) {
+      points.push_back({points.size(),l,x[l],y,z,0.,50000.});
+    };
+    add(0,.631,4.387); add(0,8.207,-1.671); add(0,-5.744,-3.498);
+    add(0,8.093,-1.483); add(0,-.880,-1.343); add(0,-4.554,-.796);
+    add(0,-6.537,-.668); add(0,-6.880,-.979); add(1,1.506,7.534);
+    add(1,.308,-7.627); add(1,.330,-7.669); add(1,-8.376,-1.931);
+    add(2,1.671,-7.073); add(2,1.624,-7.167); add(3,3.909,-6.459);
+    add(3,4.139,-6.535); add(4,5.884,-6.039); add(4,5.314,-5.961);
+    add(5,7.521,-5.637); add(5,6.674,-5.487);
+    auto wide=cfg;
+    wide.maxResidual=5.;
+    wide.preferredSeedResidual=3.;
+    wide.shortSeeds=false;
+    check(Finder::seedPaths(points,wide,true).empty(), "TF 4581 six-only control");
+    wide.shortSeeds=true;
+    const auto paths=Finder::seedPaths(points,wide,true);
+    const std::vector<size_t> expected{9,13,14,17,19};
+    check(std::count(paths.begin(),paths.end(),expected)==1, "TF 4581 missing five-point seed");
+    std::reverse(points.begin(),points.end());
+    check(Finder::seedPaths(points,wide,true)==paths, "short path permutation");
+    pass("TF 4581 five-layer seed recovery");
   }
   {
     using namespace eicrecon::telescope;

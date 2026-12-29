@@ -9,6 +9,7 @@
 | `bash validation/start_run93_recovery.sh --check` | ホストで6本の入力、Geometry、マスク、設定と生成XMLを照合する。再生しない |
 | `bash validation/start_run93_recovery.sh --freeze` | 概算座標をv0に固定し、取得処理だけを比較する。Setの反復を停止する |
 | `bash validation/start_run93_recovery.sh` | 概算座標から開始。採用100本を目安に、同じ区間でACTSとMillepedeを繰り返す。時間上限なし |
+| `bash validation/start_run93_recovery.sh --compare-tracking` | 通常処理の完了後、同じ各Setの最終Geometryで新旧のTrackingを実測と混合データについて比較する |
 | `bash validation/start_run93_recovery.sh --tracks 150` | 採用150本ごとに独立にフィットする。以降の起動には引き継がない |
 | `bash validation/start_run93_recovery.sh --direct --tracks 100` | 比較用の旧方式。同じSetの再処理は行わない |
 | `bash validation/start_run93_recovery.sh --tracks 100 --set-seconds 5` | 100本または取得時間5秒の早い方で区切る。秒数は任意指定 |
@@ -33,11 +34,28 @@ Alignmentの更新、収束、暫定候補の選択にはχ²、χ²/NDFの上�
 
 Milleの方程式は測定共分散で規格化されている。検証と重み付けには一時記録の三角行列でmmに戻し、飛跡パラメータを消去した残差を使う。RMSの中央値と測定分解能の中央値の大きい方をTとし、RMSがTを超える飛跡には重みT/RMSを掛ける。交差検証では学習側だけでTを決める。Pede内部の大量棄却を避けるため、全測定の誤差を同じ倍率で拡大する場合がある。倍率を戻し、ランク、制約、解、推定誤差を独立計算と照合する。照合できた場合、共通倍率と既知の警告 `Ended with warnings (bad measurements)` だけでは承認を止めない。
 
+## 4・5層の飛跡とタイル境界
+
+Run 93の標準処理では、Seedの2点目に別の候補を選ぶ追加探索を4・5層にも適用する。従来の6点経路を含む既存のSeedを同じ順に出力してから、点の組合せが異なる4・5点の経路だけを追加する。
+
+通常の順方向と逆方向のCKFを終え、元の4・5点をすべて使う候補がまだない場合、各測定タイルとSeedの直線の交点を確認する。測定点自体はタイル内にあり、直線が少なくとも1枚の外側に出て、どのタイルでも外れ幅が100 µm以内なら再試行する。この幅はRun 93用の試験値。対象のSeedが指す測定面だけで境界の許容幅を広げる。ヒットの座標・所属タイル、Geometry、χ²上限を維持し、元のSeedの点を全て採用した候補だけを重複検査と通常の候補選択に回す。Event displayの `Tile retry` は再試行の記録。候補が最終飛跡に残った場合には該当Trackにも表示する。
+
+### 新旧の比較
+
+`--compare-tracking` は各Setが閉じて最終処理が終わってから、そのSet内の実測データと混合データを新旧それぞれ1回ずつ再生する。通常実行時には追加の再生を行わない。旧設定は `MOSAIX_SHORT_SEEDS=0` と `MOSAIX_TILE_RETRY=0`、新設定は両方1。元の6点追加探索と逆方向追跡は両方で有効。比較は1ワーカーで行い、較正値、Track Setの区間、最終ROOT、監視対象に影響を与えない。各再生の作業ファイルは集計直後に削除する。
+
+結果は `tracking-comparison.json` の `measured` と `mixed` に記録する。各々の `original` と `updated` でSeed数、再試行、飛跡数、6点飛跡、Outlier、処理秒数を比較できる。処理秒数には準備と監査を含み、PODIO出力は含まない。`changes` は同一の子イベントで採用した点番号の集合を照合する。4点から5点に変わった場合にも旧経路が1本消え、新経路が1本増える。`stable_residual_rms_um` は実測のSTABLEだけで計算する。平滑化された局所残差の2成分を合わせた1成分あたりのRMSで、各層の分布はTracksで確認する。
+
+混合データは各層をSet内の異なるTFから循環的に取り、各層のヒットと時間窓を保持する。同一粒子の層間相関を壊した場合に得られる飛跡数を `mixed.*.tracks_per_1000_tf` で比較する。実測データでの偽飛跡率を直接測るものではない。6 TF未満のSetは混合試験から除き、除いたTF数を記録する。
+
 ## 結果の確認と保存
+
+- Event displayの `Acquisition` は取得時の結果、`Final` はSetごとの検証済みROOTと照合した最終再構成。初めて開いた時に最終結果があればFinalを表示する。元のTFとRaw Hit、クラスターの識別子・時刻を照合するため、子の番号が変わっても一意に一致した場合は同じイベントへ切り替わる。対応がないときは別のイベントに飛ばず、その旨を表示する。両方の一覧で直近200件と指定例を保持する。前のSetのGeometryを継承したINCOMPLETEもFinalには表示し、安定時の残差集計からは外す。
+
 
 - Alignmentタブ上部のグラフはすべて横軸がTrack Set番号。v0はそのSetの開始時、v1以降は補正後の再Trackingで、青い塗りつぶしは STABLE を確認した点。Metricで採用飛跡の平均χ²、飛跡ごとに割った平均χ²/NDF、L0〜L5の採用測定ごとの平均χ²を選べる。旧記録に平均χ²がない場合はχ²/NDFを表示する。
 - 補正量は各層に対してPedeが提案した符号付きの値で、上限を掛ける前の並進（µm）と回転（mrad）を示す。Iterationで各Setの最新の推定値または指定回を選ぶ。推定していない軸は空欄。旧記録はUPDATE時に限り移動量を制限倍率で割って復元する。点をクリックすると該当Setと反復の詳細が開く。
-- MonitoringのAlignmentタブでTrack setsを選び、反復ごとの採用数、χ²、交差検証、補正量、Pedeの状態を確認する。Accepted parent TFs は5層または6層の採用飛跡を含む親TFの数。Six-layer TFs はそのうち6層の採用飛跡を含む親TFの数。Event displayは取得時の個別イベントの診断に使う。取得時の `alignment.online=false` は旧方式の更新を止める設定で、別プロセスのSet処理は動作する。
+- MonitoringのAlignmentタブでTrack setsを選び、反復ごとの採用数、χ²、交差検証、補正量、Pedeの状態を確認する。Accepted parent TFs は5層または6層の採用飛跡を含む親TFの数。Six-layer TFs はそのうち6層の採用飛跡を含む親TFの数。取得時の `alignment.online=false` は旧方式の更新を止める設定で、別プロセスのSet処理は動作する。
 - Track Set実行時のTracksとAlignmentには、同じRunの STABLE が確定したSetだけを合算した残差を表示する。保存版HTMLも同じ集計を使う。各Setの最終再Trackingで再構成した全Resolved Trackを対象に、フィットに使用した測定と平滑化した飛跡の差を、そのSetのGeometryでGlobal YとGlobal Zへ変換する。Outlier点は含めない。各層で±100 µmの表示範囲外も平均と標準偏差に含める。STABLE が0件、または旧Runで最終ヒストグラムがない場合はその旨を表示する。取得時や反復途中の残差を補って表示する処理はない。
 - 出力先は `result/run000093/sets-*/`。通常は `set_alignment/set-000000/` などに最終版の `reconstructed.root` と `calibration.json` の組を残す。Setごとの結果は別ファイルで保持する。小さな反復履歴、初期値、マスク、検証結果、`alignment.html`、`monitor.html` も残す。
 - ROOTの `MosaixPhysicsEvent` にある `sourceRunID`、`originalTFID`、`eventID` で元データと対応付ける。`trackSetID`、`initialCalibrationID`、`appliedCalibrationID`、`geometryHash`、`alignmentIteration`、`alignmentStatus` が較正履歴。alignmentIteration は保存したGeometryを評価した反復番号で、そのSetの開始時は0。未承認の候補を保存した場合は calibration.json の candidate_iteration にも記録する。再生内の `tfID` は0始まり、`alignmentVersion` は各スナップショット内で0になる。ファイル内の `MosaixTrackSet` にも較正情報を記録する。
@@ -125,7 +143,7 @@ Run 93の固定記録では前半4,153組で推定し、後半3,261組で検証�
 | navigation | 既存形状、有限な72面の交差探索、微分異常の記録 |
 | layers | 層全体の粗合わせだけを試す |
 | geometry | 層全体の判定と中央間隔の補正 |
-| seeds | geometryに初手の第2候補から作る6点Seedを追加 |
+| seeds | geometryに2点目の別候補から作る4～6点Seedを追加 |
 | backward | geometryに逆方向CKFを追加 |
 | combined | geometryに追加Seedと逆方向CKFの両方を追加 |
 | recovery | combinedに中間1点がOutlierの5点再フィットを追加 |
