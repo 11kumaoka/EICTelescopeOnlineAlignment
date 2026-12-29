@@ -216,7 +216,8 @@ class MosaixMilleProcessor final : public JEventProcessor {
       report["used_layers"] = used;
       report["excluded_layers"] = excluded;
     }
-    const auto reference = mosaixFitReference(track, states, gctx);
+    // Keep the Eigen expressions below independent of the Track template argument.
+    const Acts::BoundTrackParameters reference = mosaixFitReference(track, states, gctx);
     if (diagnostics) report["reference"] = matrix(reference.parameters().head<4>());
     std::vector<Row> rows;
     for (const auto& [layer, state] : states) {

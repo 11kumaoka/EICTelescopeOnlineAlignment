@@ -173,6 +173,23 @@ def check_intervals(builder, expected, frames, skipped):
     return sorted(excluded)
 
 
+def build_step(folder, argv):
+    """Keep diagnostics even when a parallel build ends with only gmake Error 2."""
+    first_error = None
+    with (folder/"build.log").open("a", encoding="utf-8", buffering=1) as log:
+        print("$", *argv, file=log)
+        with sp.Popen(argv, stdout=sp.PIPE, stderr=sp.STDOUT,
+                      encoding="utf-8", errors="replace") as proc:
+            for line in proc.stdout:
+                log.write(line)
+                print(line, end="", flush=True)
+                if first_error is None and ("error:" in line.lower() or line.startswith("CMake Error")):
+                    first_error = line.strip()
+    if proc.returncode:
+        detail = f"\n{first_error}" if first_error else ""
+        raise RuntimeError(f"{argv[0]} exited with status {proc.returncode}. See {folder/'build.log'}{detail}")
+
+
 def inside(folder):
     ORIGINAL = source()
     from calibration import mosaix_run_control as rc
@@ -192,10 +209,10 @@ def inside(folder):
     os.environ.pop("MOSAIX_RECOVERY_TRACKING",None)
     check([s["plane"] for s in load_sources(folder/"planes.json")] == ORDER, "Wrong wiring")
     print("Building C++ and running CTest...", flush=True)
-    sp.run(["cmake","-S","localDetEICrecon/experimental/telescope","-B","build/step1",
+    build_step(folder, ["cmake","-S","localDetEICrecon/experimental/telescope","-B","build/step1",
             "-DCMAKE_BUILD_TYPE=Release","-DBUILD_TESTING=ON","-DMOSAIX_RUN93_FULL_SEARCH="+("ON" if search else "OFF")] +
            ["-DTELESCOPE_BUILD_"+key+"=ON" for key in ("MOSAIX_SPLITTING","MOSAIX_MONITORING",
-            "MILLE_PROBE","STREAMING_SERIALIZATION","ZMQ_EVENT_SOURCE","ZMQ_TRANSPORT")], check=True)
+            "MILLE_PROBE","STREAMING_SERIALIZATION","ZMQ_EVENT_SOURCE","ZMQ_TRANSPORT")])
     # The local CKF wrapper includes the installed header with the same name.
     # Check the generated search path before compiling the rest of the project.
     flags = Path("build/step1/CMakeFiles/MosaixTracking.dir/flags.make")
@@ -203,9 +220,9 @@ def inside(folder):
         root = Path("localDetEICrecon/experimental/telescope").resolve()
         check("-I" + str(root) not in flags.read_text().split(),
               "Local telescope root shadows the installed CKFTracking.h")
-    sp.run(["cmake","--build","build/step1","--target","MosaixTracking","-j2"], check=True)
-    sp.run(["cmake","--build","build/step1","-j2"], check=True)
-    sp.run(["ctest","--test-dir","build/step1","--output-on-failure"], check=True)
+    build_step(folder, ["cmake","--build","build/step1","--target","MosaixTracking","MosaixMille","-j2"])
+    build_step(folder, ["cmake","--build","build/step1","-j2"])
+    build_step(folder, ["ctest","--test-dir","build/step1","--output-on-failure"])
     for lib in ("MosaixTracking.so", "MosaixMille.so"):
         check(b"require_endpoints" in (Path("build/step1")/lib).read_bytes(), "Old plugin: "+lib)
     if search:
@@ -355,6 +372,8 @@ def monitor(folder,run):
 def finish_replay(folder, run, server, returncode):
     if returncode:
         message = "Run failed. Check the console and " + str(folder.resolve())
+        if run is None and (folder/"build.log").is_file():
+            message += "\nBuild log: " + str((folder/"build.log").resolve())
         if server and server.poll() is None:
             print(message, file=sys.stderr, flush=True)
         if run is not None and (run/"snapshots/latest.json").is_file():

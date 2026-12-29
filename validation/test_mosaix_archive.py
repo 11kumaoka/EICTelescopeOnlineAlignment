@@ -6,11 +6,12 @@ import io
 import json
 from pathlib import Path
 import re
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from validation.replay_mosaix_run93 import finish_replay
+from validation.replay_mosaix_run93 import build_step, finish_replay
 from visualization.mosaix import archive, server
 
 
@@ -79,6 +80,25 @@ class ArchiveTest(unittest.TestCase):
         self.assertIn("/fits.json", data)
         self.assertEqual(base64.b64decode(data["/latest.json"]), self.index.read_bytes())
         self.assertEqual(base64.b64decode(data["/" + self.root.name]), self.root.read_bytes())
+
+    def test_build_log_preserves_first_compiler_error(self):
+        directory = self.run.parent
+        log = directory / "build.log"
+        console = io.StringIO()
+        first = "MosaixMille.cc:220: error: missing template keyword"
+        with contextlib.redirect_stdout(console):
+            build_step(directory, [sys.executable, "-c", "print('configured')"])
+            with self.assertRaises(RuntimeError) as caught:
+                build_step(directory, [sys.executable, "-u", "-c",
+                    f"import sys; print({first!r},file=sys.stderr); print('gmake: Error 2'); sys.exit(2)"])
+        self.assertIn(first, str(caught.exception))
+        self.assertIn("status 2", str(caught.exception))
+        self.assertIn(str(log), str(caught.exception))
+        for output in (console.getvalue(), log.read_text()):
+            self.assertIn("configured", output)
+            self.assertLess(output.index(first), output.index("gmake: Error 2"))
+        with self.assertRaisesRegex(RuntimeError, "build.log"):
+            finish_replay(directory, None, None, 2)
 
     def test_error_stays_failure_even_after_monitor_closes(self):
         for interactive in (True, False):
