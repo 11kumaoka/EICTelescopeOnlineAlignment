@@ -23,10 +23,14 @@ def podio_options(directory):
 
 
 def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, extra=(), live=None,
-                source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False, mxtf=False, stage_timer=False, child_audit=False, run_number=42):
+                source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False, mxtf=False,
+                stage_timer=False, child_audit=False, run_number=42, run_id='closure',
+                write_podio=True, recovery=None):
     ready = directory/'ready.json'
     env = environment(build)
     env['LD_PRELOAD'] = str(provider)
+    if recovery is not None:
+        env['MOSAIX_RECOVERY_TRACKING'] = recovery
     with TemporaryDirectory() as tmp, (directory/'eicrecon.log').open('x') as log:
         endpoint = f'ipc://{tmp}/closure'
         # Schedule the boundary after EOS so all events have the immutable v0 geometry.
@@ -37,7 +41,7 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
                    '-Pmosaix_seed_tracks=1', '-PMosaixSplitting:eventAlignment=1',
                    f'-Ptelescope_zmq_source:alignment_first_sequence={count}',
                    f'-Ptelescope_zmq_source:alignment_volume={encode(4, 0, 0, 0)}',
-                   '-Ptelescope_zmq_source:run_id=closure', f'-Ptelescope_zmq_source:ready_file={ready}',
+                   f'-Ptelescope_zmq_source:run_id={run_id}', f'-Ptelescope_zmq_source:ready_file={ready}',
                    f'-Ptelescope_zmq_source:eos_file={directory}/eos.json',
                    f'-Pmosaix_tracking_audit:output={directory}/tracks.jsonl',
                    f'-PMosaixMille:output={directory}/mille',
@@ -45,8 +49,9 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
         if mxtf:
             command.insert(-1, f'-Ptelescope_zmq_source:run_number={run_number}')
             command[-1] = 'mosaix-mxtf-ack:' + endpoint
-        command[3] += ',podio'
-        command[-1:-1] = podio_options(directory)
+        if write_podio:
+            command[3] += ',podio'
+            command[-1:-1] = podio_options(directory)
         if stage_timer:
             command[3] += ',MosaixStageTimer'
         if child_audit and not monitor:
@@ -62,7 +67,7 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
         if live:
             command = [arg for arg in command if not arg.startswith((
                 '-Ptelescope_zmq_source:alignment_volume=', '-Ptelescope_zmq_source:alignment_first_sequence=',
-                '-Ptelescope_zmq_source:run_id=closure'))]
+                f'-Ptelescope_zmq_source:run_id={run_id}'))]
         binary = 'MosaixMxtfSender' if mxtf else 'MosaixTimeframeSender'
         sender = [str(build/'streaming_zeromq'/binary), endpoint, str(run_number)]
         write_json(directory/'replay.json', dict(receiver=command, sender=sender, sha256=digest(stream)))

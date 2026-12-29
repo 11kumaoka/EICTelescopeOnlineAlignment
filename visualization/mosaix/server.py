@@ -21,6 +21,7 @@ if not __package__:
 from geometry.mosaix import Geometry, LAYERS, TILES, load_config
 from geometry.mosaix.planes import plane_order
 from visualization.mosaix.subtf_monitor import WindowMonitor
+from visualization.mosaix.set_monitor import set_monitor
 from visualization.mosaix.fit_monitor import monitor
 from visualization.mosaix.geometry_monitor import geometry_monitor
 from visualization.mosaix.statistics_monitor import statistics_monitor
@@ -40,6 +41,8 @@ ASSETS = {
     "/dashboard.css": (HERE / "dashboard.css", "text/css"),
     "/statistics.js": (HERE / "statistics.js", "text/javascript"),
     "/geometry.js": (HERE / "geometry.js", "text/javascript"),
+    "/set_alignment.js": (HERE / "set_alignment.js", "text/javascript"),
+    "/set_alignment.css": (HERE / "set_alignment.css", "text/css"),
     "/fits.js": (HERE / "fits.js", "text/javascript"),
     "/alignment.js": (HERE / "alignment.js", "text/javascript"),
     "/correlations.js": (HERE / "correlations.js", "text/javascript"),
@@ -82,7 +85,8 @@ def run_planes(root):
 
 
 MASK_LOCK = threading.Lock()
-FEEDS = ("/events.json", "/tracking.json", "/subtf.json", "/fits.json", "/geometry.json", "/statistics.json")
+FEEDS = ("/events.json", "/tracking.json", "/subtf.json", "/fits.json", "/geometry.json",
+         "/statistics.json", "/set_alignment.json")
 
 
 def terminal_state(root):
@@ -108,6 +112,8 @@ def feed(route, directory, runs, windows):
         return windows.snapshot() if windows else None
     if route == "/statistics.json":
         return statistics_monitor([directory, *(p / "snapshots" for p in runs)])
+    if route == "/set_alignment.json":
+        return set_monitor([directory.parent, *runs])
     if route == "/fits.json":
         return monitor(runs)
     if route == "/geometry.json":

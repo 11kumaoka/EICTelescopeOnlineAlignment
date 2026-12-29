@@ -15,6 +15,20 @@ void reject(F f) {
 }
 
 int main() {
+  Json spec = {{"sourceRunID","run-93-test"}, {"runNumber",93u}, {"trackSetID",7u},
+               {"firstTF",9114u}, {"count",28u}, {"alignmentIteration",3u},
+               {"initialCalibrationID","v0"}, {"appliedCalibrationID","set-7"},
+               {"geometryHash",std::string(64, 'f')}, {"alignmentStatus","STABLE"}};
+  const MosaixSetProvenance provenance(spec);
+  Json child = {{"run",93u}, {"tfID",27u}, {"inputSequence",27u}, {"alignmentVersion",0u}};
+  provenance.annotate(child, "run-93-test");
+  check(child["originalTFID"] == 9141u && child["tfID"] == 27u && child["trackSetID"] == 7u &&
+        child["appliedCalibrationID"] == "set-7" && child["alignmentStatus"] == "STABLE");
+  reject([&] { provenance.annotate(child, "run-93-other"); });
+  child["tfID"] = child["inputSequence"] = 28u;
+  reject([&] { provenance.annotate(child, "run-93-test"); });
+  spec["firstTF"] = UINT64_MAX;
+  reject([&] { (void)MosaixSetProvenance(spec); });
   auto event = Json::parse(R"({"tfID":0,"timeBasis":"tf_relative_window",
     "hits":[{"nominalWindow":{"durationSeconds":[50000000,1000000000000]}}]})");
   std::stringstream log;

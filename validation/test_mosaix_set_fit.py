@@ -1,0 +1,222 @@
+"""Closure for one immutable interval, with an independent Pede-format KKT double."""
+import json
+from pathlib import Path
+import struct
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+
+from calibration.alignment import mille, mosaix, set_fit, versioned_pede
+from research_common import digest, prefix
+from validation.test_mosaix_gauge import ALL, X, equalities
+
+
+class SetFitTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        (self.root/'mille').mkdir()
+        self.binary = self.root/'mille/v0.bin'
+        (self.root/'alignment.json').write_text(json.dumps(
+            dict(ALL, schema='mosaix-layer-rigid-v1', max_outliers=1)))
+        self.status = ['0']
+        self.error_scale = 1.
+
+    def sample(self, *, shift=0., spread=.08, n=60, children=1, partial=0,
+               centers=X, dx=None, noise=0., yzrx=None):
+        rng = np.random.default_rng(567)
+        scatter = np.random.default_rng(9).normal(size=(n, 6, 2))*noise
+        x = np.asarray(centers) - np.mean(centers)
+        if dx is None:
+            dx = np.zeros(6)
+        dy = np.zeros(6)
+        dy[2] = shift
+        dy -= dy.mean() + x*(x@dy)/(x@x)
+        events, tracks = [], []
+        with self.binary.open("wb") as stream:
+            for i in range(n):
+                tf, event = divmod(i, children)
+                used = [j for j in range(6) if j != 3 or i >= partial]
+                entry = dict(track=0, record=i, used_layers=used,
+                             excluded_layers=[3] if i < partial else [])
+                events.append(dict(run=93, tf=tf, event=event, version=0, tracks=[entry]))
+                sy, sz = rng.normal(size=2)*spread
+                y0, z0 = rng.normal(size=2)*6.
+                residuals = np.column_stack((sy*dx - dy, sz*dx)) + scatter[i]
+                if yzrx is not None:
+                    residuals[:, 0] -= -yzrx[:, 0] + yzrx[:, 2]*(z0+sz*x)
+                    residuals[:, 1] -= -yzrx[:, 1] - yzrx[:, 2]*(y0+sy*x)
+                tracks.append(dict(tfID=tf, eventID=event, alignmentTracks=[
+                    dict(states=[dict(residualMM=residuals[j].tolist()) for j in used])]))
+                pairs = [(0., 0)]
+                for j in used:
+                    u = x[j]
+                    y, z = y0+sy*u, z0+sz*u
+                    for r, local, cols in [
+                            (residuals[j, 0], [1., 0., u, 0.], [sy, -1., 0., z, sy*z, -sy*y]),
+                            (residuals[j, 1], [0., 1., 0., u], [sz, 0., -1., -y, sz*z, -sz*y])]:
+                        pairs.append((r, 0))
+                        pairs.extend((v, k) for k, v in enumerate(local, 1) if v)
+                        pairs.append((.006, 0))
+                        pairs.extend((v, k) for k, v in enumerate(cols, 800001+100*j) if v)
+                values, labels = zip(*pairs)
+                m = len(pairs)
+                stream.write(struct.pack(f"<i{m}d{m}i", -2*m, *values, *labels))
+        for file, rows in [('mille/events.jsonl', events), ('tracks.jsonl', tracks)]:
+            (self.root/file).write_text(''.join(json.dumps(row)+'\n' for row in rows))
+        return dy
+
+    def kkt(self, binary, sha, job, labels, *args, constraints, presigma):
+        self.assertEqual(sha, digest(binary))
+        self.assertEqual(presigma, 0.)
+        n = len(labels)
+        c = equalities(constraints, labels)
+        k = len(c)
+        normal, rhs = np.zeros((n, n)), np.zeros(n)
+        for block in mille.records(binary):
+            self.assertTrue(all(row[3].keys() <= set(labels) for row in block))
+            a, b, _ = mille.profile(block, labels, require_global_rank=False)
+            normal += a
+            rhs += b
+        cov = np.linalg.inv(np.block([[normal, c.T], [c, np.zeros((k, k))]]))[:n, :n]
+        fitted = cov @ rhs
+        errors = np.sqrt(cov.diagonal()) * self.error_scale
+        (job/'millepede.log').write_text(
+            'No rank defect of the symmetric matrix\nConstraints handled by Lagrange multipliers\n'
+            f'nVarGlob = {n} = n\nnFitPar = {n+k} = n\nnConstra = {k} = n\n')
+        (job/'millepede.res').write_text(''.join(
+            f'{key} {v:.8g} 0 0 {e:.8g}\n' for key, v, e in zip(labels, fitted, errors)))
+        return versioned_pede.read_pede(job/'millepede.res'), self.status, .01
+
+    def fit(self, **kwargs):
+        with patch.object(versioned_pede, 'run_pede', side_effect=self.kkt):
+            result = set_fit.fit_set(self.root, X, self.root, **kwargs)
+        self.assertFalse(list(self.root.glob('pede-*')))
+        json.dumps(result, allow_nan=False)
+        return result
+
+    def cold_closure(self):
+        """Same rays and noise per iteration. Absolute X scale needs a survey."""
+        x = np.array([250., 300., 350., 375., 400., 450.])
+        target = np.array([250., 280.35, 316.23, 375.22, 413.67, 450.])
+        yzrx, stage = np.zeros((6, 3)), 0
+        for i in range(12):
+            self.sample(shift=.025, spread=.025, centers=x, dx=target-x, n=100, noise=.006, yzrx=yzrx)
+            out = set_fit.fit_set(self.root, x, self.root, stage=stage)
+            if i == 0:
+                self.assertGreater(out['metrics']['sigma_scale'], 1.)
+                self.assertEqual(out['stage'], 2)
+                self.assertAlmostEqual(out['delta'][2][0], -7.5)
+            if out['status'] != 'update':
+                break
+            change = np.asarray(out['delta'])
+            self.assertLessEqual(max(abs(change[:, 0])), 7.500001)
+            x += change[:, 0]
+            yzrx += change[:, 1:4]
+            stage = out['next_stage']
+        self.assertEqual(out['status'], 'stable')
+        self.assertEqual(out['metrics']['pede_status'], '0')
+        self.assertEqual(out['metrics']['sigma_scale'], 1.)
+        self.assertLess(out['metrics']['chi2_ndf'], 1.25)
+        u = x-x.mean()
+        d = target-x
+        np.testing.assert_allclose(d-d.mean()-u*(u@d)/(u@u), 0., atol=.05)
+
+    def test_centimetre_beam_error(self):
+        with patch.object(versioned_pede, 'run_pede', side_effect=self.kkt):
+            self.cold_closure()
+
+    def test_damped_update_with_partial_tracks(self):
+        dy = self.sample(shift=1.2, partial=10)
+        out = self.fit()
+        self.assertEqual(out['status'], 'update')
+        self.assertEqual(out['metrics']['common_tfs'], 50)
+        self.assertEqual(out['metrics']['rank'], 8)
+        delta = np.asarray(out['delta'])
+        np.testing.assert_allclose(delta[:, 1], dy * .5/max(abs(dy)), atol=1e-7)
+        np.testing.assert_allclose(delta[:, [0, 2, 3, 4, 5]], 0., atol=1e-9)
+        self.assertLess(abs(np.sum(delta)), 1e-7)
+        self.assertGreater(out['metrics']['cv_gain'], 0.)
+
+    def test_stages_and_covariance(self):
+        self.sample()
+        out = self.fit()
+        self.assertEqual(out['status'], 'stable')
+        self.assertEqual([t['rank'] for t in out['trials']], [8, 13, 17, 27])
+        self.assertEqual(out['axes'], list(mosaix.AXES))
+        self.assertEqual(out['next_stage'], 3)
+        np.testing.assert_allclose(np.diag(out['covariance']), np.ravel(out['errors'])**2)
+        self.assertEqual(np.linalg.matrix_rank(out['covariance']), 27)
+        self.assertFalse(np.any(out['delta']))
+
+    def test_higher_axes_frozen_and_fallback(self):
+        self.sample(spread=0.)
+        out = self.fit(stage=3)
+        self.assertEqual(out['status'], 'stable')
+        # For parallel rays a linear drift of Rx is absorbed by the local slopes.
+        self.assertEqual(out['axes'], ['Y', 'Z'])
+        self.assertEqual(out['trials'][-1]['reason'], 'Rank deficient')
+        self.assertEqual(out['trials'][-1]['status'], 'unobservable')
+        self.assertIn('frozen', out['reason'])
+        self.assertIsNone(out['errors'][0][0])
+
+    def test_independent_parent_count_and_empty(self):
+        self.sample(children=6)
+        out = self.fit()
+        self.assertEqual(out['status'], 'unobservable')
+        self.assertEqual(out['metrics']['common_tfs'], 10)
+        self.sample(n=0)
+        self.assertEqual(self.fit()['status'], 'unobservable')
+        self.binary.unlink()
+        self.assertEqual(self.fit()['status'], 'unobservable')
+
+    def test_diagnostic_never_supplies_a_step(self):
+        self.sample(shift=.015)
+        with patch.object(versioned_pede, 'run_pede') as run:
+            out = set_fit.diagnose_set(self.root, X)
+            run.assert_not_called()
+        self.assertEqual(out['status'], 'diagnostic')
+        self.assertEqual(out['linear_status'], 'update')
+        self.assertFalse(np.any(out['delta']))
+
+    def test_warning_never_certifies_and_wrong_error_fails(self):
+        self.sample()
+        self.status = '1 Ended with warnings (bad measurements)'.split()
+        self.assertEqual(self.fit()['status'], 'rejected')
+        self.sample(shift=.025)
+        self.assertEqual(self.fit()['status'], 'update')
+        self.status = ['1', 'unrecognized']
+        self.assertEqual(self.fit()['status'], 'rejected')
+        self.status = ['0']
+        self.error_scale = 1.01
+        with self.assertRaisesRegex(ValueError, 'independent set verification'):
+            self.fit()
+        self.assertFalse(list(self.root.glob('pede-*')))
+
+    def test_policy_and_journal(self):
+        for change in [dict(min_common=False), dict(max_error=dict(Y=float('nan'))),
+                       dict(folds=16), dict(max_increment=dict(Q=.1)), dict(diagnostic=True)]:
+            with self.assertRaises(ValueError):
+                set_fit.validate_policy(change)
+        self.sample()
+        journal = self.root/'mille/events.jsonl'
+        journal.write_text(journal.read_text().replace('"record": 0', '"record": 1'))
+        with self.assertRaisesRegex(ValueError, 'record order'):
+            self.fit()
+
+    def test_external_pede(self):
+        if not sys.platform.startswith('linux'):
+            self.skipTest('requires Linux Pede')
+        try:
+            prefix()
+        except FileNotFoundError:
+            self.skipTest('requires Pede')
+        dy = self.sample(shift=.015)
+        out = set_fit.fit_set(self.root, X, self.root)
+        self.assertEqual(out['status'], 'update')
+        np.testing.assert_allclose(np.array(out['delta'])[:, 1], dy, rtol=1e-4, atol=2e-8)
+        self.cold_closure()

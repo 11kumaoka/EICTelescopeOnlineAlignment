@@ -1,0 +1,229 @@
+"""Controller tests use real journals and geometry, with deterministic ACTS and solver doubles."""
+import json
+from pathlib import Path
+import shutil
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+
+from calibration.alignment import set_runner as runner
+from calibration.alignment.set_intervals import extract, intervals, read
+from research_common import REPO, digest, write_json
+from validation import run93_sets
+from visualization.mosaix.set_monitor import set_monitor
+
+
+def journal(path, rows):
+    path.write_text("".join(json.dumps(r)+"\n" for r in rows))
+
+
+class SetTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name)
+        self.source = self.base/"runs/run-93-a"
+        self.output = self.base/"result"
+        (self.source/"builder").mkdir(parents=True)
+        (self.source/"mille").mkdir()
+        self.geometry = REPO/run93_sets.NOMINAL
+        shutil.copyfile(self.geometry, self.source/"geometry.json")
+        write_json(self.source/"pixel_mask.json", [])
+        write_json(self.source/"manifest.json", dict(config=dict(run_number=93),
+                   run_id=self.source.name, sha256={p.name:digest(p) for p in self.source.glob("*.json")}))
+        self.rows([1,1,1,1,1])
+        self.calls = []
+
+    def rows(self, counts):
+        n = len(counts)
+        journal(self.source/"parents.jsonl", [dict(run=93, inputSequence=i, tfID=i, children=int(c >= 0),
+                hits=0, alignmentVersion=0) for i,c in reversed(list(enumerate(counts)))])
+        journal(self.source/"mille/events.jsonl", [dict(run=93, run_id=self.source.name, tf=i,
+                sequence=i, event=0, version=0, tracks=[{}]*c) for i,c in enumerate(counts) if c >= 0])
+        journal(self.source/"builder/acquisition.jsonl", [dict(run_number=93, run_id=self.source.name,
+                timeframe_id=i, offset=12*i) for i in range(n)])
+        journal(self.source/"builder/wire.jsonl", [dict(timeframe_id=i, hits=[]) for i in range(n+1)])
+        (self.source/"boundary.json").write_text(json.dumps(dict(accepted=n,run_id=self.source.name)))
+
+    def replay(self, directory, stream, geometry, mask, **kw):
+        self.calls.append(dict(**kw, wire=digest(stream), geometry=geometry))
+        (directory/"audit").write_text("temporary file")
+        if kw.get("final"):
+            (directory/"reconstructed.root").write_text("fixture "+kw["calibration_id"])
+        return dict(tracks=24, events=26, resolved=25, chi2_ndf=1., residual_um=6.,
+                    accepted_digest=digest(stream))
+
+    @staticmethod
+    def fit(status="stable", step=0.):
+        return dict(tracks=24, stage=0, next_stage=0, status=status, reason=status, trials=[],
+                    delta=[[0.,step,0.,0.,0.,0.]]+[[0.]*6 for _ in range(5)],
+                    errors=[[None]*6 for _ in range(6)], metrics={"damping":1., "sigma_scale":1.})
+
+    def test_whole_tf_and_optional_acquisition_limit(self):
+        self.rows([-1,1,2,0,1,0])
+        all_rows = list(intervals(self.source, 2))
+        self.assertEqual([(r["first_tf"],r["last_tf"],r["selected"]) for r in all_rows],
+                         [(0,2,3),(3,5,1)])
+        timed = list(intervals(self.source, 100, .0012))
+        self.assertEqual([(r["first_tf"],r["last_tf"],r["close_reason"]) for r in timed],
+                         [(0,1,"time"),(2,3,"time"),(4,5,"end")])
+        with patch.object(runner.set_replay,"replay",self.replay), \
+             patch.object(runner.set_fit,"fit_set",return_value=self.fit()) as solve:
+            result = runner.Coordinator(self.source,self.output,seconds=.0012,
+                                        search_cut=15.).process()
+        self.assertEqual(solve.call_count,2)
+        self.assertEqual([r["status"] for r in result["sets"]],["STABLE","STABLE","INCOMPLETE"])
+
+    def test_bad_journals_and_changed_slice_stop(self):
+        part = next(intervals(self.source,1))
+        wire = self.source/"builder/wire.jsonl"
+        wire.write_bytes(wire.read_bytes().replace(b'"hits"', b'"Hits"'))
+        with self.assertRaisesRegex(ValueError,"changed"):
+            extract(self.source,part,self.base/"copy")
+        self.rows([1,0])
+        path = self.source/"mille/events.jsonl"
+        path.write_bytes(path.read_bytes()[:-1])
+        with self.assertRaisesRegex(ValueError,"Truncated"):
+            list(intervals(self.source,1))
+
+    def test_same_interval_replayed_stable_inheritance_and_cleanup(self):
+        with patch.object(runner.set_replay,"replay",self.replay), \
+             patch.object(runner.set_fit,"fit_set",side_effect=[
+                 self.fit("update",.05),self.fit(),self.fit()]):
+            coord = runner.Coordinator(self.source,self.output,tracks=2,search_cut=150.,jobs=1)
+            result = coord.process()
+        first, second, tail = result["sets"]
+        self.assertEqual(first["status"],"STABLE")
+        self.assertEqual(len({c["wire"] for c in self.calls[:3]}),1)
+        self.assertEqual([c["cut"] for c in self.calls[:3]],[150.,15.,15.])
+        self.assertNotEqual(self.calls[0]["geometry"],self.calls[1]["geometry"])
+        self.assertEqual(self.calls[1]["geometry"],self.calls[2]["geometry"])
+        self.assertEqual(second["initial_id"],first["calibration_id"])
+        self.assertEqual(tail["initial_id"],second["calibration_id"])
+        self.assertEqual(tail["status"],"INCOMPLETE")
+        self.assertFalse(coord.scratch.exists())
+        self.assertFalse(list(self.output.rglob("wire.jsonl")))
+        self.assertTrue((self.source/"builder/wire.jsonl").exists())
+        self.assertEqual(len(list(self.output.rglob("*.root"))),3)
+        self.assertEqual(run93_sets.verify(self.output,self.source)["stable"],2)
+        self.assertTrue(set_monitor([self.output])["enabled"])
+        with self.assertRaises(FileExistsError):
+            runner.Coordinator(self.source,self.output)
+        (coord.root/"set-000000/reconstructed.root").write_text("changed")
+        with self.assertRaisesRegex(ValueError,"Inconsistent"):
+            run93_sets.verify(self.output,self.source)
+
+    def test_old_worker_does_not_rewind_newer_stable(self):
+        a_started, c_started, a_done = (threading.Event() for _ in range(3))
+        def controlled(*args, **kw):
+            if not kw.get("final"):
+                if kw["set_id"] == 0:
+                    a_started.set()
+                    self.assertTrue(c_started.wait(5))
+                if kw["set_id"] == 1:
+                    self.assertTrue(a_started.wait(5))
+                if kw["set_id"] == 2:
+                    c_started.set()
+                    self.assertTrue(a_done.wait(5))
+            return self.replay(*args,**kw)
+        with patch.object(runner.set_replay,"replay",controlled), \
+             patch.object(runner.set_fit,"fit_set",return_value=self.fit()):
+            coord = runner.Coordinator(self.source,self.output,tracks=1,jobs=2,search_cut=15.)
+            worker = coord.worker
+            def run(row):
+                worker(row)
+                if row["set_id"] == 0:
+                    a_done.set()
+            coord.worker = run
+            a,b,c,d,e = coord.process()["sets"]
+        self.assertEqual(a["initial_id"],b["initial_id"])
+        self.assertEqual(c["initial_id"],b["calibration_id"])
+        self.assertNotIn(a["calibration_id"],[d["initial_id"],e["initial_id"]])
+        self.assertEqual(coord.latest[1],e["calibration_id"])
+
+    def test_rejection_and_iteration_limit_roll_back(self):
+        for outcome in ("rejected","update"):
+            with patch.object(runner.set_replay,"replay",self.replay), \
+                 patch.object(runner.set_fit,"fit_set",side_effect=[
+                     self.fit("update",.02),self.fit(outcome,.02)]):
+                coord = runner.Coordinator(self.source,self.output/outcome,tracks=1,
+                                           iterations=2,search_cut=15.)
+                row, = coord.process(first_only=True)["sets"]
+            self.assertEqual(row["status"],"NOT_CONVERGED")
+            self.assertEqual(coord.latest[0],-1)
+            self.assertEqual(self.calls[-1]["geometry"],read(self.geometry))
+
+    def test_mismatch_never_published(self):
+        def inconsistent(*args, **kw):
+            result = self.replay(*args, **kw)
+            if kw.get("final"):
+                result["accepted_digest"] = "changed"
+            return result
+        with patch.object(runner.set_replay,"replay",inconsistent), \
+             patch.object(runner.set_fit,"fit_set",return_value=self.fit()):
+            coord = runner.Coordinator(self.source,self.output,tracks=1,search_cut=15.)
+            with self.assertRaisesRegex(ValueError,"approved"):
+                coord.process(first_only=True)
+        self.assertEqual(coord.progress["state"],"FAILED")
+        self.assertFalse((coord.root/"set-000000").exists())
+
+    def test_partial_live_line_and_ordered_boundary(self):
+        self.rows([1,1,1])
+        path = self.source/"mille/events.jsonl"
+        data = path.read_bytes()
+        path.write_bytes(data[:-7])
+        ready = threading.Event()
+        def finish():
+            with path.open("ab") as out:
+                out.write(data[-7:])
+            ready.set()
+        stream = intervals(self.source,1,finished=ready.is_set)
+        self.assertEqual(next(stream)["first_tf"],0)
+        self.assertEqual(next(stream)["first_tf"],1)
+        timer = threading.Timer(.03,finish)
+        timer.start()
+        self.addCleanup(timer.join)
+        last, = stream
+        self.assertEqual(last["first_tf"],2)
+
+    def test_cannot_publish_a_lost_axis_or_scaled_fit(self):
+        proposal = dict(self.fit("update",.01),stage=2,next_stage=2,
+                        metrics=dict(damping=1.,sigma_scale=40.))
+        with patch.object(runner.set_replay,"replay",self.replay), \
+             patch.object(runner.set_fit,"fit_set",side_effect=[
+                 proposal, self.fit(), self.fit(), self.fit(), self.fit()]):
+            coord = runner.Coordinator(self.source,self.output,tracks=1,search_cut=150.)
+            row, = coord.process(first_only=True)["sets"]
+        self.assertEqual([s["cut"] for s in row["history"]],[150.,150.,15.])
+        self.assertIn("no longer observable",row["reason"])
+        self.assertEqual(row["status"],"NOT_CONVERGED")
+        self.assertEqual(self.calls[-1]["geometry"],read(self.geometry))
+
+    def test_broad_trial_requires_identical_strict_replay(self):
+        with patch.object(runner.set_replay,"replay",self.replay), \
+             patch.object(runner.set_fit,"fit_set",return_value=self.fit()):
+            runner.Coordinator(self.source,self.output,tracks=1).process(first_only=True)
+        self.assertEqual([s["cut"] for s in self.calls],[10000.,15.,15.])
+        self.assertEqual([s.get("final",False) for s in self.calls],[False,False,True])
+        self.assertEqual(run93_sets.verify(self.output,self.source,first_only=True)["stable"],1)
+
+    def test_cleanup_only_owned_verified_capture(self):
+        with patch.object(runner.set_replay,"replay",self.replay), \
+             patch.object(runner.set_fit,"fit_set",return_value=self.fit()):
+            runner.Coordinator(self.source,self.source,tracks=1,search_cut=15.).process()
+        write_json(self.base/"workflow.json",dict(sets=dict(debug=False)))
+        write_json(self.base/"configured.json",dict(run_id=self.source.name))
+        write_json(self.source/"verification.json",dict(passed=True,selected=5))
+        write_json(self.source/"termination.json",dict(exit_code=0))
+        with self.assertRaises(ValueError):
+            run93_sets.compact(self.base,self.source)
+        self.assertTrue(self.source.is_dir())
+        for name in ("monitor.html", "alignment.html", "summary.json"):
+            (self.base/name).write_text("test")
+        sibling = self.source.parent/"run-93-other"
+        sibling.mkdir()
+        run93_sets.compact(self.base,self.source)
+        self.assertTrue(sibling.exists())
+        self.assertFalse(self.source.exists())
+        self.assertEqual(len(list((self.base/"set_alignment").glob("*/reconstructed.root"))),5)

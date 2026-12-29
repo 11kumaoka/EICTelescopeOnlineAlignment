@@ -1,0 +1,299 @@
+"""Online alignment by immutable acquisition interval, with independent ACTS replays."""
+import argparse
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
+import json
+import math
+import os
+from pathlib import Path
+import shutil
+import threading
+
+from calibration.alignment import set_fit
+from calibration.alignment.set_intervals import extract, intervals, read
+from calibration.reconstruction import set_replay
+from geometry.mosaix import Geometry
+from research_common import REPO, digest
+
+STRICT = 15.
+DEFAULT_SEARCH_CUT = 10000.
+
+
+def _write(path, value):
+    tmp = path.with_suffix(".tmp")
+    with tmp.open("x") as out:
+        json.dump(value, out, allow_nan=False, separators=(",", ":"))
+    tmp.replace(path)
+
+
+def _positions(geometry):
+    model = Geometry(geometry, pose="corrected")
+    return [list(model.layer_pose(i).translation) +
+            geometry["updates"][0].get(str(i), {}).get("rotation_vector_rad", [0.]*3)
+            for i in range(6)]
+
+
+def _bytes(root):
+    total = 0
+    for directory, _, names in os.walk(root):
+        for name in names:
+            try:
+                total += (Path(directory)/name).stat().st_size
+            except FileNotFoundError:
+                pass  # Another worker has just removed its own trial.
+    return total
+
+
+def _compare(strict, final):
+    if any(strict[k] != final[k] for k in ("events", "resolved", "tracks", "accepted_digest")):
+        raise ValueError("Final ACTS replay did not reproduce the approved selection")
+
+
+class Coordinator:
+    def __init__(self, run, output, *, tracks=100, seconds=None, jobs=2, iterations=12,
+                 search_cut=DEFAULT_SEARCH_CUT, seed_mm=5., policy=None, nominal=None,
+                 build=REPO/"build/step1", debug=False):
+        self.run = Path(run).resolve()
+        self.root = Path(output).resolve()/"set_alignment"
+        manifest = read(self.run/"manifest.json")
+        self.rid = manifest["run_id"]
+        self.number = manifest["config"]["run_number"]
+        self.mask = self.run/"pixel_mask.json"
+        for name in ("geometry.json", "pixel_mask.json"):
+            if digest(self.run/name) != manifest["sha256"][name]:
+                raise ValueError(f"Source changed: {name}")
+        if not (1 <= jobs <= 32 and 1 <= iterations <= 1000 and tracks > 0
+                and STRICT <= search_cut < math.inf and 5. <= seed_mm < math.inf):
+            raise ValueError("Invalid set, iteration, search radius or CKF limits")
+        self.start = read(nominal if nominal else self.run/"geometry.json")
+        _positions(self.start)
+        self.build = Path(build).resolve()
+        self.jobs, self.debug = jobs, debug
+        self.settings = dict(tracks=tracks, seconds=seconds, iterations=iterations,
+                             search_cut=search_cut, strict_cut=STRICT, seed_mm=seed_mm,
+                             policy=set_fit.validate_policy(policy))
+        self.lock = threading.RLock()
+        self.v0 = "v0-"+set_replay.geometry_hash(self.start)
+        self.latest = (-1, self.v0, self.start)
+        self.progress = dict(schema="mosaix-set-alignment-v1", run_id=self.rid, run_number=self.number,
+                             state="RUNNING", track_limit=tracks, sets=[], peak_scratch_bytes=0)
+        self.root.mkdir(parents=True)
+        self.scratch = self.root/("debug" if debug else ".scratch")
+        self.scratch.mkdir()
+        shutil.copyfile(self.mask, self.root/"pixel_mask.json")
+        self.mask = self.root/"pixel_mask.json"
+        if digest(self.mask) != manifest["sha256"]["pixel_mask.json"]:
+            raise ValueError("Changed mask")
+        _write(self.root/"initial.json", dict(geometry=self.start, calibration_id=self.latest[1],
+                                              mask_sha256=digest(self.mask), settings=self.settings))
+        self.report()
+
+    def report(self, row=None, **values):
+        with self.lock:
+            (self.progress if row is None else row).update(values)
+            size = _bytes(self.scratch)
+            self.progress.update(scratch_bytes=size, peak_scratch_bytes=max(
+                size, self.progress["peak_scratch_bytes"]))
+            _write(self.root/"progress.json", self.progress)
+
+    def process(self, *, finished=lambda: True, first_only=False):
+        pending = set()
+
+        def check_source():
+            for task in pending:
+                if task.done():
+                    task.result()
+            return finished()
+
+        try:
+            with ThreadPoolExecutor(max_workers=self.jobs) as pool:
+                for item in intervals(self.run, self.settings["tracks"], self.settings["seconds"],
+                                      finished=check_source):
+                    if len(pending) >= self.jobs:
+                        done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                        for task in done:
+                            task.result()
+                    row = dict(item, history=[], status="QUEUED", tracks=item["selected"])
+                    with self.lock:
+                        self.progress["sets"].append(row)
+                        self.report()
+                    pending.add(pool.submit(self.worker, row))
+                    if first_only:
+                        break
+                for task in pending:
+                    task.result()
+            if not self.progress["sets"]:
+                raise ValueError("No admitted TFs")
+            if not self.debug:
+                self.scratch.rmdir()
+            self.report(state="COMPLETED")
+            return self.progress
+        except Exception as error:
+            self.report(state="FAILED", reason=str(error))
+            raise
+
+    def worker(self, row):
+        # Capture once at job start, not at first hit, not on every iteration.
+        with self.lock:
+            end, initial_id, initial = self.latest
+            if end >= row["first_tf"]:
+                # An earlier job might be descheduled before its first lock.
+                initial_id, initial = self.v0, self.start
+                for prev in reversed(self.progress["sets"][:row["set_id"]]):
+                    if prev["status"] == "STABLE" and prev["last_tf"] < row["first_tf"]:
+                        stored = self.root/f"set-{prev['set_id']:06d}"/"calibration.json"
+                        initial_id, initial = prev["calibration_id"], read(stored)["geometry"]
+                        break
+            self.report(row, initial_id=initial_id, status="RUNNING", positions=_positions(initial))
+        name = f"set-{row['set_id']:06d}"
+        temp = self.scratch/name
+        temp.mkdir()
+        try:
+            stream = temp/"wire.jsonl"
+            extract(self.run, row, stream)
+            common = dict(run_id=self.rid, run_number=self.number, set_id=row["set_id"],
+                          first_tf=row["first_tf"], count=row["last_tf"]-row["first_tf"]+1,
+                          initial_id=initial_id, seed_mm=self.settings["seed_mm"], build=self.build)
+            geometry, status, reason, strict, fit = self.iterate(row, temp, initial, stream, common)
+            gh = set_replay.geometry_hash(geometry)
+            cid = f"{self.rid}-{name}-{gh}"
+            final = temp/"final"
+            final.mkdir()
+            stats = set_replay.replay(final, stream, geometry, self.mask, **common,
+                                      iteration=len(row["history"]), calibration_id=cid,
+                                      status=status, final=True, cut=STRICT, preferred_mm=1.)
+            if strict is not None:
+                _compare(strict, stats)
+            root = final/"reconstructed.root"
+            if not root.stat().st_size or digest(stream) != row["wire_sha256"]:
+                raise ValueError("Missing ROOT output or changed input")
+            record = dict(row, status=status, reason=reason, calibration_id=cid,
+                          positions=_positions(geometry), tracks=stats["tracks"])
+            ready = temp/"ready"
+            ready.mkdir()
+            root.rename(ready/root.name)
+            receipt = dict(record, run_id=self.rid, run_number=self.number, geometry=geometry,
+                           geometry_hash=gh, mask_sha256=digest(self.mask), final=stats,
+                           root_sha256=digest(ready/root.name), fit=fit)
+            _write(ready/"calibration.json", receipt)
+            if read(ready/"calibration.json")["geometry_hash"] != gh:
+                raise ValueError("Calibration readback mismatch")
+            self.report()
+            ready.rename(self.root/name)
+            if not self.debug:
+                shutil.rmtree(temp)
+            with self.lock:
+                if status == "STABLE" and row["last_tf"] > self.latest[0]:
+                    self.latest = (row["last_tf"], cid, geometry)
+                self.report(row, **record)
+            print(name, status, reason, flush=True)
+        except Exception as error:
+            if not self.debug and temp.is_dir():
+                # Keep short failure logs while releasing any full wire and ROOT copies.
+                with (self.root/(name+".log")).open("xb") as out:
+                    for path in temp.rglob("*.log"):
+                        if path.is_file() and not path.is_symlink():
+                            out.write((str(path.relative_to(temp))+"\n").encode())
+                            with path.open("rb") as log:
+                                log.seek(max(0,path.stat().st_size-16384))
+                                out.write(log.read())
+                shutil.rmtree(temp)
+            self.report(row, status="FAILED", reason=str(error))
+            raise
+
+    def iterate(self, row, temp, initial, stream, common):
+        if row["close_reason"] == "end":
+            return initial, "INCOMPLETE", "End of input before limit", None, None
+        stage, geometry, previous = 0, initial, None
+        # Relaxed association is local. No loose fit can become an applied calibration.
+        cut = STRICT if row["initial_id"] != self.v0 else self.settings["search_cut"]
+        highest_update = -1
+        reason = "Iteration limit reached"
+        for i in range(self.settings["iterations"]):
+            trial = temp/f"iteration-{i}"
+            trial.mkdir()
+            stats = set_replay.replay(trial, stream, geometry, self.mask, **common, iteration=i,
+                                      cut=cut, preferred_mm=3. if cut > STRICT else 1.)
+            fit = set_fit.fit_set(trial, set_replay.layer_x_mm(geometry), self.build,
+                                  stage=stage, policy=self.settings["policy"])
+            if fit["tracks"] != stats["tracks"]:
+                raise ValueError("ACTS and Mille track counts differ")
+            lost = previous and cut == previous[0] and stats["tracks"] < .8*previous[1]
+            if lost:
+                fit.update(status="rejected", reason="More than 20% of selected tracks lost",
+                           delta=[[0.]*6 for _ in range(6)])
+            if fit["status"] == "stable" and fit["stage"] < highest_update:
+                fit.update(status="rejected", reason="Previously fitted axes no longer observable")
+            step = dict(stats, iteration=i, cut=cut, **{k:fit[k] for k in (
+                "stage", "reason", "status", "metrics", "delta", "errors", "trials")})
+            if fit["status"] == "stable" and cut > STRICT:
+                step.update(status="trial", reason="Requires strict ACTS replay")
+            self.report(row, history=row["history"]+[step], tracks=stats["tracks"],
+                        positions=_positions(geometry), reason=fit["reason"])
+            if not self.debug:
+                shutil.rmtree(trial)
+            if fit["status"] == "stable" and cut == STRICT:
+                return geometry, "STABLE", fit["reason"], stats, fit
+            previous = (cut, stats["tracks"])
+            if fit["status"] == "update":
+                highest_update = max(highest_update, fit["stage"])
+                try:
+                    geometry = set_replay.compose(geometry, fit["delta"])
+                except ValueError as error:
+                    reason = f"Invalid proposed geometry: {error}"
+                    break
+                stage = fit["next_stage"]
+                if (cut > STRICT and fit["metrics"]["damping"] == 1.
+                        and fit["metrics"]["sigma_scale"] == 1.):
+                    cut = max(STRICT, cut / 10.)
+            elif lost:
+                reason = fit["reason"]
+                break
+            elif cut > STRICT:
+                cut = STRICT if fit["status"] == "stable" else max(STRICT, cut / 10.)
+            elif i == 0 and self.settings["search_cut"] > STRICT:
+                # A previously good geometry can become obsolete after a detector move.
+                cut = self.settings["search_cut"]
+            else:
+                reason = fit["reason"]
+                break
+        return initial, "NOT_CONVERGED", reason+"; retained initial calibration", None, None
+
+
+def source_closed(run):
+    """Require the controller's verified end when following a newly opened run."""
+    path = run/"verification.json"
+    if not path.is_file():
+        return False
+    report = read(path)
+    if not report["passed"] or report["run_id"] != run.name:
+        raise ValueError("Acquisition verification failed")
+    return True
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--follow", action="store_true")
+    parser.add_argument("--first-set", action="store_true")
+    parser.add_argument("--debug", action="store_true")
+    parser.add_argument("--tracks", type=int, default=100)
+    parser.add_argument("--seconds", type=float)
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--iterations", type=int, default=12)
+    parser.add_argument("--search-cut", type=float, default=DEFAULT_SEARCH_CUT)
+    parser.add_argument("--seed-mm", type=float, default=5.)
+    parser.add_argument("--policy", type=Path)
+    parser.add_argument("--nominal", type=Path)
+    opts = vars(parser.parse_args())
+    follow, first = opts.pop("follow"), opts.pop("first_set")
+    run = opts["run"]
+    if opts["policy"]:
+        opts["policy"] = read(opts["policy"])
+    if not follow and read(run/"termination.json")["exit_code"] != 0:
+        raise ValueError("Source run did not terminate cleanly")
+    Coordinator(**opts).process(finished=lambda: not follow or source_closed(run), first_only=first)
+
+
+if __name__ == "__main__":
+    main()

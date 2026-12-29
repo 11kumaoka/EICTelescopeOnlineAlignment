@@ -9,6 +9,8 @@
 #include <edm4eic/RawTrackerHitCollection.h>
 #include <edm4eic/TrackerHitCollection.h>
 #include <edm4hep/EventHeaderCollection.h>
+#include "../alignment/MosaixTrackSet.h"
+#include <optional>
 #include <cstdint>
 #include <vector>
 #include <string>
@@ -50,6 +52,10 @@ private:
   std::string m_auditPath;
   ParameterRef<std::string> m_parentAudit{
       this, "parent_audit", m_auditPath, "Optional parent audit JSONL before child emission"};
+  std::string m_setProvenancePath;
+  ParameterRef<std::string> m_setProvenance{
+      this, "set_provenance", m_setProvenancePath, "Frozen track set metadata for final PODIO output"};
+  std::optional<MosaixSetProvenance> m_setMetadata;
   ParameterRef<double> m_timeResolution_MOSAIX{
       this, "timeResolution_MOSAIX", m_config.timeResolution_MOSAIX,
       "Fallback window width (ns) only for explicitly enabled open windows"};

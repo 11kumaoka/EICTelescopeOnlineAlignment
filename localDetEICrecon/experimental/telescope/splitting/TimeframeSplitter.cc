@@ -291,6 +291,11 @@ TimeframeSplitter::Result TimeframeSplitter::Unfold(const JEvent& parent,JEvent&
     child.Insert(assignment.get());
     assignment.release();
   }
+  if (!m_setProvenance().empty()) {
+    if (!m_setMetadata)
+      m_setMetadata.emplace(Json::parse(std::ifstream(m_setProvenance())));
+    m_setMetadata->annotate(metadata, frame->getParameter<std::string>("MosaixRunID").value());
+  }
   frame->putParameter("MosaixPhysicsEvent", metadata.dump());
   child.Insert(frame.get());
   frame.release();

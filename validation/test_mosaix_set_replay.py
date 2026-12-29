@@ -1,0 +1,218 @@
+"""CPU-only set geometry, source isolation and replay provenance tests."""
+from copy import deepcopy
+import json
+import math
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from calibration.reconstruction import mosaix, set_replay as sr
+from geometry.mosaix import Geometry, load_config
+from geometry.transforms import rotation_exp
+from research_common import REPO
+
+
+def write_rows(path, rows):
+    path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+
+class SetReplayTest(unittest.TestCase):
+    def setUp(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.config = load_config()
+        self.mask = self.root / 'mask.json'
+        self.mask.write_text('[]')
+        self.source = self.root / 'original.jsonl'
+        write_rows(self.source, [dict(timeframe_id=41, hits=[]),
+                                 dict(timeframe_id=42, hits=[[i, 2, 73+i, 172+i, 1] for i in range(6)])])
+        self.kwargs = dict(run_id='run-93-test', run_number=93, set_id=7, first_tf=41,
+                           count=2, iteration=3, initial_id='from-5')
+
+    def test_global_composition_flipped_and_asymmetric(self):
+        self.config['flip_layers_x'] = [3]
+        for tile in self.config['tile_poses']:
+            tile['center_mm'][0] -= .15
+        original = deepcopy(self.config)
+        delta = [[0.] * 6 for _ in range(6)]
+        delta[3] = [1.1, -.5, .4, .01, -.004, .003]
+        first = sr.compose(self.config, delta)
+        model = Geometry(first, pose='corrected')
+        delta[3] = [2., .6, -.3, -.02, .006, .009]
+        second = sr.compose(first, delta)
+        self.assertEqual(self.config, original)
+        self.assertEqual(len(second['updates']), 1)
+        actual = Geometry(second, pose='corrected')
+        pivot = tuple(sum(model.tile_pose(3, j).translation[k] for j in range(12))/12 for k in range(3))
+        self.assertAlmostEqual(sr.layer_x_mm(second)[3], pivot[0] + 2.)
+        for tile in range(12):
+            target = model.tile_pose(3, tile).updated(rotation_exp(delta[3][3:]), delta[3][:3], pivot)
+            for local in [(0., 0., 0.), (.7, -.4, 0.), (.3, .2, .1)]:
+                self.assertLess(math.dist(target.apply(local), actual.tile_pose(3, tile).apply(local)), 1e-10)
+        self.assertEqual(sr.geometry_hash(second), sr.geometry_hash(json.loads(json.dumps(second, sort_keys=True))))
+        self.assertNotEqual(sr.geometry_hash(first), sr.geometry_hash(second))
+
+    def test_large_translation_and_invalid_geometry(self):
+        delta = [[0.] * 6 for _ in range(6)]
+        delta[1] = [12., -15., 13., 0., 0., 0.]
+        shifted = sr.compose(self.config, delta)
+        self.assertEqual(Geometry(shifted, pose='corrected').layer_pose(1).translation, (312., -15., 13.))
+        for invalid in ([0.]*5, [0., 51., 0., 0., 0., 0.], [0., 0., 0., math.nan, 0., 0.],
+                        [-52., 0., 0., 0., 0., 0.]):
+            delta[1] = invalid
+            with self.assertRaises(ValueError):
+                sr.compose(self.config, delta)
+        with self.assertRaises(ValueError):
+            sr.layer_x_mm(dict(self.config, updates=[{}, {}]))
+
+    def test_slice_rejects_cross_set_data(self):
+        for first_tf, count in ((40, 2), (41, 1), (41, 3)):
+            with self.assertRaises(ValueError):
+                sr._rebase(self.source, self.root / f'{first_tf}-{count}', first_tf, count)
+        write_rows(self.source, [dict(timeframe_id=41, active_layer_mask=31, hits=[])])
+        with self.assertRaises(ValueError):
+            sr._rebase(self.source, self.root / 'five', 41, 1)
+
+    def _journals(self, out):
+        (out / 'mille').mkdir()
+        (out / 'mille/v0.bin').write_bytes(b'test')
+        track = dict(states=[dict(residualMM=[.003, -.004])] * 5, chi2=8., ndf=4)
+        rows = [dict(tfID=1, eventID=1, alignmentDecisions=['outlier'], resolvedTracks=[{}], alignmentTracks=[]),
+                dict(tfID=1, eventID=0, alignmentDecisions=['accepted'], resolvedTracks=[track], alignmentTracks=[track])]
+        write_rows(out / 'tracks.jsonl', rows)
+        write_rows(out / 'mille/events.jsonl', [dict(run=93, tf=1, event=i, version=0, sequence=1,
+                                                    tracks=[] if i else [dict(record=0)]) for i in range(2)])
+        return rows
+
+    def test_trial_and_final_use_same_wire_and_configuration(self):
+        original = self.source.read_bytes()
+
+        def fake(build, provider, directory, stream, count, cut, **kw):
+            local = stream.read_text().splitlines()
+            self.assertEqual(local[-1], 'EOS 2')
+            expected = [dict(json.loads(row), timeframe_id=i) for i, row in enumerate(original.splitlines())]
+            self.assertEqual(list(map(json.loads, local[:-1])), expected)
+            self.assertEqual((count, cut, kw['recovery'], kw['mxtf']), (2, 10_000., '1', True))
+            self.assertEqual(kw['write_podio'], kw['child_audit'])
+            self.assertIn('-PMosaixMille:versioned=0', kw['extra'])
+            self.assertIn('-PMosaixTimeframeSplitter:max_residual=5.0', kw['extra'])
+            self.assertFalse(any('mailbox' in opt for opt in kw['extra']))
+            policy = json.loads((directory/'alignment.json').read_text())
+            self.assertEqual((policy['mode'], policy['fixed_layers'], policy['max_outliers'],
+                              policy['min_layers'], policy['require_endpoints']), ('xyzrxyz', [], 1, 5, True))
+            self._journals(directory)
+
+        with patch.object(sr, 'reconstruct', side_effect=fake), patch.object(sr.subprocess, 'run') as verify:
+            def run(name, **extra):
+                return sr.replay(self.root/name, self.source, self.config, self.mask,
+                                 cut=10_000., **self.kwargs, **extra)
+
+            result = run('trial')
+            verify.assert_not_called()
+            self.assertEqual((result['events'], result['resolved'], result['tracks']), (2, 2, 1))
+            self.assertEqual(result['chi2_ndf'], 2.)
+            self.assertAlmostEqual(result['residual_um'], math.sqrt(12.5))
+            self.assertEqual(result, run('final', final=True, calibration_id='cal-7', status='STABLE'))
+            verify.assert_called_once()
+            with self.assertRaises(ValueError):
+                run('trial')
+            with self.assertRaises(ValueError):
+                run('no-id', final=True)
+        self.assertEqual(original, self.source.read_bytes())
+        self.assertFalse(list(self.root.rglob('wire.jsonl')))
+        self.assertFalse((self.root/'trial/provenance.json').exists())
+        meta = json.loads((self.root/'final/provenance.json').read_text())
+        self.assertEqual(meta['geometryHash'], sr.geometry_hash(self.config))
+        self.assertEqual((meta['initialCalibrationID'], meta['appliedCalibrationID']), ('from-5', 'cal-7'))
+
+    def test_stats_validate_journals_and_digest(self):
+        rows = self._journals(self.root)
+        def stats():
+            return sr._statistics(self.root, 2, 93)
+        original = stats()
+        write_rows(self.root/'tracks.jsonl', reversed(rows))
+        self.assertEqual(stats(), original)
+        rows[1]['alignmentTracks'][0]['states'][0]['residualMM'][0] *= -1
+        write_rows(self.root/'tracks.jsonl', rows)
+        self.assertNotEqual(stats()['accepted_digest'], original['accepted_digest'])
+        write_rows(self.root/'mille/events.jsonl', [])
+        with self.assertRaises(ValueError):
+            stats()
+
+    def test_trial_native_command_without_root_or_mailbox(self):
+        def ready(path, proc):
+            endpoint = launch.call_args.args[0][-1].removeprefix('mosaix-mxtf-ack:')
+            path.write_text(json.dumps(dict(schema='telescope-zmq-source-ready-v1', protocol='ack-v3',
+                                           payload_encoding='mxtf-flatbuffers', flatbuffer_identifier='MXTF',
+                                           advertised_endpoint=endpoint, run_number=93, integration_window_ps=50_000_000)))
+            (self.root/'eos.json').write_text(json.dumps(dict(data_messages_emitted=2, eos_sequence=2)))
+
+        with (patch.object(mosaix, 'environment', return_value={}),
+              patch.object(mosaix, 'wait_ready', side_effect=ready),
+              patch.object(mosaix.subprocess, 'Popen') as launch,
+              patch.object(mosaix.subprocess, 'run')):
+            launch.return_value.__enter__.return_value.wait.return_value = 0
+            mosaix.reconstruct(self.root, self.root/'provider', self.root, self.source, 2, 10_000.,
+                               mxtf=True, run_number=93, run_id='run-93-test', write_podio=False, recovery='1')
+        command = launch.call_args.args[0]
+        self.assertEqual(launch.call_args.kwargs['env']['MOSAIX_RECOVERY_TRACKING'], '1')
+        self.assertIn('-PMosaixTracking:MosaixCKF:Chi2CutOff=10000.0', command)
+        self.assertIn('-Ptelescope_zmq_source:run_id=run-93-test', command)
+        self.assertIn('-Ptelescope_zmq_source:alignment_first_sequence=2', command)
+        self.assertFalse(any('podio' in arg or 'mailbox' in arg for arg in command))
+
+    def test_readback_checks_every_parent_including_empty(self):
+        rows = self._journals(self.root)
+        spec = dict(firstTF=41, count=2, runNumber=93, sourceRunID='run-93-test', events=2,
+                    trackSetID=7, initialCalibrationID='cal-5', appliedCalibrationID='cal-7',
+                    geometryHash=sr.geometry_hash(self.config), alignmentIteration=3, alignmentStatus='STABLE')
+        parents = [dict(tfID=i, inputSequence=i, run=93, alignmentVersion=0, children=2*i) for i in range(2)]
+        write_rows(self.root/'parents.jsonl', parents)
+        write_rows(self.root/'children.jsonl', reversed(rows))
+
+        class Frame:
+            def __init__(self, **extra):
+                self.meta = dict(spec, run=93, tfID=1, inputSequence=1, alignmentVersion=0,
+                                 originalTFID=42, **extra)
+
+            def get_parameter(self, name):
+                return spec['sourceRunID'] if name == 'MosaixRunID' else json.dumps(self.meta)
+
+        frames = [Frame(eventID=i) for i in range(2)]
+        with patch.object(sr, 'verify_frame') as check:
+            sr._verify_frames(self.root, spec, frames)
+            self.assertEqual([item.args[2]['eventID'] for item in check.call_args_list], [0, 1])
+            for bad in (frames[:1], frames * 2):
+                with self.assertRaises(ValueError):
+                    sr._verify_frames(self.root, spec, bad)
+            for k, bad in [('geometryHash', 'bad'), ('originalTFID', 41), ('appliedCalibrationID', 'cal-8')]:
+                frames[0].meta[k] = bad
+                with self.assertRaises(ValueError):
+                    sr._verify_frames(self.root, spec, frames)
+                frames[0] = Frame(eventID=0)
+            write_rows(self.root/'parents.jsonl', parents[1:])
+            with self.assertRaises(ValueError):
+                sr._verify_frames(self.root, spec, frames)
+
+    def test_metadata_only_when_no_children(self):
+        (self.root/'mille').mkdir()
+        for name in ('tracks.jsonl', 'mille/events.jsonl', 'children.jsonl'):
+            (self.root/name).touch()
+        write_rows(self.root/'parents.jsonl', [dict(tfID=0, inputSequence=0, run=93, alignmentVersion=0, children=0)])
+        data = sr._statistics(self.root, 1, 93)
+        self.assertEqual((data['events'], data['tracks'], data['chi2_ndf'], data['residual_um']), (0, 0, None, None))
+        sr._verify_frames(self.root, dict(runNumber=93, events=0, count=1), ())
+
+    @unittest.skipUnless(shutil.which('eicrecon') and (REPO/'build/step1/streaming_zeromq/MosaixMxtfSender').exists()
+                         and (REPO/'result/libalgorithms_tracking.so').exists(), 'Requires EIC runtime and built plugins')
+    def test_eic_replay(self):
+        trial = sr.replay(self.root/'trial', self.source, self.config, self.mask, **self.kwargs)
+        self.assertGreater(trial['events'], 0)
+        self.assertFalse((self.root/'trial/reconstructed.root').exists())
+        final = sr.replay(self.root/'final', self.source, self.config, self.mask, **self.kwargs,
+                          final=True, calibration_id='cal-7', status='STABLE')
+        self.assertEqual(trial, final)
+        self.assertTrue((self.root/'final/reconstructed.root').is_file())

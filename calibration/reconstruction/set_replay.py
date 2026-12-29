@@ -1,0 +1,285 @@
+"""Replay an immutable MOSAIX track set with one DD4hep geometry per ACTS process."""
+from collections import Counter
+from copy import deepcopy
+import hashlib
+import json
+import math
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+
+from calibration.alignment.mosaix_envelope import fit_air_envelope
+from calibration.mosaix_tf_audit import unsigned
+from calibration.reconstruction.mosaix import reconstruct
+from calibration.reconstruction.mosaix_podio import verify_frame
+from geometry.mosaix import Geometry, LAYERS, TILES
+from geometry.mosaix.model import finite_vector
+from geometry.transforms import multiply, rotation_exp, rotation_log, transpose
+from research_common import REPO, digest, write_json
+
+
+def geometry_hash(geometry):
+    encoded = json.dumps(geometry, allow_nan=False, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _corrected(geometry):
+    if len(geometry.get('updates', [])) > 1:
+        raise ValueError('Set replay requires one unambiguous geometry pose')
+    return Geometry({**geometry, 'updates': geometry.get('updates') or [{}]}, pose='corrected')
+
+
+def _center(model, layer):
+    # MosaixMille::writeTrack uses the current mean of all 12 sensor origins.
+    points = [model.tile_pose(layer, j).translation for j in range(TILES)]
+    return tuple(math.fsum(axis) / TILES for axis in zip(*points))
+
+
+def layer_x_mm(geometry):
+    model = _corrected(geometry)
+    return [_center(model, i)[0] for i in range(LAYERS)]
+
+
+def compose(geometry, delta):
+    """Apply six global [dx,dy,dz,rx,ry,rz] increments in mm and radians."""
+    if len(delta) != LAYERS:
+        raise ValueError('Expected a correction for each of the six MOSAIX layers')
+    current, nominal = _corrected(geometry), Geometry(geometry)
+    result = deepcopy(geometry)
+    updates = {}
+    result['updates'] = [updates]
+    result['layer_x_mm'] = []
+    for i, change in enumerate(delta):
+        finite_vector(change, 6, 'global layer correction')
+        frame = current.layer_pose(i).updated(rotation_exp(change[3:]), change[:3], _center(current, i))
+        # Move the Air module along X too, so even large longitudinal changes
+        # do not inflate the module or cross into the next bounding tube.
+        x, y, z = frame.translation
+        result['layer_x_mm'].append(x)
+        relative = multiply(frame.rotation, transpose(nominal.layer_pose(i).rotation))
+        updates[str(i)] = dict(translation_mm=[0., y, z], rotation_vector_rad=list(rotation_log(relative)))
+    return fit_air_envelope(result)
+
+
+def _rebase(stream, target, first_tf, count):
+    """Copy a complete slice, changing only the sender's local TF number."""
+    n = 0
+    with stream.open('rb') as rows, target.open('x') as out:
+        for raw in rows:
+            row = json.loads(raw)
+            if n >= count or unsigned(row['timeframe_id']) != first_tf + n:
+                raise ValueError('Non-contiguous or extra MOSAIX parent in track set')
+            if row.get('active_layer_mask', 63) != 63 or not isinstance(row['hits'], list):
+                raise ValueError('Set replay requires six active layers and an MXTF hit array')
+            row['timeframe_id'] = n
+            out.write(json.dumps(row, allow_nan=False, separators=(',', ':')) + '\n')
+            n += 1
+        if n != count:
+            raise ValueError('Truncated MOSAIX track set')
+        out.write(f'EOS {n}\n')
+
+
+def _statistics(directory, count, run_number):
+    """Check the ACTS and Mille journals, including children with no selected tracks."""
+    accepted = resolved = 0
+    ratios, squares, fingerprints = [], [], []
+    decisions = Counter()
+    events = {}
+    with (directory / 'tracks.jsonl').open('rb') as rows:
+        for row in map(json.loads, rows):
+            key = unsigned(row['tfID']), unsigned(row['eventID'])
+            tracks = row['alignmentTracks']
+            if key in events or key[0] >= count:
+                raise ValueError('Duplicate or out-of-range ACTS event')
+            if (len(row['resolvedTracks']) != len(row['alignmentDecisions'])
+                    or row['alignmentDecisions'].count('accepted') != len(tracks)):
+                raise ValueError('Inconsistent ACTS track selection')
+            events[key] = len(tracks)
+            decisions.update(row['alignmentDecisions'])
+            resolved += len(row['resolvedTracks'])
+            accepted += len(tracks)
+            for i, track in enumerate(tracks):
+                if track['ndf'] <= 0 or track['chi2'] < 0 or len(track['states']) not in (5, 6):
+                    raise ValueError('Invalid selected ACTS track')
+                # Worker scheduling can change event order, never the selected
+                # measurements, fitted states, outliers or per-track statistics.
+                payload = json.dumps([*key, i, track], sort_keys=True, allow_nan=False, separators=(',', ':'))
+                fingerprints.append(hashlib.sha256(payload.encode()).digest())
+                ratios.append(track['chi2'] / track['ndf'])
+                # Both local coordinates of smoothed (biased) measurement
+                # residuals. Outliers have no measurement state in this list.
+                for state in track['states']:
+                    u, v = state['residualMM']
+                    squares.append(u * u + v * v)
+    chisq, sumsq = math.fsum(ratios), math.fsum(squares)
+    if not math.isfinite(chisq + sumsq):
+        raise ValueError('Non-finite ACTS track statistics')
+    total = len(events)
+    record = 0
+    with (directory / 'mille/events.jsonl').open('rb') as rows:
+        for row in map(json.loads, rows):
+            if (row['run'] != run_number or row['version'] != 0 or row['sequence'] != row['tf']
+                    or events.pop((row['tf'], row['event']), None) != len(row['tracks'])):
+                raise ValueError('ACTS/Mille event or selection mismatch')
+            for track in row['tracks']:
+                if unsigned(track['record']) != record:
+                    raise ValueError('Out-of-order Mille records')
+                record += 1
+    if events or record != accepted or (accepted and not (directory / 'mille/v0.bin').stat().st_size):
+        raise ValueError('Incomplete Mille journal or binary')
+    return dict(events=total, resolved=resolved, tracks=accepted, decisions=dict(decisions),
+                accepted_digest=hashlib.sha256(b''.join(sorted(fingerprints))).hexdigest(),
+                chi2_ndf=chisq / accepted if accepted else None,
+                residual_um=1_000 * math.sqrt(sumsq / (2 * len(squares))) if squares else None)
+
+
+def _offsets(stream):
+    """Index byte positions only. JANA workers need not write in TF order."""
+    offsets = {}
+    while True:
+        pos = stream.tell()
+        row = stream.readline()
+        if not row:
+            return offsets
+        obj = json.loads(row)
+        key = unsigned(obj['tfID']), unsigned(obj['eventID'])
+        if key in offsets:
+            raise ValueError('Duplicate MOSAIX child event')
+        offsets[key] = pos
+
+
+def _verify_frames(directory, spec, frames):
+    with (directory / 'children.jsonl').open('rb') as children, (directory / 'tracks.jsonl').open('rb') as tracks:
+        child_pos, track_pos = _offsets(children), _offsets(tracks)
+        expected = {}
+        with (directory / 'parents.jsonl').open('rb') as parents:
+            for row in map(json.loads, parents):
+                tf = unsigned(row['tfID'])
+                if (tf >= spec['count'] or tf in expected or row['run'] != spec['runNumber']
+                        or row['alignmentVersion'] != 0 or row['inputSequence'] != tf):
+                    raise ValueError('Invalid parent in final set replay')
+                expected[tf] = unsigned(row['children'])
+        if (len(expected) != spec['count'] or sum(expected.values()) != len(child_pos)
+                or child_pos.keys() != track_pos.keys() or len(child_pos) != spec['events']):
+            raise ValueError('Incomplete parent or child audit for final replay')
+        for frame in frames:
+            meta = json.loads(str(frame.get_parameter('MosaixPhysicsEvent')))
+            key = tf, event = unsigned(meta['tfID']), unsigned(meta['eventID'])
+            if (str(frame.get_parameter('MosaixRunID')) != spec['sourceRunID']
+                    or any(meta.get(k) != spec[k] for k in (
+                        'sourceRunID', 'trackSetID', 'initialCalibrationID', 'appliedCalibrationID',
+                        'geometryHash', 'alignmentIteration', 'alignmentStatus'))
+                    or meta['originalTFID'] != spec['firstTF'] + tf or meta['alignmentVersion'] != 0
+                    or meta['run'] != spec['runNumber'] or key not in child_pos or event >= expected.get(tf, 0)):
+                raise ValueError('PODIO event outside its set or incorrect applied calibration')
+            children.seek(child_pos.pop(key))
+            tracks.seek(track_pos.pop(key))
+            verify_frame(frame, meta, json.loads(children.readline()), json.loads(tracks.readline()))
+        if child_pos:
+            raise ValueError('Missing final PODIO events')
+
+
+def _verify_root(directory):
+    """Finalize and read back the new file in a separate ROOT process."""
+    import ROOT
+    from podio import root_io
+
+    spec = json.loads((directory / 'set.json').read_text())
+    path = str(directory / 'reconstructed.root')
+    ROOT.gSystem.Load('libedm4eic')
+    if not Path(path).is_file():
+        raise ValueError('Missing final PODIO file')
+    with ROOT.TFile.Open(path, 'UPDATE') as output:
+        if output.TestBit(ROOT.TFile.kRecovered) or not output.Get('podio_metadata'):
+            raise ValueError('Missing PODIO metadata or recovered ROOT file')
+        tree = output.Get('events')
+        if (tree.GetEntries() if tree else 0) != spec['events']:
+            raise ValueError('Incorrect number of final PODIO events')
+        # Also identify a metadata-only file when no parent produced a child.
+        output.cd()
+        if ROOT.TObjString(json.dumps(spec, sort_keys=True)).Write('MosaixTrackSet') <= 0:
+            raise ValueError('Could not write MOSAIX track set metadata')
+    with ROOT.TFile.Open(path) as result:
+        if (result.TestBit(ROOT.TFile.kRecovered)
+                or json.loads(str(result.Get('MosaixTrackSet').GetString())) != spec):
+            raise ValueError('Incorrect file-level MOSAIX set metadata')
+    reader = root_io.Reader(path)
+    _verify_frames(directory, spec, reader.get('events') if spec['events'] else ())
+
+
+def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, first_tf, count,
+           iteration, calibration_id='', initial_id='', status='TRIAL', final=False, seed_mm=5.,
+           preferred_mm=1., cut=15., workers=1, build=None, provider=None):
+    """One set, one local snapshot (version 0), no mailbox or live geometry changes.
+
+    The caller owns a fresh scratch directory and retains only the verified
+    reconstructed.root from the final pass. The immutable source is never edited.
+    """
+    directory = Path(directory).resolve()
+    directory.mkdir(exist_ok=True)
+    if any(directory.iterdir()):
+        raise ValueError('Set replay requires a fresh scratch directory')
+    for value in (set_id, first_tf, iteration, run_number, count):
+        unsigned(value)
+    if not count or first_tf + count > 2**64 or not run_id or (final and not calibration_id):
+        raise ValueError('Invalid track set identity or missing final calibration ID')
+    finite_vector([seed_mm, cut], 2, 'tracking thresholds', positive=True)
+    if not 0 <= preferred_mm < seed_mm or workers < 1:
+        raise ValueError('Invalid preferred seed search or worker count')
+    build = Path(build or REPO / 'build/step1').resolve()
+    provider = Path(provider or REPO / 'result/libalgorithms_tracking.so').resolve()
+    mask = Path(mask).resolve(strict=True)
+    _corrected(geometry).compact(acts_metadata=True).write(
+        directory / 'reconstruction.xml', encoding='utf-8', xml_declaration=True)
+    write_json(directory / 'alignment.json', dict(
+        schema='mosaix-layer-rigid-v1', active_layers=list(range(LAYERS)), target_layers=list(range(LAYERS)),
+        fixed_layers=[], min_layers=5, require_endpoints=True, max_outliers=1, mode='xyzrxyz'))
+    options = [
+        '-Pmosaix_split_timeframes=1',
+        '-PMosaixSplitting:MosaixHitReconstruction:enableClustering=1',
+        f'-PMosaixSplitting:MosaixHitReconstruction:pixel_mask_file={mask}',
+        f'-PMosaixSplitting:alignmentConfig={directory}/alignment.json',
+        '-PMosaixTimeframeSelection:max_raw_hits_per_tf=1000',
+        '-PMosaixTimeframeSplitter:event_identification=time',
+        f'-PMosaixTimeframeSplitter:max_residual={seed_mm}',
+        f'-PMosaixTimeframeSplitter:preferred_seed_residual_mm={preferred_mm}',
+        '-PMosaixTimeframeSplitter:min_track_hits=3',
+        '-PMosaixTimeframeSplitter:search_time_ns=50000',
+        '-PMosaixTimeframeSplitter:search_window_range=1',
+        '-PMosaixTimeframeSplitter:tracking_layer_mask=63',
+        '-PMosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask=63',
+        '-PMosaixMille:versioned=0',
+    ]
+    if final:
+        spec = dict(sourceRunID=run_id, runNumber=run_number, trackSetID=set_id, firstTF=first_tf,
+                    count=count, initialCalibrationID=initial_id, appliedCalibrationID=calibration_id,
+                    geometryHash=geometry_hash(geometry), alignmentIteration=iteration, alignmentStatus=status,
+                    sourceWireSHA256=digest(stream), maskSHA256=digest(mask), ckfChi2Cut=cut,
+                    seedRadiusMM=seed_mm, preferredSeedRadiusMM=preferred_mm)
+        write_json(directory / 'provenance.json', spec)
+        options.extend([f'-PMosaixTimeframeSplitter:set_provenance={directory}/provenance.json',
+                        f'-PMosaixTimeframeSplitter:parent_audit={directory}/parents.jsonl'])
+    with TemporaryDirectory(dir=directory) as temp:
+        local = Path(temp) / 'wire.jsonl'
+        _rebase(Path(stream), local, first_tf, count)
+        reconstruct(build, provider, directory, local, count, cut, workers=workers, extra=options,
+                    mxtf=True, run_id=run_id, run_number=run_number, recovery='1',
+                    write_podio=final, child_audit=final)
+    stats = _statistics(directory, count, run_number)
+    if final:
+        write_json(directory / 'set.json', dict(spec, events=stats['events'], resolvedTracks=stats['resolved'],
+                                                acceptedTracks=stats['tracks'], acceptedDigest=stats['accepted_digest']))
+        log_path = directory / 'verify.log'
+        try:
+            with log_path.open('x') as log:
+                subprocess.run([sys.executable, '-B', '-m', 'calibration.reconstruction.set_replay', str(directory)],
+                               cwd=REPO, stdout=log, stderr=subprocess.STDOUT, check=True)
+        except subprocess.CalledProcessError as exc:
+            reason = log_path.read_text(errors='replace').strip().splitlines()[-1:]
+            raise RuntimeError(f'PODIO verification failed in {directory}: {" ".join(reason)}') from exc
+    return stats
+
+
+if __name__ == '__main__':
+    _verify_root(Path(sys.argv[1]))

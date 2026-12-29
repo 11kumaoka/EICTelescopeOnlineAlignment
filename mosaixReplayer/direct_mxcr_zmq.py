@@ -32,7 +32,7 @@ def stop_sender(process):
 
 def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Policy(),
             idle_ms=10000, mxtf_ready=None, active_layers=range(6), hit_options=None, profile_stream=False,
-            daq_planes=None, skip_reversed_stf=False):
+            daq_planes=None, skip_reversed_stf=False, compact_stream=False):
     if skip_reversed_stf and hit_options is not None:
         raise ValueError('Skipping reversed STF requires periodic-trigger synchronization')
     width_ps = None
@@ -50,9 +50,13 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
         write_json(output/'daq_planes.json', dict(daq_planes=daq_planes, endpoints=endpoints))
     with zmq.Context() as zmq_context, ExitStack() as stack:
         audit = stack.enter_context((output / 'audit.jsonl').open('x'))
-        parents = stack.enter_context((output / 'parents.jsonl').open('x'))
-        latencies = stack.enter_context((output / 'latencies.jsonl').open('x'))
-        wire = stack.enter_context((output/'wire.jsonl').open('x')) if profile_stream else None
+        parents = latencies = wire = None
+        if not compact_stream:
+            parents = stack.enter_context((output / 'parents.jsonl').open('x'))
+            latencies = stack.enter_context((output / 'latencies.jsonl').open('x'))
+        if profile_stream:
+            # A live set reader must see the projection before the sender publishes the TF.
+            wire = stack.enter_context((output / 'wire.jsonl').open('x', buffering=1 if compact_stream else -1))
 
         windows = (WindowLog(stack, output / 'subtf-windows.jsonl', active, run, ready.get('run_id'))
                    if mxtf_ready is not None else None)
@@ -60,6 +64,10 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
         acquisition = AcquisitionLog(stack, output, run, ready.get('run_id')) if windows else None
 
         def report(row):
+            # Keep all issues and exclusions, including the per-trigger coverage proof.
+            if compact_stream and (row.get('kind') in ('trigger', 'heartbeat', 'readout_status')
+                                   or row.keys() == {'progress'}):
+                return
             print(json.dumps(row), file=audit)
 
         if hit_options is not None:
@@ -96,8 +104,10 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
         clean = True
 
         def send(parent, projected, closed_at):
-            line = json.dumps(parent, separators=(',', ':')) + '\n'
-            parents.write(line)
+            if parents is not None or projected is None:
+                line = json.dumps(parent, separators=(',', ':')) + '\n'
+                if parents is not None:
+                    parents.write(line)
             if projected is not None:
                 line = json.dumps(projected, separators=(',', ':')) + '\n'
             if wire is not None:
@@ -108,9 +118,10 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
             process.stdin.flush()
             if windows is not None:
                 windows.append(parent)
-            print(json.dumps(dict(index=parent['frame']['index'],
-                                  boundary_received_ns=closed_at,
-                                  enqueued_ns=time.monotonic_ns())), file=latencies)
+            if latencies is not None:
+                print(json.dumps(dict(index=parent['frame']['index'],
+                                      boundary_received_ns=closed_at,
+                                      enqueued_ns=time.monotonic_ns())), file=latencies)
 
         def publish(now, *, eos=False):
             for parent, closed_at in builder.ready(now, eos=eos):
@@ -185,6 +196,8 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
                       elapsed_s=(end - (first_rx or started)) / 1e9,
                       first_receive_ns=first_rx, transport_eos_ns=end,
                       builder_peak_rss_kib=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+        if compact_stream:
+            result['compact_stream'] = True
         if skip_reversed_stf:
             result['skipped_reversed_stf'] = stats['skipped_reversed_stf']
         result[f'{encoding.lower()}_sender_peak_rss_kib'] = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
@@ -214,6 +227,8 @@ def main():
     parser.add_argument('--timeout-ms', type=int, default=100)
     parser.add_argument('--counter-lag-windows', type=int, default=64)
     parser.add_argument('--profile-stream', action='store_true', help='Journal MXTF projections and ACK times')
+    parser.add_argument('--compact-stream', action='store_true',
+                        help='Omit parent copies, latency and routine audit rows. Keep exclusions and errors.')
     parser.add_argument('--sync-mode', choices=('periodic-trigger', 'hit-correlation'),
                         default='periodic-trigger')
     parser.add_argument('--skip-reversed-stf', action=argparse.BooleanOptionalAction, default=None,
@@ -261,7 +276,8 @@ def main():
                          downstream=args.output_endpoint, run=args.run_number, active_layers=active,
                          policy=Policy(args.wait_ms, args.progress_windows, args.timeout_ms,
                                        args.counter_lag_windows), idle_ms=args.idle_ms, hit_options=hit, profile_stream=args.profile_stream,
-                         daq_planes=config.get('daq_planes'), skip_reversed_stf=args.skip_reversed_stf)
+                         daq_planes=config.get('daq_planes'), skip_reversed_stf=args.skip_reversed_stf,
+                         compact_stream=args.compact_stream)
         print(json.dumps(result))
     except (OSError, ValueError, KeyError, subprocess.SubprocessError, zmq.ZMQError) as error:
         parser.exit(1, f'{error}\n')

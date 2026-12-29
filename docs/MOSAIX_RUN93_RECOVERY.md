@@ -7,16 +7,39 @@
 | リポジトリのルートで実行するコマンド | 用途 |
 |---|---|
 | `bash validation/start_run93_recovery.sh --check` | ホストで6本の入力、Geometry、マスク、設定と生成XMLを照合する。再生しない |
-| `bash validation/start_run93_recovery.sh --freeze` | 全変更を使い、補正後の初期形状をv0に固定して1回再生する。Mille出力を作り、オンラインの更新を止める |
-| `bash validation/start_run93_recovery.sh` | 粗合わせ後、既定では時間上限を設けず、採用100本ごとにフィットする。独立データによる承認後だけGeometryを更新する |
+| `bash validation/start_run93_recovery.sh --freeze` | 概算座標をv0に固定し、取得処理だけを比較する。Setの反復を停止する |
+| `bash validation/start_run93_recovery.sh` | 概算座標から開始。採用100本を目安に、同じ区間でACTSとMillepedeを繰り返す。時間上限なし |
 | `bash validation/start_run93_recovery.sh --tracks 150` | 採用150本ごとに独立にフィットする。以降の起動には引き継がない |
-| `bash validation/start_run93_recovery.sh --direct --tracks 100` | 粗合わせを省略し、概算座標からオンライン処理を試す |
+| `bash validation/start_run93_recovery.sh --direct --tracks 100` | 比較用の旧方式。同じSetの再処理は行わない |
 | `bash validation/start_run93_recovery.sh --tracks 100 --set-seconds 5` | 100本または取得時間5秒の早い方で区切る。秒数は任意指定 |
 | `bash validation/start_run93_recovery.sh --compare` | surveyを除く下表の8通りを順にv0固定で再生する。各回のモニターをHTMLに保存する。8回分の時間とディスクを必要とする |
 
-標準の対話実行ではビルド、CTest、実Pede試験、実測画素による単独試験を先に行う。TF 56138 では内部のL2を除いた5点で作った10行を検査する。TF 8813 では逆方向の動作、TF 45148 では微分検査の記録を調べる。これらはバックグラウンドを除き時刻をそろえた試験で、本番のイベント数に加算しない。再生が始まるとブラウザが開く。出力は `result/run000093/<profile>-*/` に残る。完了後もモニターは開いたままで、Ctrl+C で閉じる。
+標準の対話実行ではビルド、CTest、実Pede試験、実測画素による単独試験を先に行う。TF 56138 では内部のL2を除いた5点で作った10行を検査する。TF 8813 では逆方向の動作、TF 45148 では微分検査の記録を調べる。これらはバックグラウンドを除き時刻をそろえた試験で、本番のイベント数に加算しない。再生が始まるとブラウザが開く。出力は `result/run000093/<profile>-*/` に残る。標準実行では完了後に保存版のモニターを開いて配信を終了する。
 
-## Seed探索とTrack Setの使い分け
+## 標準のTrack Set処理
+
+1. 取得中は最初のGeometryで区間を決める。Xは250、300、350、375、400、450 mm。Y、Z、回転補正はゼロ。センサーの向き、タイル配置、マスクは維持する。事前のCoarse Alignmentは実行しない。
+2. 採用数が目標に達した親TFの末尾で閉じる。同じTFを分割しないため、100本を超えることがある。任意の `--set-seconds S` は50 µs単位で、子イベントがゼロのTFも含め、区間の先頭TFからの取得時間で区切る。上限に達したTFは次のSetに入れる。時間で閉じた短いSetにも同じ判定を行う。入力終了時の端数は INCOMPLETE として初期Geometryで再構成する。
+3. Set処理の開始時点で、取得順が前の安定版のうち最新のものを初期値にする。処理中のSetの初期値は変更しない。AとBのデータを混ぜず、遅れて完了したAで新しい安定版を上書きしない。並列数は `--jobs 2`、反復上限は `--iterations 12` が既定。
+4. Set内の元のMXTFを毎回入力し、クラスタリング、時間選別、Seed探索、ACTS、Milleの方程式作成をやり直す。前回の飛跡がなかったTFも対象。採用本数が変わっても区間は動かさない。端のL0とL5を含む5層以上を要求し、内部のOutlierは1点まで許容する。外れた測定は方程式に入れない。
+5. 精度が足りる範囲で Y/Z、Y/Z/Rx、X/Y/Z/Rx、全6軸を試す。全層を対象に、座標系の自由度を制約する。固定層は設けない。同じSetを親TF単位の5群に分け、各群を除いて求めた補正の効果をその群の6層飛跡で評価する。少なくとも15個の異なる6層TFが必要。別Setの測定値は使わない。
+6. 候補の改善量から標準誤差の3倍を引いた値が0.01を超えたときだけ試行する。補正は1回につきX方向7.5 mmまたは最小層間隔の30%の小さい方、Y/Z方向0.5 mm、回転各6 mradを上限に全成分を同じ倍率で抑える。数cmのずれに対しても、同じ粒子を観測できる範囲と傾きの分布が必要。絶対位置やビーム軸方向の絶対スケールには測量が必要になる。
+7. 最終判定は元の測定誤差、CKFの1点のχ²上限15、Pede警告なし、Milleのχ²/NDFが1.25以下、交差検証とパラメータ精度が基準内であることを要求する。収束したGeometryでACTSをもう一度実行し、採用されたTrackの状態と最終ROOTを照合して STABLE とする。棄却、観測していた自由度の喪失、反復上限の場合は NOT_CONVERGED と記録し、Set開始時のGeometryを使用する。再構成やファイルの検証エラーは FAILED として停止する。
+
+初回のSeed探索半径は3 mm、次に5 mm。精密処理では1 mm、次に5 mm。初回の `--search-cut 10000` は大きな初期ずれを想定した試験値で、無次元のCKFの1点のχ²上限。安定版を継承したときは15から始める。測定の大量棄却を避けるためPedeの試行でのみ誤差を一律拡大する場合がある。相対重みは保ち、元の誤差で独立計算した解と共分散を照合する。誤差を拡大したまま安定版にはできない。
+
+## 結果の確認と保存
+
+- MonitoringのAlignmentタブでTrack setsを選び、反復ごとの採用数、χ²、交差検証、補正量、Pedeの状態を確認する。取得側のEvent displayとSnapshot statisticsはv0を表示する。取得時の `alignment.online=false` は旧方式の更新を止める設定で、別プロセスのSet処理は動作する。
+- 出力先は `result/run000093/sets-*/`。通常は `set_alignment/set-000000/` などに最終版の `reconstructed.root` と `calibration.json` の組を残す。Setごとの結果は別ファイルで保持する。小さな反復履歴、初期値、マスク、検証結果、`alignment.html`、`monitor.html` も残す。
+- ROOTの `MosaixPhysicsEvent` にある `sourceRunID`、`originalTFID`、`eventID` で元データと対応付ける。`trackSetID`、`initialCalibrationID`、`appliedCalibrationID`、`geometryHash`、`alignmentIteration`、`alignmentStatus` が較正履歴。再生内の `tfID` は0始まり、`alignmentVersion` は各スナップショット内で0になる。ファイル内の `MosaixTrackSet` にも較正情報を記録する。
+- 試行のROOTは作らない。初回取得の一時ファイルは全Setの検証とHTML保存が成功した後で自動削除する。既存のRunは削除しない。障害時は取得資料を保存する。`--debug` は新規の一時データも保持する。保存済みの入力を再利用するには `bash validation/start_run93_recovery.sh --from-run RUN_DIR --first-set` を使う。RUN_DIRには同じチェックアウト内のMXTF、親TF、Milleと時刻の記録があるRunを指定する。この場合、区間は保存済みの採用数から決め、再Trackingは概算座標から行う。保存版は `alignment.html` のみ作成する。
+
+## 旧方式の比較資料
+
+以下は旧方式の挙動と過去のRunの記録。標準実行の設定や収束実績には適用しない。
+
+### Seed探索と旧Track Set処理
 
 SeedはACTSのCKFに渡す飛跡の初期値。ePIC中央検出器用の[TrackSeeding](https://eic.github.io/knowledge-guide/docs/eicrecon/tracking.html)は磁場中のらせんに適合する3点を集める。このテレスコープでは `splitting/TrackCandidateFinder.cc` が同じ子イベント内の3〜6層の点を選び、`splitting/MosaixSeed_factory.h` がビーム軸Xに対するYとZの直線を作る。運動量には既定の q/p = −1 GeV⁻¹ を仮定する。
 
@@ -27,9 +50,9 @@ SeedはACTSのCKFに渡す飛跡の初期値。ePIC中央検出器用の[TrackSe
 - 各Setの最初の採用Trackが属する親TFの開始時刻を起点とし、上限以上の時刻の子イベントを処理する直前に締める。時刻はBuilderの `acquisition.jsonl` から読む。採用0本の子イベントでも判定する。子のないTFでは判定せず、入力が停止しても実時間では締めない。締めたSetだけでフィットし、境界に来たTrackは次のSetに入る。時間モードの `Closed by` は本数到達、時間到達、入力終了を区別する。
 - `--check` を併用すると設定だけを確認できる。実行後の `track-sets.json` で各Setの取得時間幅、隣のSetと重なる親TFの数、2組を合わせた時間幅を確認する。既存の検証済みRunでは `python3 -B -m validation.run93_set_timing RUN_DIR` でも表示できる。時間を制限しても、検出器の移動の自動検出や過去のTFの再処理は行わない。
 
-## 初期位置はどこから始まるか
+## 旧方式での初期位置
 
-標準の起動スクリプトは `cold` を使う。以前の `recovery` は実測由来のX、Y、Z、Rxを含むGeometryを読み込んでいた。下表の「旧Y、旧Z」は層中心の値。新しい開始点 `survey.json` は全層でY、Z、補正回転がゼロ。DAQの対応、P06の取り付け方向、タイルの向き、ピッチ、不感領域は残す。Xは機械配置の概数を使う。
+旧方式では `cold` を使った。以前の `recovery` は実測由来のX、Y、Z、Rxを含むGeometryを読み込んでいた。下表の「旧Y、旧Z」は層中心の値。新しい開始点 `survey.json` は全層でY、Z、補正回転がゼロ。DAQの対応、P06の取り付け方向、タイルの向き、ピッチ、不感領域は残す。Xは機械配置の概数を使う。
 
 | 層 | DAQ | 旧X (mm) | 旧Y (mm) | 旧Z (mm) | 開始X (mm) | 今回の推定X (mm) |
 |---|---|---:|---:|---:|---:|---:|
@@ -82,7 +105,7 @@ Run 93の固定記録では前半4,153組で推定し、後半3,261組で検証�
 
 各層のY・Zに最大±1 mm、Rxに最大5 mradを人工的に与えた試験では、同じ3,256組の中央値は1,111.08 → 53.55（粗合わせ）→ 51.72 µm（形状補正）だった。検証は保存済みRecHitに対する相対位置の復旧試験であり、ビーム方向の変位や全自由度の復元精度は含まない。
 
-## 変更ごとの比較
+## 旧方式の変更ごとの比較
 
 個別に走らせる場合は `python3 -Bu -m validation.replay_mosaix_run93 --profile PROFILE --freeze` を使う。層だけの試験では必ず `--coarse-from` を指定する。元の標準Navigatorは `--profile standard` で選べる。
 
@@ -105,7 +128,7 @@ Run 93の固定記録では前半4,153組で推定し、後半3,261組で検証�
 - `python3 -Bu -m validation.run93_misalignment PRIOR` で位置ずれ試験を再現できる。`python3 -Bu -m validation.run93_seed_controls PRIOR` では実測v0のSeed数が55,310 → 55,794。全層別々の親TFにずらした標本で6点Seedは両方式とも0本。そこへ理想的な直線を各イベント1本ずつ画素中心へ量子化して追加すると、正しい6点の組は58,376 → 58,418、別の組は149 → 308。追加の候補はCKFおよび重複解消で検査する。これだけでは最終Trackの偽率はわからない。
 - 予測残差を誤差で割った値を、層・中央通過・位置・傾き・Window・方向などで集計する。散乱の感度試験ではシリコン換算50 µm、運動量1、2、3.5、5 GeV/cを仮定した。測定誤差は画素幅を√12で割った値の0.8、1、1.2倍を比較した。物質量と運動量はRun 93の確定値ではない。精密なMilleの方程式は物質効果なしのまま保持する。
 
-## 更新の安全条件
+## 旧方式の更新の安全条件
 
 1点のχ²の上限は15。通常のTrackingは最低4測定点。AlignmentではL0とL5を含む異なる5層以上が必要。内部1点だけがOutlierの場合は5点だけから直線を作り直し、OutlierはMilleの微分・残差にも使わない。Trackingの履歴には残す。旧記録では微分検査前の候補が454本から593本に増えた。旧条件の実際の採用は451本。追加139本は再検査が必要。
 
