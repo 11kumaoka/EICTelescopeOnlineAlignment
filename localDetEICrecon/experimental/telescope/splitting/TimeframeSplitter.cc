@@ -128,6 +128,7 @@ void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
   cfg.minCommonHits=m_minCommonHits();
   cfg.maxInitialSlope=m_maxInitialSlope();
   cfg.maxResidual=m_maxResidual();
+  cfg.preferredSeedResidual=m_preferredSeedResidual();
   for(size_t i=0;i<recs->size();++i) {
     const auto rec=recs->at(i);
     const auto idx=rawIndex(rec,*raws);

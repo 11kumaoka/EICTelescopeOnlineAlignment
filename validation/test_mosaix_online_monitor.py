@@ -42,6 +42,73 @@ class OnlineMonitorTest(unittest.TestCase):
         self.assertEqual(run['versions'][1]['selection']['rejected']['outlier'], 5)
         self.assertTrue(all(row['output'] is None for v in run['versions'] for row in v['rows']))
 
+    def test_timed_track_sets(self):
+        self.write_version(0, 4)
+        path = self.mille/'v0.stats.json'
+        stats = dict(json.loads(path.read_text()), batch_sequence=2, accepted_tracks=66, resolved_tracks=74)
+        path.write_text(json.dumps(stats))
+        for n, count, reason in ((0, 12, 'time'), (1, 50, 'count')):
+            events = [dict(version=0, run_number=93, record=i, tf_id=n,
+                           event_number=i, track_index=0) for i in range(count)]
+            receipt = dict(fit_id=f'set{n}', run_id='measured-93', identity={}, run_number=93,
+                           version=0, parent_version=0, batch_size=count, track_limit=50,
+                           accepted_tracks=count, batch_sequence=n, pede_eligible=True,
+                           snapshot_sha256='snapshot0', binary_sha256='binary', close_reason=reason,
+                           max_set_windows=200, first_window=200*n, last_window=200*n+199)
+            raw = json.dumps(dict(receipt, events=events)).encode()
+            (self.mille/f'v0-batch-{n}.complete.json').write_bytes(raw)
+            job = self.root/f'jobs/v0-batch-{n}'
+            job.mkdir(parents=True)
+            result = dict(receipt, receipt_sha256=hashlib.sha256(raw).hexdigest(),
+                          status='fitted', estimates=[dict(layer=0, axis='Y', unit='mm', value=.001, error=.0001)])
+            (job/'result.json').write_text(json.dumps(result))
+            with (self.root/'tracks.jsonl').open('a') as journal:
+                for i in range(count):
+                    journal.write(json.dumps(dict(tfID=n, eventID=i, alignmentTracks=[dict(chi2=2+n)]))+'\n')
+        group, = run_data(self.root)['versions']
+        self.assertEqual((group['size'], group['max_set_windows']), (50, 200))
+        rows = group['rows']
+        self.assertEqual([(row['status'], row['end'], row['complete']) for row in rows],
+                         [('fitted', 12, True), ('fitted', 62, True), ('collecting', 66, False)])
+        self.assertEqual([row['chi2_sum'] for row in rows[:2]], [24, 150])
+        self.assertEqual([row['close_reason'] for row in rows[:2]], ['time', 'count'])
+        self.assertEqual((rows[0]['first_window'], rows[0]['last_window']), (0, 199))
+
+        (job/'result.json').write_text(json.dumps(dict(result, status='failed', failure_kind='rank_deficient')))
+        failed = run_data(self.root)['versions'][0]['rows'][1]
+        self.assertEqual(failed['failure_kind'], 'rank_deficient')
+        self.assertIn('Insufficient', failed['warning'])
+        (job/'result.json').write_text(json.dumps(result))
+
+        # A terminal receipt may arrive before the final stats. It replaces
+        # the collecting row even though the accepted count is below 50.
+        final = dict(receipt, fit_id='tail', batch_sequence=2, accepted_tracks=4,
+                     close_reason='end', first_window=400, last_window=403,
+                     pede_eligible=False, events=events[:4])
+        (self.mille/'v0-batch-2.incomplete.json').write_text(json.dumps(final))
+        for eos in (False, True):
+            path.write_text(json.dumps(dict(stats, eos=eos, max_set_windows=200)))
+            rows = run_data(self.root)['versions'][0]['rows']
+            self.assertEqual(len(rows), 3)
+            self.assertEqual((rows[-1]['status'], rows[-1]['end']), ('incomplete', 66))
+        for change in (dict(max_set_windows=201), dict(accepted_tracks=104, resolved_tracks=112)):
+            path.write_text(json.dumps({**stats, **change}))
+            with self.assertRaises(ValueError):
+                run_data(self.root)
+
+    def test_invalid_track_set_metadata(self):
+        job = self.root/'jobs/v0-batch-0'
+        timed = dict(fit_id='first', version=0, batch_sequence=0, accepted_tracks=20,
+                     batch_size=20, pede_eligible=True, track_limit=50, max_set_windows=100,
+                     first_window=20, last_window=119, close_reason='time')
+        for patch in [dict(track_limit=19), dict(close_reason='count'), dict(close_reason='end'),
+                      dict(last_window=120), dict(last_window=19), dict(max_set_windows=True)]:
+            with self.subTest(patch=patch), self.assertRaises(ValueError):
+                batch({**timed, **patch}, job, None)
+        del timed['first_window']
+        with self.assertRaises(ValueError):
+            batch(timed, job, None)
+
     def test_inconsistent_data(self):
         self.write_version(0, 8)
         for change in [dict(version=-1), dict(run_id='wrong'), dict(run_number=44), dict(rollbacks=True)]:

@@ -5,6 +5,12 @@ const fitLabels = {
   fitted_with_warnings: 'Fitted with warnings', failed: 'Failed', incomplete: 'Incomplete'
 };
 
+// Older archives only recorded fixed-size sets.
+const completeSet = (row, group) => row.complete ??
+  (row.count === group.size && !['collecting', 'incomplete'].includes(row.status));
+
+const closeLabels = {count: 'Track limit', time: 'Time limit', end: 'End of input'};
+
 // Keep a single track-set axis across geometry changes, even when the
 // detail table is filtered to one version. Failed or missing fits leave gaps.
 function chi2History(run, choose) {
@@ -12,7 +18,7 @@ function chi2History(run, choose) {
   const means = [], sums = [], sets = [], segments = [];
   let unavailable = 0;
   for (const group of run.versions) {
-    const rows = group.rows.filter(r => r.count === group.size && r.status !== 'collecting');
+    const rows = group.rows.filter(r => completeSet(r, group));
     if (!rows.length) continue;
     segments.push({start:sets.length, end:sets.length + rows.length - 1, version:group.version});
     let sum = 0, n = 0, missing = false;
@@ -125,7 +131,10 @@ function startFits() {
       value => { runKey = value; version = undefined; });
     select('Geometry', 'fit-version', run.versions.map(g => ['v' + g.version, g.version]), group.version,
       value => { version = Number(value); });
-    controls.append(element('span', 'Independent fits · ' + format(group.size) + ' tracks each · ±1σ statistical error', 'track-note'));
+    const cadence = group.max_set_windows
+      ? 'up to ' + format(group.size) + ' tracks or ' + (group.max_set_windows / 20000) + ' s per set'
+      : format(group.size) + ' tracks each';
+    controls.append(element('span', 'Independent fits · ' + cadence + ' · ±1σ statistical error', 'track-note'));
     const charts = element('div', undefined, 'fit-charts');
     const oldList = panel.querySelector('.fit-list');
     const scroll = oldList?.scrollTop ?? 0;
@@ -162,8 +171,10 @@ function startFits() {
       parent.append(t);
       return t;
     }
-    const end = row => row.sequence * group.size + row.count;
-    const listTable = table(list, ['Batch ID', 'Tracks', 'End', 'Fit status', 'Correction']);
+    const end = row => row.end ?? (row.sequence * group.size + row.count);
+    const titles = ['Batch ID', 'Tracks', 'End', 'Fit status', 'Correction'];
+    if (group.max_set_windows) titles.splice(3, 0, 'Closed by');
+    const listTable = table(list, titles);
     for (const row of rows) {
       const tr = listTable.insertRow();
       tr.dataset.status = row.status;
@@ -174,6 +185,7 @@ function startFits() {
       tr.insertCell().append(button);
       tr.insertCell().textContent = format(row.count);
       tr.insertCell().textContent = format(end(row));
+      if (group.max_set_windows) tr.insertCell().textContent = closeLabels[row.close_reason] ?? '—';
       tr.insertCell().append(element('span', fitLabels[row.status], 'fit-status'));
       tr.insertCell().textContent = row.output == null ? 'Not applied' : 'Applied → v' + row.output;
     }
@@ -189,6 +201,10 @@ function startFits() {
     const heading = element('div', undefined, 'align-heading');
     heading.append(element('strong', (selected.estimates.length ? 'Fit candidate · v' : 'v') + group.version + ' · ' + format(end(selected)) + ' tracks'),
       element('code', selected.id));
+    if (selected.close_reason)
+      heading.append(element('span', format(selected.count) + ' tracks in set · ' +
+        closeLabels[selected.close_reason] + ' · Windows ' + format(selected.first_window) +
+        '–' + format(selected.last_window) + ' (50 µs each)'));
     if (selected.estimates.length && Number.isFinite(selected.chi2_sum))
       heading.append(element('span', 'Σχ² ' + decimal(selected.chi2_sum) +
         ' · Mean χ² ' + decimal(selected.chi2_sum / selected.count)));
@@ -210,7 +226,9 @@ function startFits() {
         tr.insertCell().textContent = e ? decimal(e.value) + ' ± ' + decimal(e.error) : 'N/A';
       }
     }
-    const lastComplete = rows.filter(r => r.count === group.size).at(-1)?.sequence;
+    const completeRows = rows.filter(r => completeSet(r, group));
+    const lastComplete = completeRows.at(-1)?.sequence;
+    const batchEnds = group.max_set_windows ? completeRows.map(end) : undefined;
     for (const [name, unit] of columns) {
       if (!measured.has(name)) continue;
       const lines = active.map((i, index) => {
@@ -224,7 +242,7 @@ function startFits() {
         return {color:layerColors[i], label:layerLabel(i), points};
       });
       const card = versionChart((unit === 'mrad' ? 'Rotation ' : 'Translation ') + name + ' (' + unit + ')',
-        lines, lastComplete, choose, {batchSize: group.size});
+        lines, lastComplete, choose, {batchSize: group.size, batchEnds});
       for (const i of active) {
         const label = element('span', layerLabel(i), 'layer-key');
         label.style.color = layerColors[i];

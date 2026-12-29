@@ -59,6 +59,10 @@ def _check_rigid_rows(block, identity, mapping):
     raise ValueError("MOSAIX measurement order or required endpoint mismatch")
 
 
+class UnobservableSet(ValueError):
+    """Well-formed tracks with insufficient information for the specified model."""
+
+
 def independent_solution(binary, labels, count, mosaix, layer_count=6, min_layers=None,
                          require_endpoints=False, *, identity=None, projection=None):
     """Return physical parameters and the normal matrix in *independent* coordinates."""
@@ -104,10 +108,15 @@ def independent_solution(binary, labels, count, mosaix, layer_count=6, min_layer
         rhs = projection.T @ rhs
     if rigid:
         normal = (normal + normal.T) / 2
-    if decoded != count or observed != set(labels) or np.linalg.matrix_rank(normal) != len(normal):
-        raise ValueError("Versioned Mille record count, label map or rank mismatch")
+    if decoded != count or not observed.issubset(labels):
+        raise ValueError("Versioned Mille record count or label map mismatch")
     if not all(math.isfinite(x) for x in (*rhs, *normal.flat)):
         raise ValueError("Non-finite Mille fit")
+    rank = np.linalg.matrix_rank(normal)
+    if rank != len(normal):
+        raise UnobservableSet(f"Versioned Mille rank mismatch ({rank}/{len(normal)})")
+    if observed != set(labels):
+        raise ValueError("Versioned Mille label map mismatch")
     if rigid:
         np.linalg.cholesky(normal)  # no priors or pseudoinverse to mask a weak direction
     expected = np.linalg.solve(normal, rhs)
@@ -153,7 +162,32 @@ def _check_multiplier_log(log, parameters, independent):
         raise ValueError(f"Pede did not use the required all-layer gauge ({dimensions})")
 
 
-def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
+def mosaix_batch_policy(doc):
+    """Return the configured limits of a sealed, eligible MOSAIX set.
+
+    A timed close changes the actual batch_size, never the configured limit.
+    Require all timing fields together so damaged receipts cannot fall back
+    to the fixed-count protocol.
+    """
+    keys = {"track_limit", "max_set_windows", "first_window", "last_window", "close_reason"}
+    count = doc["accepted_tracks"]
+    if (type(count) is not int or count <= 0 or type(doc["batch_size"]) is not int
+            or doc["batch_size"] != count or len(doc["events"]) != count):
+        raise ValueError("Invalid MOSAIX sealed track count")
+    if keys.isdisjoint(doc):
+        return count, None
+    if not keys.issubset(doc):
+        raise ValueError("Missing MOSAIX timing fields")
+    limit, windows = doc["track_limit"], doc["max_set_windows"]
+    first, last = doc["first_window"], doc["last_window"]
+    if (any(type(n) is not int or not 0 <= n < 2**64 for n in (limit, windows, first, last))
+            or not 0 <= last-first < windows or count > limit
+            or doc["close_reason"] != ("count" if count == limit else "time")):
+        raise ValueError("Invalid timed MOSAIX set")
+    return limit, windows
+
+
+def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False, max_set_windows=None):
     started_ns = time.time_ns()
     metadata = json.loads(receipt.read_text())
     version = metadata["version"]
@@ -162,6 +196,9 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False):
     binary = receipt.with_name(stem + ".mille.dat")
     events = metadata["events"]
     if mosaix:
+        if mosaix_batch_policy(metadata) != (count, max_set_windows):
+            raise ValueError("MOSAIX batch does not match configured limits")
+        count = metadata["accepted_tracks"]
         mapping = model(metadata.get("identity", {}))
         schema = "mosaix-versioned-mille-batch-v1"
         identities = [(e["run_number"], e["tf_id"], e["event_number"], e["track_index"]) for e in events]
@@ -386,9 +423,12 @@ def fit_mosaix(args, receipt, job):
             result["receipt_sha256"] = digest(receipt)
         publish_json(job / "result.json", result)
         result.update(solve_batch(receipt, job, list(model(m.get("identity", {}))), args.tracks, args.build.resolve(),
-                                  args.timeout, mosaix=True))
+                                  args.timeout, mosaix=True, max_set_windows=getattr(args, "max_set_windows", None)))
         result["res_sha256"] = digest(job/"millepede.res")
     except Exception as error:
+        # Only a verified rank deficit can be reported as an unobservable set.
+        if isinstance(error, UnobservableSet):
+            result["failure_kind"] = "rank_deficient"
         # Isolate malformed records, failed external processes and timeouts to this job.
         result.update(status="failed", error=f"{type(error).__name__}: {error}")
     for name in ("process.json", "exit.json"):
@@ -411,6 +451,7 @@ def main():
     mode.add_argument("--config", type=Path)
     mode.add_argument("--mosaix", action="store_true", help="Fit MOSAIX batches without publication")
     parser.add_argument("--tracks", default=1000, type=int)
+    parser.add_argument("--max-set-windows", type=int, help="Measured MOSAIX set duration in acquisition windows")
     parser.add_argument("--timeout", default=300, type=float)
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--mailbox", type=Path)
@@ -423,6 +464,8 @@ def main():
         parser.error("Validation requires --mailbox, --holdout and --geometry")
     if not 0. < args.relaxation <= 1.:
         parser.error("--relaxation must be greater than zero and at most one")
+    if args.max_set_windows is not None and (not args.mosaix or args.max_set_windows <= 0):
+        parser.error("--max-set-windows requires MOSAIX and a positive window count")
     if args.mosaix and args.mailbox:
         parser.error("MOSAIX fitting does not accept a publication mailbox")
     identities = None

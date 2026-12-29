@@ -63,6 +63,9 @@ private:
       this, "max_initial_slope", m_config.maxInitialSlope, "Maximum initial transverse slope"};
   ParameterRef<double> m_maxResidual{
       this, "max_residual", m_config.maxResidual, "Maximum spatial residual in mm"};
+  ParameterRef<double> m_preferredSeedResidual{
+      this, "preferred_seed_residual_mm", m_config.preferredSeedResidual,
+      "Optional narrower first seed search in mm for time-selected children (zero disables)"};
   ParameterRef<bool> m_includeLateHits{
       this, "include_late_hits", m_config.includeLateHits, "Include flagged late hits"};
   ParameterRef<bool> m_includeIncompleteWindows{

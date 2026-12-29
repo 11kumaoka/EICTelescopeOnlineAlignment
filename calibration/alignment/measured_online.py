@@ -1,5 +1,6 @@
 """Measured MXTF feedback. Only the event source may activate a new snapshot."""
 from contextlib import contextmanager
+from decimal import Decimal
 import re
 import subprocess
 import sys
@@ -8,12 +9,27 @@ import time
 
 from calibration.alignment.measured_quality import assess, validate_policy
 from calibration.alignment.mosaix_approval import build_candidate, publish, read
+from calibration.alignment.versioned_pede import mosaix_batch_policy
 from research_common import REPO, digest
 
 
-def policy_document():
-    return dict(schema="mosaix-measured-quality-v1", lifecycle=True,
-                thresholds=validate_policy(None))
+def set_windows(seconds):
+    """Convert the declared acquisition interval to whole 50 us windows."""
+    if type(seconds) not in (int, float):
+        raise ValueError("Expected a positive acquisition interval in seconds")
+    windows = Decimal(str(seconds)) * 20_000
+    if not windows.is_finite() or not 0 < windows < 2**64 or windows != int(windows):
+        raise ValueError("max_set_seconds must be a positive multiple of 50 us")
+    return int(windows)
+
+
+def policy_document(alignment=None):
+    policy = dict(schema="mosaix-measured-quality-v1", lifecycle=True,
+                  thresholds=validate_policy(None))
+    if alignment is not None and "max_set_seconds" in alignment:
+        policy.update(track_limit=alignment["accepted_tracks_per_batch"],
+                      max_set_windows=set_windows(alignment["max_set_seconds"]))
+    return policy
 
 
 def batch_key(path):
@@ -30,10 +46,12 @@ class Worker:
         self.run, self.box, self.batches = run, run/"mailbox", run/"mille"
         self.log = log
         self.policy_hash = manifest["sha256"]["measured_policy.json"]
-        self.size = manifest["config"]["alignment"]["accepted_tracks_per_batch"]
+        alignment = manifest["config"]["alignment"]
+        self.size = alignment["accepted_tracks_per_batch"]
         self.policy = read(run/"measured_policy.json")
-        if self.policy != policy_document() or digest(run/"measured_policy.json") != self.policy_hash:
+        if self.policy != policy_document(alignment) or digest(run/"measured_policy.json") != self.policy_hash:
             raise ValueError("Measured alignment policy mismatch")
+        self.max_set_windows = self.policy.get("max_set_windows")
         self.finished = threading.Event()
         self.seen = set()
         self.counts = dict(batches=0, warnings=0, failed=0, updates=0, rollbacks=0, decisions=0)
@@ -89,10 +107,11 @@ class Worker:
 
     def fit_pending(self):
         # The child owns the Pede process and its timeout. It never publishes candidates.
+        timing = [] if self.max_set_windows is None else ["--max-set-windows", str(self.max_set_windows)]
         subprocess.run([sys.executable, "-B", "-m", "calibration.alignment.versioned_pede",
                         "--mosaix", "--once", "--build", str(REPO/"build/step1"),
                         "--jobs", str(self.box/"jobs"), "--batches", str(self.batches),
-                        "--tracks", str(self.size)], cwd=REPO, stdin=subprocess.DEVNULL,
+                        "--tracks", str(self.size), *timing], cwd=REPO, stdin=subprocess.DEVNULL,
                        stdout=self.log, stderr=subprocess.STDOUT, check=True)
 
     def decide(self, active, training, held, post=False):
@@ -161,7 +180,8 @@ class Worker:
         active = self.active()
         doc = read(path)
         if (not active or doc["run_id"] != self.run.name or doc["version"] != version
-                or doc["batch_sequence"] != n or doc["accepted_tracks"] != self.size
+                or doc["batch_sequence"] != n
+                or mosaix_batch_policy(doc) != (self.size, self.max_set_windows)
                 or doc["identity"] != active["identity"] or doc["run_number"] != active["run_number"]
                 or doc["snapshot_sha256"] != read(self.box/f"v{version}.json")["snapshot_sha256"]):
             raise ValueError("Unexpected measured batch lineage")

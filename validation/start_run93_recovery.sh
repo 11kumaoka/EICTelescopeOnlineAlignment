@@ -10,28 +10,36 @@ if ! "$python" -B -c 'import numpy' 2>/dev/null; then
   exit 1
 fi
 prior="$repo/../Run93NavigationRecovery/result/run000093/navigation-nbgyetmw/runs/run-93-392076b0c95d41d0b3a7c463d24d2843"
-if [[ $# -gt 1 ]]; then echo "Specify at most one mode." >&2; exit 2; fi
-case "${1:-}" in
-  ""|--check|--freeze) ;;
-  --compare)
-    if [[ ! -f "$prior/verification.json" ]]; then
-      echo 'Missing verified Navigation replay. Use --coarse-from with the Python module.' >&2
-      exit 1
-    fi
-    # The same raw input with frozen v0 per variant. Keep one EIC process active at a time.
-    for profile in navigation layers geometry seeds backward combined recovery cold; do
-      echo "Frozen Run 93 comparison · $profile"
-      if [[ "$profile" == navigation ]]; then
-        "$python" -Bu -m validation.replay_mosaix_run93 --profile "$profile" --freeze --no-monitor --compare-with "$prior"
-      else
-        "$python" -Bu -m validation.replay_mosaix_run93 --profile "$profile" --freeze --no-monitor --coarse-from "$prior"
-      fi
-    done
-    exit 0 ;;
-  *) echo 'Usage: bash validation/start_run93_recovery.sh [--check|--freeze|--compare]' >&2; exit 2 ;;
-esac
-if [[ -f "$prior/verification.json" ]]; then
-  exec "$python" -Bu -m validation.replay_mosaix_run93 --profile cold --coarse-from "$prior" "$@"
+args=(--repo "$repo")
+profile=cold
+compare=0
+while (( $# )); do
+  case "$1" in
+    --check|--freeze) args+=("$1"); shift ;;
+    --direct) profile=direct; shift ;;
+    --compare) compare=1; shift ;;
+    --tracks|--set-seconds)
+      if (( $# < 2 )); then echo "Missing value for $1" >&2; exit 2; fi
+      args+=("$1" "$2"); shift 2 ;;
+    *) echo 'Usage: bash validation/start_run93_recovery.sh [--direct|--compare] [--tracks N] [--set-seconds S] [--check] [--freeze]' >&2; exit 2 ;;
+  esac
+done
+launch=("$python" -Bu -m validation.replay_mosaix_run93)
+if [[ "$profile" == direct ]]; then
+  if (( compare )); then echo 'Use --direct or --compare separately.' >&2; exit 2; fi
+  exec "${launch[@]}" --profile direct "${args[@]}"
 fi
-echo 'No time sample. First run with --profile survey --freeze, then --profile cold --coarse-from RUN_DIR.' >&2
-exit 1
+if [[ ! -f "$prior/verification.json" ]]; then
+  echo 'No time sample. Use --direct, or --profile survey --freeze followed by --profile cold --coarse-from RUN_DIR.' >&2
+  exit 1
+fi
+if (( compare )); then
+  for mode in navigation layers geometry seeds backward combined recovery cold; do
+    echo "Frozen Run 93 comparison · $mode"
+    input=--coarse-from
+    if [[ "$mode" == navigation ]]; then input=--compare-with; fi
+    "${launch[@]}" --profile "$mode" --freeze --no-monitor "$input" "$prior" "${args[@]}"
+  done
+  exit 0
+fi
+exec "${launch[@]}" --profile cold --coarse-from "$prior" "${args[@]}"

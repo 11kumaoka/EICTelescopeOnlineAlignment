@@ -30,6 +30,9 @@ target_link_libraries(TelescopeTracking PRIVATE EICrecon::algorithms_tracking_li
 
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(MosaixTrackSetTest tools/MosaixTrackSetTest.cc)
+  target_link_libraries(MosaixTrackSetTest PRIVATE nlohmann_json::nlohmann_json)
+  add_test(NAME MosaixTrackSetTest COMMAND MosaixTrackSetTest)
   add_executable(AlignmentServiceTest tools/AlignmentServiceTest.cc)
   add_test(NAME AlignmentServiceTest COMMAND AlignmentServiceTest)
   add_executable(TelescopeAlignmentGeometryTest tools/TelescopeAlignmentGeometryTest.cc)

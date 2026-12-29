@@ -5,6 +5,7 @@ Launch from the checkout that contains result/run000093 with the verified
 baseline and local dependencies. The host uses the pinned Linux container.
 Use --check for a host-only configuration and raw-input check.
 Use --profile cold --coarse-from DIR to estimate X/Y/Z/Rx from raw pixels.
+Use --profile direct to test online tracking from nominal geometry without coarse alignment.
 Use --profile survey --freeze for the uncorrected six-plane starting point.
 Use --profile recovery for the Run 93 measured layout, additional seeds,
 both CKF directions and controlled single-outlier five-point fits.
@@ -43,7 +44,8 @@ def source():
 
 COMMIT = "d8d26f698efd6bd4d6c3ac3ab31ce4c0cb6d0371"
 ORDER = [1, 0, 2, 6, 3, 4]
-SIZE = 100
+DEFAULT_TRACKS = 100
+SEED_RADIUS_MM = 5.0
 PYTHON = [sys.executable, "-Bu"]
 CONTROL = PYTHON + ["-m", "calibration.mosaix_run_control"]
 
@@ -103,18 +105,26 @@ def validate_inputs():
 
 PROFILES = {"standard":"0", "navigation":"0", "layers":"0", "geometry":"0",
             "seeds":"seeds", "backward":"backward", "combined":"1", "recovery":"1",
-            "cold":"1", "survey":"0"}
-FIVE_POINT = ("recovery", "cold")
+            "cold":"1", "survey":"0", "direct":"1"}
+FIVE_POINT = ("recovery", "cold", "direct")
 
 
-def prepare(folder, profile="standard", coarse_from=None, freeze=False):
+def seed_radii(profile):
+    # Initial survey and direct replay have no track-based pose corrections.
+    preferred = 3. if profile in ("survey", "direct") else 1.
+    return {"preferred_seed_residual_mm": preferred, "max_residual": SEED_RADIUS_MM}
+
+
+def prepare(folder, profile="standard", coarse_from=None, freeze=False, tracks=DEFAULT_TRACKS, set_seconds=None):
     from calibration import mosaix_run_control as rc
     ORIGINAL = source()
     BASE = ORIGINAL.parents[1]
-    if profile in ("cold", "survey"):
+    if profile in ("cold", "survey", "direct"):
         from calibration.alignment import mosaix_cold_start as cold
-        if profile == "survey":
-            check(freeze and not coarse_from, "Survey requires --freeze and no --coarse-from")
+        if profile in ("survey", "direct"):
+            check(not coarse_from, "Nominal profiles cannot use --coarse-from")
+            check(profile != "survey" or freeze, "Survey requires --freeze")
+            print("Uncorrected nominal geometry, no coarse fit.", flush=True)
             shutil.copyfile(cold.NOMINAL, folder/"geometry.json")
         else:
             check(coarse_from, "Cold start requires --coarse-from with a verified time sample")
@@ -138,8 +148,17 @@ def prepare(folder, profile="standard", coarse_from=None, freeze=False):
     c["geometry"]["config"] = str(folder/"geometry.json")
     c["pixel_mask_file"] = str(folder/"pixel_mask.json")
     c["output_directory"] = str(folder/"runs")
-    c["alignment"].update(min_layers=5, require_endpoints=True, accepted_tracks_per_batch=SIZE,
+    check(c["unfolder"]["event_identification"] == "time", "Need time-selected Run 93 events")
+    radii = seed_radii(profile)
+    c["unfolder"].update(radii)
+    print("Seed search (mm):", radii["preferred_seed_residual_mm"], "then", radii["max_residual"],
+          "with unique paths only.", flush=True)
+    c["alignment"].update(min_layers=5, require_endpoints=True, accepted_tracks_per_batch=tracks,
                           fit_only=False, online=not freeze, mode="xyzrxyz", fixed_layers=[])
+    c["alignment"].pop("max_set_seconds", None)
+    if set_seconds is not None:
+        c["alignment"]["max_set_seconds"] = set_seconds
+        c["workers"] = 1  # Time cuts apply in acquisition order, never in worker completion order.
     if profile != "standard":
         c["tracking"]["recovery"] = PROFILES[profile]
     if profile in FIVE_POINT:
@@ -149,9 +168,12 @@ def prepare(folder, profile="standard", coarse_from=None, freeze=False):
           and c["monitoring"]["snapshots"], "Unexpected run configuration")
     check(c["tracking"]["chi2_cut_off"] == 15, "Run 93 comparison requires chi2 < 15")
     rc._validate(c)
+    if tracks < 15 and not freeze:
+        print("Fitting only: fewer than 15 independent parent TFs cannot approve an update.", flush=True)
+    print("Track limit", tracks, "· acquisition time limit (s)", set_seconds, "· workers", c["workers"], flush=True)
     save(folder/"run.json", c)
-    save(folder/"workflow.json", dict(source_run=ORIGINAL.name, tracks=SIZE,
-                                      skip_reversed_stf=True, apply_geometry="frozen" if freeze else "quality_approved",
+    save(folder/"workflow.json", dict(source_run=ORIGINAL.name, tracks=tracks, max_set_seconds=set_seconds,
+                                      seed_search_mm=radii, skip_reversed_stf=True, apply_geometry="frozen" if freeze else "quality_approved",
                                       profile=profile, tracking_mode=PROFILES[profile],
                                       navigator=("Acts::Navigator" if profile=="standard" else "Acts::TryAllNavigator"),
                                       alignment_derivative_check=profile!="standard", chi2_cut_off=15,
@@ -215,6 +237,7 @@ def inside(folder):
     prefix()
     workflow = read(folder/"workflow.json")
     profile = workflow["profile"]
+    size = workflow["tracks"]
     check(PROFILES[profile] == workflow["tracking_mode"] and
           sha(folder/"geometry.json") == workflow["initial_geometry_sha256"],
           "Replay configuration changed")
@@ -245,14 +268,16 @@ def inside(folder):
     sp.run(PYTHON + ["-m", "unittest", "validation.test_mosaix_gauge",
                       "validation.test_measured_quality", "validation.test_mosaix_measured_online",
                       "validation.test_mosaix_single_outlier", "validation.test_mosaix_bootstrap",
-                      "validation.test_run93_diagnostics", "validation.test_mosaix_tracking_monitor"],
+                      "validation.test_run93_diagnostics", "validation.test_mosaix_tracking_monitor",
+                      "validation.test_mosaix_timed_quality", "validation.test_mosaix_timed_verify",
+                      "validation.test_run93_set_timing"],
            env=dict(os.environ, MOSAIX_PEDE_TEST_OUTPUT=str((folder/"pede-preflight").resolve())),
            check=True)
     if search:
         from validation.run93_navigation import probe, compare
         if profile in FIVE_POINT:
             from validation.run93_five_point import probe as five_point_probe
-            five_point_probe(folder, ORIGINAL, SIZE)
+            five_point_probe(folder, ORIGINAL, max(2, size))  # Probe needs one incomplete record.
         os.environ["MOSAIX_RECOVERY_TRACKING"] = mode
         probe(folder, ORIGINAL, backward=mode in ("1","backward"))
     saved = rc.configure(folder/"run.json")
@@ -298,7 +323,7 @@ def inside(folder):
             wait_for(run/"builder/ready.json", builder)
             start("replay", PYTHON+["-m","mosaixReplayer.mxcr_filesink","send",str(folder/"planes.json"),
                 "--trigger-synchronized","--chunk-size","32768","--hwm","1","--timeout-ms","120000","--end-marker"])
-            print(f"Run 93 · {SIZE} accepted tracks per batch · all six layers",
+            print(f"Run 93 · up to {size} accepted tracks per set · all six layers",
                   "· fixed geometry v0" if frozen else "· measured feedback", flush=True)
             tick = 0
             while any(p.poll() is None for _, p in processes):
@@ -326,8 +351,7 @@ def inside(folder):
                   and report["alignment_verified"] and transport["clean_input"]
                   and transport["frames"] == report["timeframes"]
                   and report["complete_batches"] == feedback["batches"]
-                  and report["geometry_version"] == feedback["version"]
-                  and report["selected"] == feedback["batches"]*SIZE + report["partial_tracks"],
+                  and report["geometry_version"] == feedback["version"],
                   "Check verification.json and transport logs")
             if search:
                 compare(run, profile)
@@ -336,20 +360,41 @@ def inside(folder):
             events = event_monitor(run)
             fits = run_data(run)
             check(events and events["events"] and fits, "Missing Monitoring data")
-            rows = [r for group in fits["versions"] for r in group["rows"] if r["count"] == SIZE]
+            rows = [r for group in fits["versions"] for r in group["rows"]
+                    if r["status"] not in ("collecting", "incomplete")]
+            check(len(rows) == report["complete_batches"] and
+                  all(0 < row["count"] <= size and (row["count"] == size or
+                      (workflow["max_set_seconds"] is not None and row["close_reason"] == "time"))
+                      for row in rows) and
+                  sum(row["count"] for row in rows) + report["partial_tracks"] == report["selected"],
+                  "Track set totals disagree with verified receipts")
             summary = dict(profile=profile, replay_seconds=elapsed, timeframes=report["timeframes"], resolved=report["tracks"],
                            selected=report["selected"], partial=report["partial_tracks"],
                            excluded_trigger_ids=removed, feedback=feedback,
                            geometry=report["geometry_version"], event_display=len(events["events"]),
                            versions=fits["versions"])
+            from validation.run93_set_timing import summarize
+            try:
+                timing = summarize(run)
+                save(folder/"track-sets.json", timing)
+                print("Track set spans (acquisition seconds):", timing["complete_span_s"], flush=True)
+            except (OSError, ValueError, KeyError) as error:
+                print("Track set timing unavailable:", error, file=sys.stderr, flush=True)
             save(folder/"summary.json",summary)
             print("Verified", {k:v for k,v in summary.items() if k!="versions"}, flush=True)
             if frozen:
                 check(len(rows)==report["complete_batches"], "Missing frozen batches")
                 return
-            check(rows and len(rows) == feedback["batches"] and
-                  all(r["status"] in ("fitted","fitted_with_warnings") and
-                      r.get("chi2_sum") is not None and len(r["estimates"]) == 36 for r in rows),
+            if not rows and not feedback["batches"]:
+                print("No complete alignment set. Check track counts and set limits.", flush=True)
+                return
+            deficient = [r for r in rows if r.get("failure_kind") == "rank_deficient"]
+            if deficient:
+                print("Rank-deficient sets (not applied):", len(deficient), flush=True)
+            check(len(rows) == feedback["batches"] and
+                  all((r["status"] == "failed" and r.get("failure_kind") == "rank_deficient") or
+                      (r["status"] in ("fitted","fitted_with_warnings") and
+                       r.get("chi2_sum") is not None and len(r["estimates"]) == 36) for r in rows),
                   "Check Pede fit, rank or parameter errors in mailbox/jobs")
         finally:
             if control.poll() is None:
@@ -419,8 +464,22 @@ def validate_geometry(folder, run, original, profile):
     config = read(folder/"geometry.json")
     alignment = read(run/"alignment.json")
     manifest = read(run/"manifest.json")
-    check(read(folder/"workflow.json")["tracks"] == SIZE
-          == manifest["config"]["alignment"]["accepted_tracks_per_batch"]
+    workflow = read(folder/"workflow.json")
+    check(workflow["seed_search_mm"] == seed_radii(profile) and
+          all(manifest["config"]["unfolder"][key] == value ==
+              manifest["parameters"]["MosaixTimeframeSplitter:" + key]
+              for key, value in seed_radii(profile).items()), "Run 93 seed radii mismatch")
+    seconds = workflow["max_set_seconds"]
+    check(seconds == manifest["config"]["alignment"].get("max_set_seconds"), "Set duration changed")
+    if seconds is not None:
+        from calibration.alignment.measured_online import set_windows
+        check(manifest["parameters"]["MosaixMille:maxSetWindows"] == set_windows(seconds)
+              and manifest["parameters"]["MosaixMille:acquisitionLog"] == str(run.resolve()/"builder/acquisition.jsonl")
+              and manifest["parameters"]["nthreads"] == 1, "Timed track set policy mismatch")
+    else:
+        check("MosaixMille:maxSetWindows" not in manifest["parameters"] and
+              "MosaixMille:acquisitionLog" not in manifest["parameters"], "Unexpected timed track sets")
+    check(workflow["tracks"] == manifest["config"]["alignment"]["accepted_tracks_per_batch"]
           == manifest["parameters"]["MosaixMille:acceptedTracksPerBatch"],
           "Run 93 alignment batch size mismatch")
     check(manifest["config"]["tracking"].get("recovery","0")==PROFILES[profile],
@@ -430,10 +489,11 @@ def validate_geometry(folder, run, original, profile):
           and read(run/"geometry.json")==config, "Frozen geometry or selection mismatch")
     if profile in ("standard","navigation"):
         check(sha(run/"geometry.json")==sha(original/"geometry.json"), "Baseline mismatch")
-    elif profile == "survey":
+    elif profile in ("survey", "direct"):
         from calibration.alignment.mosaix_cold_start import NOMINAL
-        check(sha(run/"geometry.json") == sha(NOMINAL) and not manifest["config"]["alignment"]["online"],
-              "Survey must be frozen at the nominal layout")
+        check(sha(run/"geometry.json") == sha(NOMINAL) and
+              (profile != "survey" or not manifest["config"]["alignment"]["online"]),
+              "Expected nominal geometry and frozen survey")
     else:
         report = read(folder/"bootstrap.json")
         check(report["geometry_sha256"]==sha(original/"geometry.json"), "Changed bootstrap source")
@@ -456,7 +516,7 @@ def host(args):
         from calibration import mosaix_run_control as rc
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp).resolve()
-            c = prepare(path,args.profile,args.coarse_from,args.freeze)
+            c = prepare(path,args.profile,args.coarse_from,args.freeze,args.tracks,args.set_seconds)
             saved = rc.configure(path/"run.json")
             run = Path(c["output_directory"])/saved["run_id"]
             rc._validate_frozen(run, saved)
@@ -467,7 +527,7 @@ def host(args):
     check(docker.returncode == 0 and docker.stdout.strip(),
           "Cannot reach Docker. No replay started or data changed.")
     folder = Path(tempfile.mkdtemp(prefix=args.profile+"-",dir=str(HERE))).resolve().relative_to(Path.cwd())
-    prepare(folder,args.profile,args.coarse_from,args.freeze)
+    prepare(folder,args.profile,args.coarse_from,args.freeze,args.tracks,args.set_seconds)
     env = dict(os.environ, MILLEPEDE_PREFIX="/work/external/current")
     for key in ("TESTBENCH_CONTAINER","TESTBENCH_IMAGE","TESTBENCH_PLATFORM"):
         env.pop(key,None)
@@ -517,6 +577,8 @@ if __name__=="__main__":
     parser.add_argument("--repo",type=Path,default=Path.cwd())
     parser.add_argument("--check",action="store_true")
     parser.add_argument("--profile",choices=PROFILES,default="standard")
+    parser.add_argument("--tracks",type=int,default=DEFAULT_TRACKS,help="Accepted tracks per set (default 100)")
+    parser.add_argument("--set-seconds",type=float,help="Optional maximum acquisition span per set, in seconds")
     parser.add_argument("--no-monitor",action="store_true",help="Complete non-interactively and archive the monitor")
     parser.add_argument("--freeze",action="store_true",help="Keep v0 and record Mille batches without feedback")
     parser.add_argument("--compare-with",type=Path,help="Run with the same event keys for track-level comparisons")

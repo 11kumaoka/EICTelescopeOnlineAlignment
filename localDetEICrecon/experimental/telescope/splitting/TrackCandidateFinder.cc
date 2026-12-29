@@ -251,18 +251,28 @@ std::vector<std::vector<size_t>> TrackCandidateFinder::seedPaths(
     const std::vector<Hit>& hits, const ConfigT& cfg, bool recover) {
   std::vector<std::vector<size_t>> seeds;
   std::set<std::vector<size_t>> seen;
-  auto collect = [&](bool secondChoice) {
+  auto collect = [&](const ConfigT& pass, bool secondChoice) {
     // Deduplicate independently in each search. Replacing the original
     // search would lose good paths during the shared-core suppression.
-    for (const auto& candidate : findCandidates(hits, cfg, true, secondChoice)) {
+    for (const auto& candidate : findCandidates(hits, pass, true, secondChoice)) {
       for (const auto* path : {&candidate.forwardHitIds, &candidate.backwardHitIds}) {
         if (secondChoice && path->size()!=6) continue;
         if (seen.insert(*path).second) seeds.push_back(*path);
       }
     }
   };
-  collect(false);
-  if (recover && cfg.nLayers==6 && hits.size()>=6) collect(true);
+  auto searchRadius = [&](const ConfigT& pass) {
+    collect(pass, false);
+    if (recover && pass.nLayers==6 && hits.size()>=6) collect(pass, true);
+  };
+  if (cfg.preferredSeedResidual != 0.) {
+    if (!(cfg.preferredSeedResidual > 0. && cfg.preferredSeedResidual < cfg.maxResidual))
+      throw std::invalid_argument("Invalid preferred MOSAIX seed radius");
+    auto preferred = cfg;
+    preferred.maxResidual = cfg.preferredSeedResidual;
+    searchRadius(preferred);
+  }
+  searchRadius(cfg);
   return seeds;
 }
 

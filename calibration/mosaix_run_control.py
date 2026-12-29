@@ -113,7 +113,8 @@ def _validate(c):
         raise ValueError("Duplicate active layer")
     unfolder = c["unfolder"]
     optional = ("event_identification", "search_time_ns", "min_coincident_layers",
-                "recovery_min_layers", "recovery_max_residual_z_mm")
+                "recovery_min_layers", "recovery_max_residual_z_mm",
+                "max_residual", "preferred_seed_residual_mm")
     _fields(unfolder, "min_track_hits search_window_range" +
             "".join(" " + key for key in optional if isinstance(unfolder, dict) and key in unfolder))
     if unfolder.get("event_identification", "time") not in ("time", "track"):
@@ -121,10 +122,14 @@ def _validate(c):
     minimum = unfolder.get("min_coincident_layers", 5)
     _integer(minimum, 3, 6)
     _integer(unfolder.get("recovery_min_layers", 4), 3, minimum)
-    for key in ("search_time_ns", "recovery_max_residual_z_mm"):
+    for key in ("search_time_ns", "recovery_max_residual_z_mm", "max_residual", "preferred_seed_residual_mm"):
         value = unfolder.get(key, 1)
         if type(value) not in (int, float) or not 0 < value < math.inf:
             raise ValueError(f"Expected positive finite {key}")
+    if "preferred_seed_residual_mm" in unfolder:
+        if (unfolder.get("event_identification", "time") != "time" or
+                unfolder["preferred_seed_residual_mm"] >= unfolder.get("max_residual", 1.)):
+            raise ValueError("Preferred seed radius must be smaller than max_residual in time mode")
     _integer(c["unfolder"]["min_track_hits"], 3, len(layers))
     _integer(c["unfolder"]["search_window_range"], 0)
     tracking = c["tracking"]
@@ -147,7 +152,8 @@ def _validate(c):
     if type(cut) not in (int, float) or not 0 < cut < math.inf:
         raise ValueError("Expected positive finite CKF cut")
     alignment = c["alignment"]
-    optional = ("min_layers", "require_endpoints", "max_outliers", "fit_only", "online", "mode", "fixed_layers")
+    optional = ("min_layers", "require_endpoints", "max_outliers", "fit_only", "online", "mode", "fixed_layers",
+                "max_set_seconds")
     _fields(alignment, "accepted_tracks_per_batch diagnostics" +
             "".join(" " + key for key in optional if isinstance(alignment, dict) and key in alignment))
     if any(type(alignment.get(key, False)) is not bool for key in ("require_endpoints", "fit_only", "online")):
@@ -162,6 +168,14 @@ def _validate(c):
         if len(tracking.get("layers", layers)) != 6:
             raise ValueError("min_layers requires six tracking layers")
     _integer(c["alignment"]["accepted_tracks_per_batch"])
+    if "max_set_seconds" in alignment:
+        from calibration.alignment.measured_online import set_windows
+        set_windows(alignment["max_set_seconds"])
+        if (c["workers"] != 1 or not isinstance(c["monitoring"], dict)
+                or not c["monitoring"].get("builder_acquisition")
+                or alignment.get("fit_only") or unfolder.get("event_identification", "time") != "time"):
+            raise ValueError("Timed track sets require ordered single-worker time events, "
+                             "builder acquisition offsets and no post-run fit_only")
     if alignment.get("online") or "fixed_layers" in alignment or "mode" in alignment:
         if len(tracking.get("layers", layers)) != 6:
             raise ValueError("Measured rigid alignment requires all six tracking layers")
@@ -175,8 +189,8 @@ def _validate(c):
                 or refs != sorted(set(refs))
                 or (alignment.get("require_endpoints") and refs not in ([], [0, 5]))):
             raise ValueError("Choose no fixed layers or two ordered references compatible with selection")
-        if alignment.get("online") and alignment["accepted_tracks_per_batch"] < 15:
-            raise ValueError("Online approval requires at least 15 independent validation TFs")
+        # Small samples can still be fitted. Independent validation retains
+        # its own minimum number of distinct full-layer parent TFs.
     monitoring = c["monitoring"]
     if isinstance(monitoring, dict) and "builder_acquisition" in monitoring:
         _fields(monitoring, "reference_layer snapshots builder_acquisition")
@@ -228,6 +242,10 @@ def _parameters(c, run):
         selection["MosaixTimeframeSelection:max_raw_hits_per_tf"] = c["max_raw_hits_per_tf"]
     if "pixel_mask_file" in c:
         selection["MosaixSplitting:MosaixHitReconstruction:pixel_mask_file"] = str(run / "pixel_mask.json")
+    if "max_set_seconds" in c["alignment"]:
+        from calibration.alignment.measured_online import set_windows
+        selection["MosaixMille:maxSetWindows"] = set_windows(c["alignment"]["max_set_seconds"])
+        selection["MosaixMille:acquisitionLog"] = str(run / "builder/acquisition.jsonl")
     # MXTF carries relative windows. Only opt in when the same run's Builder
     # publishes the discarded acquisition origins before sending each TF.
     if c["monitoring"].get("builder_acquisition"):
@@ -446,7 +464,7 @@ def configure(config_file, *, reprocess_of=None):
             if a.get("online"):
                 from calibration.alignment.measured_online import policy_document
                 policy_file = run / "measured_policy.json"
-                _save(policy_file, policy_document())
+                _save(policy_file, policy_document(a))
                 manifest["sha256"][policy_file.name] = _digest(policy_file)
             if c["alignment"].get("min_layers") == 5:
                 model["min_layers"] = 5
@@ -543,7 +561,7 @@ def _preflight(run, saved):
         from calibration.alignment.measured_online import policy_document
         from research_common import prefix
         prefix()
-        if _read(run / "measured_policy.json") != policy_document():
+        if _read(run / "measured_policy.json") != policy_document(saved["manifest"]["config"]["alignment"]):
             raise ValueError("Unexpected measured quality policy")
     original = _read(run / "environment.json")
     if (os.getenv("TESTBENCH_IMAGE") != IMAGE or original["image"] != IMAGE

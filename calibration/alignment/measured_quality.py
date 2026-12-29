@@ -71,6 +71,7 @@ def _receipt(path):
             or any(type(i) is not int or i < 0 for i in (v, n, doc['run_number']))
             or not doc['events'] or fingerprint != digest(path) or digest(binary) != doc['binary_sha256']):
         raise ValueError('Invalid sealed measured batch')
+    versioned_pede.mosaix_batch_policy(doc)
     seen = set()
     for i, e in enumerate(doc['events']):
         key = (e['tf_id'], e['event_number'], e['track_index'])
@@ -176,13 +177,15 @@ def assess(training_receipt, holdout_receipt, fit, *, post=False, consecutive=0,
             and all(fit[k] == a[k] for k in ('identity', 'run_id', 'run_number', 'parent_version',
                                              'batch_sequence', 'accepted_tracks', 'fit_id',
                                              'snapshot_sha256', 'binary_sha256'))
-            and all(a[k] == b[k] for k in ('identity', 'run_id', 'run_number', 'batch_size'))
+            and all(a[k] == b[k] for k in ('identity', 'run_id', 'run_number'))
+            and versioned_pede.mosaix_batch_policy(a) == versioned_pede.mosaix_batch_policy(b)
             and b['version'] == a['version'] + int(post)
             and (a['snapshot_sha256'] != b['snapshot_sha256']) == post
             and (post or (b['batch_sequence'] > a['batch_sequence']
                           and a.get('layer_x_mm') == b.get('layer_x_mm'))))
         checks['disjoint'] = (
             a['fit_id'] != b['fit_id'] and a['binary_sha256'] != b['binary_sha256']
+            and ('last_window' not in a or a['last_window'] < b['first_window'])
             and all(max(e[k] for e in a['events']) < min(e[k] for e in b['events'])
                     for k in ('tf_id', 'input_sequence')))
         if not all(checks.values()):

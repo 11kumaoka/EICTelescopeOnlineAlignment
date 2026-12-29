@@ -19,6 +19,7 @@ struct TrackCandidateFinder {
     double timeResolution_MOSAIX = 50000.; // ns; fallback for unknown window end
     double maxInitialSlope = 0.10;        // transverse mm / beam-axis mm
     double maxResidual = 1.;              // mm, deliberately configurable
+    double preferredSeedResidual = 0.;    // mm, optional narrower first pass for time-selected seeds
   };
   struct Hit {
     size_t hitId;                // index in parent RecHit collection
@@ -45,6 +46,8 @@ struct TrackCandidateFinder {
 
   // Spatial search for one time-selected child. Preserve the original seed
   // order, then optionally append new six-layer paths from the second choice.
+  // If configured, keep the preferred pass first and append only unseen paths
+  // from the full radius. The two searches do not suppress each other's hits.
   static std::vector<std::vector<size_t>> seedPaths(const std::vector<Hit>& hits,
                                                     const ConfigT& config, bool recover);
 

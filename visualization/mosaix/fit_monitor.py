@@ -116,9 +116,20 @@ def selection_counts(stats):
 def batch(m, job, applied):
     v, n, size = m['version'], m['batch_sequence'], m['batch_size']
     full = m['pede_eligible']
-    require(0 < m['accepted_tracks'] <= size and full == (m['accepted_tracks'] == size))
-    row = dict(id=m['fit_id'], sequence=n, count=m['accepted_tracks'],
+    count = m['accepted_tracks']
+    require(type(size) is int and type(count) is int and type(full) is bool and
+            0 < count <= size and full == (count == size))
+    row = dict(id=m['fit_id'], sequence=n, count=count, complete=full,
                status='pending' if full else 'incomplete', output=None, estimates=[])
+    timing = {'track_limit', 'max_set_windows', 'first_window', 'last_window', 'close_reason'}
+    if not timing.isdisjoint(m):
+        require(timing.issubset(m))
+        limit, windows = m['track_limit'], m['max_set_windows']
+        first, last = m['first_window'], m['last_window']
+        require(all(type(k) is int and 0 <= k < 2**64 for k in (limit, windows, first, last))
+                and 0 <= last - first < windows and size <= limit and (full or size == limit)
+                and m['close_reason'] == ('end' if not full else 'count' if count == limit else 'time'))
+        row.update(first_window=first, last_window=last, close_reason=m['close_reason'])
     result = job/'result.json'
     require(not job.parent.is_symlink() and not job.is_symlink())
     if full and result.exists():
@@ -129,6 +140,9 @@ def batch(m, job, applied):
                     'receipt_sha256', 'binary_sha256')))
         require(r['status'] in ('running', 'fitted', 'fitted_with_warnings', 'failed'))
         row['status'] = 'fitting' if r['status'] == 'running' else r['status']
+        if r['status'] == 'failed' and r.get('failure_kind') == 'rank_deficient':
+            row.update(failure_kind='rank_deficient',
+                       warning='Insufficient independent measurements to solve this geometry')
         if r['status'] in ('fitted', 'fitted_with_warnings'):
             row['estimates'] = parameters(r['estimates'])
             if isinstance(r.get('warning'), str):
@@ -181,11 +195,16 @@ def run_data(root):
             require(state['fit_id'] not in applied)
             applied[state['fit_id']] = state
 
-    def group(v, size, snapshot):
+    def group(v, size, snapshot, windows):
         if v in history:
             require(history[v]['snapshot_sha256'] == snapshot)
         g = groups.setdefault(v, dict(version=v, size=size, snapshot=snapshot, rows={}))
-        require(g['snapshot'] == snapshot and g['size'] == size and size > 0)
+        require(g['snapshot'] == snapshot and g['size'] == size and type(size) is int and size > 0)
+        # A timed receipt carries the actual count in batch_size. A stats
+        # snapshot may omit the time limit, but must agree when present.
+        if windows is not None:
+            require(type(windows) is int and windows > 0 and
+                    g.setdefault('max_set_windows', windows) == windows)
         return g['rows']
 
     # Read stats first. A receipt published during the scan supersedes its collecting row.
@@ -199,7 +218,8 @@ def run_data(root):
         suffix = 'complete' if m['pede_eligible'] else 'incomplete'
         require(type(n) is int and n >= 0 and type(v) is int and v >= 0 and
                 path.name == f'{stem}.{suffix}.json' and v == m['parent_version'])
-        rows = group(v, m['batch_size'], m['snapshot_sha256'])
+        rows = group(v, m.get('track_limit', m['batch_size']), m['snapshot_sha256'],
+                     m.get('max_set_windows'))
         require(n not in rows)
         rows[n] = batch(m, jobs/stem, applied.get(m['fit_id']))
         if m['pede_eligible']:
@@ -216,22 +236,29 @@ def run_data(root):
         v, n = s['version'], s['batch_sequence']
         require(s['run_number'] == number and type(v) is int and v >= 0)
         snapshot = read(directory/f'v{v}.surfaces.json')['snapshot_sha256']
-        rows = group(v, s['batch_size'], snapshot)
-        require(type(n) is int and n >= 0 and 0 <= s['batch_tracks'] < s['batch_size'])
+        rows = group(v, s['batch_size'], snapshot, s.get('max_set_windows'))
+        require(type(n) is int and n >= 0 and type(s['batch_tracks']) is int and
+                0 <= s['batch_tracks'] < s['batch_size'])
+        if 'max_set_windows' in groups[v]:
+            # Stats may predate a newly published receipt. Only compare the
+            # sealed prefix represented by this stats snapshot.
+            require(n <= len(rows) and all(i in rows and rows[i]['complete'] for i in range(n))
+                    and s['accepted_tracks'] == sum(rows[i]['count'] for i in range(n)) + s['batch_tracks'])
         try:
             groups[v]['selection'] = selection_counts(s)
         except UnaccountedTracks as error:
             # MosaixMille counts resolved tracks before writing their records. A
             # fatal exception can interrupt this step. Never infer a rejection.
             require(failed and s['eos'] is False and n not in rows and
-                    s['accepted_tracks'] == n * s['batch_size'] + s['batch_tracks'])
+                    ('max_set_windows' in groups[v] or
+                     s['accepted_tracks'] == n * s['batch_size'] + s['batch_tracks']))
             groups[v].update(selection=None, selection_warning=dict(
                 code='interrupted_selection', unaccounted_tracks=error.args[0]))
         if n not in rows and not s['eos'] and (s['batch_tracks'] or not rows):
             # Same compact JSON array as MosaixMille::seal, before the receipt exists.
             raw = json.dumps([run_id, number, snapshot, n], ensure_ascii=False, separators=(',', ':'))
             rows[n] = dict(id=hashlib.sha256(raw.encode()).hexdigest(), sequence=n,
-                           count=s['batch_tracks'], status='incomplete' if failed else 'collecting',
+                           count=s['batch_tracks'], complete=False, status='incomplete' if failed else 'collecting',
                            estimates=[], output=None)
     if not groups:
         return None
@@ -252,6 +279,15 @@ def run_data(root):
             for e in row['estimates']:
                 require(e['layer'] not in fixed and units.setdefault(e['parameter'], e['unit']) == e['unit'])
         g['rows'] = [g['rows'][n] for n in sorted(g['rows'])]
+        end = 0
+        for index, row in enumerate(g['rows']):
+            if 'max_set_windows' in g:
+                require(row['sequence'] == index and (row['complete'] or index == len(g['rows']) - 1)
+                        and (not row['complete'] or 'close_reason' in row))
+                end += row['count']
+            else:
+                end = row['sequence'] * g['size'] + row['count']
+            row['end'] = end
     return dict(id=run_id, number=number, fixed=fixed, online=online_state(root, run_id, number),
                 versions=[groups[v] for v in sorted(groups)])
 

@@ -159,7 +159,7 @@ function alignmentView(meta, enabled) {
 }
 
 // Use numeric spacing, and break the line across missing versions or measurements.
-function versionChart(title, lines, last, inspect, {counts, batchSize, rollback, display = decimal,
+function versionChart(title, lines, last, inspect, {counts, batchSize, batchEnds, rollback, display = decimal,
     xLabel, xTick, segments = [], focus = false} = {}) {
   const card = element('div', undefined, 'version-chart');
   card.append(element('strong', title));
@@ -170,10 +170,15 @@ function versionChart(title, lines, last, inspect, {counts, batchSize, rollback,
     return node;
   }
   const axis = xLabel ?? (batchSize ? 'Batch end · alignment tracks' : rollback ? 'Geometry version' : 'Alignment version');
-  const tick = xTick ?? (v => batchSize ? format((v + 1) * batchSize) : 'v' + v);
+  const tick = xTick ?? (v => batchSize ? format(batchEnds?.[v] ?? (v + 1) * batchSize) : 'v' + v);
   const graph = svg('svg', {viewBox:'0 0 450 188', role:'img', 'aria-label': title + ' by ' + axis});
   card.append(graph);
-  const x = v => last ? (batchSize || rollback ? 82 + v / last * 318 : 60 + v / last * 365) : 240;
+  const x = v => {
+    if (!last) return 240;
+    // A timed set can close with fewer tracks than the configured limit.
+    if (batchEnds) return 82 + (batchEnds[v] - batchEnds[0]) / (batchEnds[last] - batchEnds[0]) * 318;
+    return batchSize || rollback ? 82 + v / last * 318 : 60 + v / last * 365;
+  };
   if (rollback) for (const v of rollback) {
     graph.append(svg('rect', {x:x(v)-16, y:7, width:32, height:138, fill:'#fff0de', 'data-rollback':v}));
   }
@@ -213,9 +218,12 @@ function versionChart(title, lines, last, inspect, {counts, batchSize, rollback,
   } else graph.append(svg('text', {x:240, y:85}, 'N/A'));
   if (last !== undefined) {
     const step = Math.max(1, Math.ceil(last / (batchSize ? 5 : 7)));
+    let previousTick = -Infinity;
     for (let v = 0; v <= last; v += step) {
       if (v && last - v < step) break;
+      if (batchEnds && v && (x(v) - previousTick < 55 || x(last) - x(v) < 55)) continue;
       graph.append(svg('text', {x:x(v), y:157}, tick(v)));
+      previousTick = x(v);
     }
     if (last) graph.append(svg('text', {x:x(last), y:157}, tick(last)));
   }

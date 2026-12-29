@@ -132,10 +132,34 @@ inline nlohmann::json verifyMosaixApproval(const nlohmann::json& candidate,
       const auto testPath = batches/(testStem+".complete.json");
       const auto test = Json::parse(std::ifstream(testPath));
       require(test.at("pede_eligible") == true && test.at("batch_sequence") == held &&
-              test.at("accepted_tracks") == receipt.at("batch_size") &&
+              test.at("accepted_tracks") == test.at("batch_size") &&
               evidence.at("holdout_sha256") == alignmentFileDigest(testPath.string()) &&
               test.at("binary_sha256") == alignmentFileDigest((batches/(testStem+".mille.dat")).string()),
               "Changed validation batch");
+      // A timed holdout may contain a different number of tracks. Both
+      // sets must still satisfy the receiver's immutable acquisition policy.
+      const auto& policy = evidence.at("policy");
+      if (policy.contains("max_set_windows")) {
+        const auto validTimedSet = [&](const Json& set) {
+          for (auto key : {"track_limit","max_set_windows","first_window","last_window",
+                           "accepted_tracks","batch_size"})
+            if (!set.at(key).is_number_unsigned()) return false;
+          const auto limit = set.at("track_limit").get<uint64_t>();
+          const auto count = set.at("accepted_tracks").get<uint64_t>();
+          const auto first = set.at("first_window").get<uint64_t>();
+          const auto last = set.at("last_window").get<uint64_t>();
+          return limit == policy.at("track_limit") && set.at("max_set_windows") == policy.at("max_set_windows") &&
+                 count > 0 && count <= limit && set.at("events").is_array() && set.at("events").size() == count &&
+                 first <= last && last - first < set.at("max_set_windows").get<uint64_t>() &&
+                 set.at("close_reason") == (count == limit ? "count" : "time");
+        };
+        require(validTimedSet(receipt) && validTimedSet(test) &&
+                receipt.at("last_window") < test.at("first_window"), "Invalid or overlapping acquisition sets");
+      } else {
+        require(test.at("accepted_tracks") == receipt.at("batch_size"), "Wrong validation batch size");
+        for (auto key : {"track_limit","max_set_windows","first_window","last_window","close_reason"})
+          require(!receipt.contains(key) && !test.contains(key), "Unexpected timed batch");
+      }
       for (auto key : {"run_id","run_number","identity","snapshot_sha256","version","parent_version"})
         require(test.at(key) == receipt.at(key), "Wrong holdout geometry");
       if (mosaixFixedLayers(active.at("identity")).empty()) {

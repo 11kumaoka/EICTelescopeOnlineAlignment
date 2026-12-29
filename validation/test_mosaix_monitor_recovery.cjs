@@ -28,6 +28,8 @@ class Node {
   prepend(...items) { this.children.unshift(...items); }
   append(...items) { this.children.push(...items); }
   add(item) { this.append(item); }
+  insertRow() { const row = new Node(); this.append(row); return row; }
+  insertCell() { return this.insertRow(); }
   setAttribute(key, val) { this.attrs[key] = val; }
   addEventListener(_, fn) { this.listeners.push(fn); }
 }
@@ -224,4 +226,36 @@ test('tracks diagnostics separate versions, point types, stages and preserve fil
   part('#tracking-version').selectedIndex=0;
   part('#tracking-version').onchange();
   assert.match(textOf(part('.count')),/6 events/);
+});
+
+
+test('timed fits use actual track counts, cumulative plot coordinates and the sealed subset', async()=>{
+  const {get,data,select,warnings} = await dashboard();
+  const rows = [12,50,25,4].map((count,i)=>({
+    id:'batch'+i, sequence:i, count, end:[12,62,87,91][i], complete:i<3,
+    status:i<3?'fitted':'incomplete', close_reason:['time','count','time','end'][i],
+    first_window:i*200, last_window:i*200+100,
+    chi2_sum:[24,150,25,undefined][i], output:null,
+    estimates:i<3?[{layer:1,parameter:'Y',unit:'µm',value:2,error:.2}]:[]
+  }));
+  data['/fits.json']={enabled:true,runs:[{id:'r',number:93,fixed:[],
+    versions:[{version:0,size:50,max_set_windows:200,rows}]}]};
+  await select('alignment');
+  assert.equal(warnings('alignment'),'');
+  const [controls,,history,charts,bottom]=get('fits').children;
+  assert.match(textOf(controls),/up to 50 tracks or 0.01 s/);
+  const points = chart => chart.children[1].children.filter(n=>n.attrs['data-point']!==undefined);
+  const [,mean,total] = history.children;
+  assert.match(textOf(points(mean)[0]),/2.2874.*n = 87/);
+  assert.equal(points(total).length,3);
+  assert.match(textOf(points(total)[0]),/24.0000.*n = 12/);
+  const graph=charts.children[0].children[1];
+  const batches=graph.children.filter(n=>n.attrs['data-batch']!==undefined);
+  assert.equal(batches.length,3);
+  assert.match(textOf(batches[2]),/87/);
+  const [a,b,c]=batches.map(n=>n.children.at(-1).attrs.cx);
+  assert(Math.abs((b-a)/(c-b)-2)<1e-8);
+  const [list,detail]=bottom.children;
+  assert.match(textOf(detail),/25 tracks in set.*Time limit.*Windows 400–500/);
+  assert.deepEqual(list.children[0].children.slice(1).map(row=>row.children[2].textContent),['12','62','87','91']);
 });

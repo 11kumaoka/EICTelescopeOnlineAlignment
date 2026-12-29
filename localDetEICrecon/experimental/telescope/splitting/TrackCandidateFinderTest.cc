@@ -177,6 +177,38 @@ int main() {
     check(!base.empty() && extended.size()>base.size() &&
           std::equal(base.begin(),base.end(),extended.begin()), "preserve original seed order");
     pass("TF 10339 additive second-choice recovery");
+
+    // A separate three-layer path is exactly 5 mm from the prediction in
+    // both directions (3 mm in Y and 4 mm in Z). It must be appended after
+    // the preferred pass, including its recovered six-layer alternatives.
+    points.push_back(hit(200,0,-40.));
+    points.push_back(hit(201,1,-38.5,2.));
+    points.push_back(hit(202,2,-40.));
+    const std::vector<size_t> edge{200,201,202};
+    for (double radius : {1.,3.}) {
+      auto combined=cfg;
+      combined.preferredSeedResidual=radius;
+      combined.maxResidual=5.;
+      for (bool recover : {false,true}) {
+        auto want=recover ? extended : base;
+        want.push_back(edge);
+        check(Finder::seedPaths(points,combined,recover)==want,
+              "preferred seed order, deduplication and inclusive 5 mm edge");
+      }
+    }
+    check(Finder::seedPaths(points,cfg,true)==extended,"legacy 1 mm seed search unchanged");
+    auto wide=cfg;
+    wide.maxResidual=5.;
+    points.back().z=-.001;
+    check(Finder::seedPaths(points,wide,true)==extended,"outside radial 5 mm seed cut");
+    for (double invalid : {-1.,5.,6.}) {
+      wide.preferredSeedResidual=invalid;
+      bool threw=false;
+      try { Finder::seedPaths(points,wide,true); }
+      catch (const std::invalid_argument&) { threw=true; }
+      check(threw,"reject invalid preferred seed radius");
+    }
+    pass("Run 93 preferred and wide seed passes");
   }
   {
     using namespace eicrecon::telescope;

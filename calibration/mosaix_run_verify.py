@@ -1,13 +1,15 @@
 """Read back a closed MOSAIX run in a separate ROOT process."""
-from collections import Counter
+from bisect import bisect_right
+from collections import Counter, defaultdict
 from contextlib import closing, nullcontext
 import hashlib
 import json
 import os
 from pathlib import Path
 import sys
+from typing import NamedTuple
 
-from calibration.mosaix_tf_audit import Audit
+from calibration.mosaix_tf_audit import Audit, unsigned
 from calibration.mosaix_run_control import _digest, _inspect, _read, _boundary, _receipt, _validate_frozen
 from calibration.reconstruction.mosaix_podio import verify_frame
 from calibration.reconstruction.mosaix_snapshot import compare_snapshot
@@ -101,14 +103,77 @@ def selected_layers(child, selected):
     return {"used_layers": used, "excluded_layers": excluded}
 
 
-def journal_records(folder, audit, size, recover=False):
+class _TimedSet(NamedTuple):
+    count: int
+    first: int
+    last: int
+    reason: str
+
+
+def _timed_sets(run, audit, size, windows):
+    """Independently replay the set clock from tracked children and builder TF starts.
+
+    A child with no accepted tracks can expire a prior set. A TF without
+    children never enters the processor. Count cuts may split a single TF.
+    """
+    require(unsigned(size) > 0 and unsigned(windows) > 0, "Expected positive Track Set limits")
+    sets = defaultdict(list)
+    if not audit.count:
+        return sets
+    by_tf = iter(audit.db.execute("SELECT seq, sum(selected) FROM child GROUP BY seq ORDER BY seq"))
+    child = next(by_tf, None)
+    version = previous = -1
+    count = 0
+    with (run/"builder/acquisition.jsonl").open() as stream:
+        # A stop may leave additional, unadmitted TFs in the builder journal.
+        for tf in range(audit.count):
+            line = stream.readline()
+            require(line.endswith("\n"), "Incomplete acquisition log")
+            origin = json.loads(line)
+            audit.check_run(origin["run_number"])
+            window = unsigned(origin["offset"])
+            require(origin["run_id"] == run.name and unsigned(origin["timeframe_id"]) == tf
+                    and window >= previous, "Invalid acquisition history")
+            previous = window
+            if child is None or tf != child[0]:
+                continue
+            n = unsigned(child[1])
+            child = next(by_tf, None)
+            current = bisect_right(audit.starts, tf) - 1
+            if count and (current != version or window - first >= windows):
+                reason = "end" if current != version else "time"
+                sets[version].append(_TimedSet(count, first, last, reason))
+                count = 0
+            version = current
+            while n:
+                if not count:
+                    first = window
+                last = window
+                added = min(n, size - count)
+                count += added
+                n -= added
+                if count == size:
+                    sets[version].append(_TimedSet(count, first, last, "count"))
+                    count = 0
+    require(child is None, "Unmatched child in acquisition history")
+    if count:
+        sets[version].append(_TimedSet(count, first, last, "end"))
+    return sets
+
+
+def journal_records(folder, audit, size, recover=False, timed=None):
     counters = Counter()
+    batches, offsets = Counter(), Counter()
+    previous = -1
     child_file = (folder.parent / "children.jsonl").open("rb") if recover else nullcontext()
     with child_file as children, (folder / "events.jsonl").open() as journal, (folder.parent / "tracks.jsonl").open("rb") as fitted:
         for line in journal:
             row = json.loads(line)
             audit.check_run(row["run"])
             audit.check_version(row["version"], row["sequence"])
+            if timed is not None:
+                require(row["sequence"] >= previous, "Timed Mille journal out of order")
+                previous = row["sequence"]
             audit.child("mille", row["sequence"], row["tf"], row["event"], selected=len(row["tracks"]))
             # Progress-aware journals use resolved PODIO indices, not selection order.
             # Older journals and receipts have neither of these extra fields.
@@ -127,8 +192,17 @@ def journal_records(folder, audit, size, recover=False):
                         [t["podio_track_index"] for t in row["tracks"]] ==
                         [i for i, d in enumerate(decisions) if d == "accepted"], "Mille PODIO track identity")
             for index, track in enumerate(row["tracks"]):
-                record = counters[row["version"]]
-                batch, local = divmod(record, size)
+                v = row["version"]
+                record = counters[v]
+                if timed is None:
+                    batch, local = divmod(record, size)
+                else:
+                    batch, local = batches[v], offsets[v]
+                    require(batch < len(timed[v]), "Unexpected timed Mille record")
+                    offsets[v] += 1
+                    if offsets[v] == timed[v][batch].count:
+                        batches[v] += 1
+                        offsets[v] = 0
                 require((track["record"], track["batch_sequence"], track["batch_record"], track["track"])
                         == (record, batch, local, index), "Mille journal record order")
                 identity = dict(run_number=row["run"], input_sequence=row["sequence"], tf_id=row["tf"],
@@ -224,10 +298,23 @@ def alignment(run, manifest, audit, tracks, selected):
     folder = run / "mille"
     size = config["alignment"]["accepted_tracks_per_batch"]
     online = config["alignment"].get("online", False)
+    timed = None
+    seconds = config["alignment"].get("max_set_seconds")
+    if seconds is not None:
+        from calibration.alignment.measured_online import set_windows
+        require(config["workers"] == 1, "Timed alignment requires ordered processing")
+        windows = set_windows(seconds)
+        timed = _timed_sets(run, audit, size, windows)
     full = tail = 0
     snapshots, expected = {}, set()
     for v, (_, resolved, used) in audit.by_version.items():
-        complete, partial = divmod(used, size)
+        if timed is None:
+            complete, partial = divmod(used, size)
+        else:
+            plan = timed[v]
+            complete = sum(item.reason != "end" for item in plan)
+            partial = plan[-1].count if plan and plan[-1].reason == "end" else 0
+            require(sum(item.count for item in plan) == used, "Timed alignment totals")
         full += complete
         tail += partial
         stats = _read(folder / f"v{v}.stats.json")
@@ -243,30 +330,46 @@ def alignment(run, manifest, audit, tracks, selected):
         snapshots[v] = snapshot["snapshot_sha256"]
         if online:
             require(snapshots[v] == _read(run/f"mailbox/v{v}.json")["snapshot_sha256"], "Wrong version pose")
-    require(sum(x[1] for x in audit.by_version.values()) == tracks and full*size + tail == selected,
-            "Wrong version totals")
+    require(sum(x[1] for x in audit.by_version.values()) == tracks
+            and sum(x[2] for x in audit.by_version.values()) == selected, "Wrong version totals")
     # Worker completion may interleave versions. Compare each ordered journal with
     # its own receipts while keeping at most one batch in memory per active version.
     pending = {}
+    next_batch = Counter()
     recover = config["alignment"].get("max_outliers", 0)
     recovered = 0
-    with closing(journal_records(folder, audit, size, recover)) as journal:
+    with closing(journal_records(folder, audit, size, recover, timed)) as journal:
         for record in journal:
             v = record["version"]
-            ordinal, local = divmod(pending.get(v, (0, None))[0], size)
+            seen, entries = pending.get(v, (0, None))
+            local = record["record"]
             if not local:
+                ordinal = next_batch[v]
+                next_batch[v] += 1
                 stem = f"v{v}-batch-{ordinal}"
-                count = min(size, audit.by_version[v][2] - size*ordinal)
-                complete = count == size
+                if timed is None:
+                    count = min(size, audit.by_version[v][2] - size*ordinal)
+                    complete = count == size
+                else:
+                    item = timed[v][ordinal]
+                    count = item.count
+                    complete = item.reason != "end"
                 path = folder / (stem + (".complete.json" if complete else ".incomplete.json"))
                 binary = folder / (stem + (".mille.dat" if complete else ".incomplete.mille.dat"))
                 expected.update((path, binary))
                 receipt = _read(path)
+                if timed is not None:
+                    require(unsigned(receipt["track_limit"]) == size
+                            and unsigned(receipt["max_set_windows"]) == windows
+                            and unsigned(receipt["first_window"]) == item.first
+                            and unsigned(receipt["last_window"]) == item.last
+                            and receipt["close_reason"] == item.reason, f"Timed Mille boundary {stem}")
                 declared = Path(manifest["parameters"]["MosaixMille:output"]) / binary.name
                 require(receipt["schema"] == "mosaix-versioned-mille-batch-v1" and receipt["applied"] is False
                         and receipt["run_id"] == run.name and receipt["run_number"] == config["run_number"]
                         and receipt["pede_eligible"] is complete and receipt["mille"] == str(declared)
-                        and receipt["batch_sequence"] == ordinal and receipt["batch_size"] == size
+                        and unsigned(receipt["batch_sequence"]) == ordinal
+                        and unsigned(receipt["batch_size"]) == (count if complete else size)
                         and receipt["status"] == ("pending" if complete else "incomplete")
                         and receipt["version"] == receipt["parent_version"] == v
                         and receipt["identity"].get("require_endpoints", False)
@@ -280,7 +383,7 @@ def alignment(run, manifest, audit, tracks, selected):
                         and (v or snapshots[v] == identity_digest([receipt["identity"], 0, []]))
                         and receipt["fit_id"] == identity_digest(
                             [run.name, config["run_number"], snapshots[v], ordinal])
-                        and receipt["accepted_tracks"] == len(receipt["events"]) == count
+                        and unsigned(receipt["accepted_tracks"]) == len(receipt["events"]) == count
                         and receipt["binary_sha256"] == _digest(binary), f"Mille batch {stem}")
                 if recover:
                     from calibration.alignment.mosaix import check_measurement_layers, model
@@ -301,11 +404,9 @@ def alignment(run, manifest, audit, tracks, selected):
                                 and result["status"] in ("fitted", "fitted_with_warnings", "failed"),
                                 "Missing or unbound measured fit")
                 entries = receipt["events"]
-            else:
-                entries = pending[v][1]
             require(record == entries[local], "Mille record in batch")
             recovered += bool(record.get("excluded_layers"))
-            pending[v] = (ordinal*size+local+1, entries)
+            pending[v] = (seen+1, entries)
     require(all(pending.get(v, (0,))[0] == used for v, (_, _, used) in audit.by_version.items()),
             "Missing Mille journal records")
     audit.check_output("mille")

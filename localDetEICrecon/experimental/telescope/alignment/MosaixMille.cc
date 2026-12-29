@@ -5,6 +5,7 @@
 #include "MosaixParameters.h"
 #ifdef TELESCOPE_MILLE_ZMQ
 #include "MosaixIdentity.h"
+#include "MosaixTrackSet.h"
 #endif
 #include "../splitting/MosaixAlignmentSelection.h"
 #include "../splitting/MosaixCandidatePaths.h"
@@ -62,6 +63,7 @@ auto nowNs() {
 struct Batch {
 #ifdef TELESCOPE_MILLE_ZMQ
   versioned::VersionBatch current;
+  MosaixSetSpan span;
   std::string snapshotHash;
   std::array<double,6> layerXmm{};
   uint64_t resolved = 0;
@@ -87,20 +89,31 @@ class MosaixMilleProcessor final : public JEventProcessor {
   Json identity;
 #ifdef TELESCOPE_MILLE_ZMQ
   std::string runId;
+  uint64_t maxSetWindows = 0;
+  std::string acquisitionPath;
+  std::ifstream acquisition;
+  MosaixSetClock clock;
 
-  void seal(Alignment::Version version, Batch& state) {
+  void seal(Alignment::Version version, Batch& state, bool timedOut = false) {
     auto& current = state.current;
-    bool full = current.events.size() == batchSize;
+    const auto target = timedOut ? current.events.size() : batchSize;
+    const bool full = current.events.size() == target;
     Json receipt = {{"schema","mosaix-versioned-mille-batch-v1"},
         {"identity",identity},{"snapshot_sha256",state.snapshotHash},{"run_id",runId},
         {"fit_id",::telescope::mosaixDigest(Json::array({runId,*run,state.snapshotHash,current.ordinal}))},
-        {"parent_version",version},{"version",version},{"run_number",*run},{"batch_size",batchSize},
+        {"parent_version",version},{"version",version},{"run_number",*run},{"batch_size",target},
         {"status",full ? "pending" : "incomplete"},{"applied",false},{"sealed_unix_ns",nowNs()}};
     // Anchor the no-fixed-plane constraints to the ACTS snapshot of THIS fit.
     if (::telescope::mosaixFixedLayers(identity).empty()) receipt["layer_x_mm"] = state.layerXmm;
-    versioned::publish(current, batchSize, std::move(receipt));
+    if (maxSetWindows) {
+      receipt.update({{"track_limit",batchSize},{"max_set_windows",maxSetWindows},
+                      {"first_window",state.span.first.value()},{"last_window",state.span.last},
+                      {"close_reason", timedOut ? "time" : (full ? "count" : "end")}});
+    }
+    versioned::publish(current, target, std::move(receipt));
     if (full) {
       current.events.clear();
+      state.span = {};
       ++current.ordinal;
       state.lastUpdate = 0;
     }
@@ -112,11 +125,12 @@ class MosaixMilleProcessor final : public JEventProcessor {
     state.lastUpdate = stamp;
     auto n = state.current.events.size();
     if (identity.value("require_endpoints", false)) state.rejected.try_emplace("missingEndpoint", 0);
-    versioned::replaceJson(directory / ("v"+std::to_string(version)+".stats.json"),
-        {{"run_number",*run},{"version",version},{"resolved_tracks",state.resolved},
+    Json stats = {{"run_number",*run},{"version",version},{"resolved_tracks",state.resolved},
          {"accepted_tracks",state.count},{"acceptance",state.resolved ? double(state.count)/state.resolved : 0.},
          {"rejected",state.rejected},{"batch_sequence",state.current.ordinal},{"batch_tracks",n},
-         {"batch_size",batchSize},{"remaining_tracks",batchSize-n},{"eos",eos},{"updated_unix_ns",stamp}});
+         {"batch_size",batchSize},{"remaining_tracks",batchSize-n},{"eos",eos},{"updated_unix_ns",stamp}};
+    if (maxSetWindows) stats["max_set_windows"] = maxSetWindows;
+    versioned::replaceJson(directory / ("v"+std::to_string(version)+".stats.json"), stats);
   }
 #endif
   std::mutex mutex;
@@ -299,9 +313,15 @@ class MosaixMilleProcessor final : public JEventProcessor {
   }
 
 public:
-  MosaixMilleProcessor(std::string path, bool audit, size_t size, bool failures)
+  MosaixMilleProcessor(std::string path, bool audit, size_t size, bool failures,
+                        uint64_t windowLimit, const std::string& logPath)
       : directory(std::filesystem::absolute(path)), diagnostics(audit), auditFailures(failures), batchSize(size) {
-#ifndef TELESCOPE_MILLE_ZMQ
+    if (windowLimit && (!batchSize || logPath.empty()))
+      throw std::runtime_error("Timed MOSAIX track sets require versioned batches and acquisition origins");
+#ifdef TELESCOPE_MILLE_ZMQ
+    maxSetWindows = windowLimit;
+    acquisitionPath = logPath;
+#else
     if (batchSize) throw std::runtime_error("Batch mode requires TELESCOPE_BUILD_ZMQ_TRANSPORT");
 #endif
     SetLevel(JEventLevel::PhysicsEvent);
@@ -382,6 +402,13 @@ public:
                              {{"snapshot_sha256",state.snapshotHash},{"positions",positions}});
     }
     if (batchSize) entry["run_id"] = runId;
+    uint64_t window = 0;
+    if (maxSetWindows) {
+      if (!acquisition.is_open()) acquisition.open(acquisitionPath);
+      window = clock.read(acquisition, meta, runId, *run);
+      // Close before this child. Even an empty selection advances acquisition time.
+      if (state.span.expired(window, maxSetWindows)) seal(context->version, state, true);
+    }
 #endif
     for (const auto& [id, transform] : (*snapshot)->correction)
       if (!sensors.at(id).surface->localToGlobalTransform(context->geometry).isApprox(transform))
@@ -410,6 +437,7 @@ public:
         report["batch_sequence"] = current.ordinal;
         report["batch_record"] = current.events.size();
         report["committed_unix_ns"] = nowNs();
+        if (maxSetWindows) state.span.accept(window);
         current.events.push_back({{"run_number",metadata.runNumber},{"tf_id",entry["tf"]},
             {"event_number",entry["event"]},{"track_index",track.index()},{"podio_track_index",index},
             {"version",context->version},{"input_sequence",context->sequence},
@@ -434,7 +462,11 @@ public:
       stats->change(metadata.runNumber, [&](auto& counters) {
         counters.tracks += decisions->values.size();
         counters.records += entry["tracks"].size();
-        counters.committed[context->version] += entry["tracks"].size();
+#ifdef TELESCOPE_MILLE_ZMQ
+        if (maxSetWindows) counters.committed[context->version] = state.current.events.size();
+        else
+#endif
+          counters.committed[context->version] += entry["tracks"].size();
       });
     journal << entry.dump() << '\n';
   }
@@ -466,8 +498,13 @@ extern "C" void InitPlugin(JApplication* app) {
                            "Diagnostic batches only: count and exclude non-finite derivative tracks");
   bool versioned = false;
   int size = 1000;
+  uint64_t maxSetWindows = 0;
+  std::string acquisition;
+  app->SetDefaultParameter("MosaixMille:maxSetWindows", maxSetWindows, "Optional acquisition span in 50 us windows");
+  app->SetDefaultParameter("MosaixMille:acquisitionLog", acquisition, "Builder acquisition origins in TF order");
   app->SetDefaultParameter("MosaixMille:versioned", versioned, "Seal batches while streaming");
   app->SetDefaultParameter("MosaixMille:acceptedTracksPerBatch", size, "Selected tracks per sealed file");
   if (size <= 0) throw std::runtime_error("Expected a positive MOSAIX batch size");
-  app->Add(new eicrecon::telescope::MosaixMilleProcessor(path, diagnostics, versioned ? size : 0, auditFailures));
+  app->Add(new eicrecon::telescope::MosaixMilleProcessor(path, diagnostics, versioned ? size : 0, auditFailures,
+                                                      maxSetWindows, acquisition));
 }
