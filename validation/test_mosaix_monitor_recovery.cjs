@@ -177,6 +177,19 @@ test('failed-run state and interrupted selection are explicit, masks are protect
   assert.equal(run('canApplyMask({live:true})'),true);
 });
 
+test('acquisition and track-set status are separate after readout closes',async()=>{
+  const {get,run} = await dashboard(false,true);
+  for (const [state,text] of [['aligning',/Alignment in progress/],
+      ['alignment-failed',/Alignment failed/],['alignment-unavailable',/status unavailable/],
+      ['completed',/completed/],['stopped',/stopped/]]) {
+    run(`updateRunState('${state}')`);
+    assert.match(get('run-state').textContent,text);
+    assert.equal(run('canApplyMask({live:true})'),false);
+  }
+  run("updateRunState(null)");
+  assert.equal(run('canApplyMask({live:true})'),true);
+});
+
 test('archive loads each feed on demand once, with no live polling or mask changes',async()=>{
   const {get,run,select,calls,timers} = await dashboard(true);
   assert.equal(get('toggle').hidden,true);

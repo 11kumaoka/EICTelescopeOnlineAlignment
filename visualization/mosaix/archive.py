@@ -81,7 +81,7 @@ def pack_events(payload):
             dict(detail=key, event=event), separators=(",", ":")).encode()
 
 
-def page(run):
+def page(run, *, partial=False):
     run = run.resolve()
     state = server.terminal_state(run)
     if not state:
@@ -118,8 +118,18 @@ def page(run):
               "img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'")
     template = template.replace('<meta charset="utf-8">', '<meta charset="utf-8">\n'
                                 f'<meta http-equiv="Content-Security-Policy" content="{policy}">')
+    if state == "completed" and server.uses_track_sets(run):
+        # Label this exact archived generation, even if a worker is still running.
+        feed = json.loads(payload.get("/set_alignment.json", b"{}")) or {}
+        runs = feed.get("runs", [])
+        state = server.alignment_state(run, runs[0] if len(runs) == 1 else None)
     status = {"failed": "Replay failed · Partial results", "stopped": "Replay stopped",
+              "aligning": "Acquisition completed · Alignment incomplete",
+              "alignment-unavailable": "Acquisition completed · Alignment status unavailable",
+              "alignment-failed": "Acquisition completed · Alignment failed · Partial results",
               "completed": "Replay completed"}[state]
+    if partial and state not in ("failed", "alignment-failed"):
+        status = "Capture failed · Partial results"
     message = (f"Saved snapshot #{int(meta['snapshot_id'])} · {int(meta['timeframes']):,} TF"
                f" · {status} · Read only")
     template = template.replace('id="run-state" class="monitor-warning" role="status" hidden>',
@@ -129,8 +139,8 @@ def page(run):
     return template.replace("</body>", "\n".join(scripts) + "\n</body>")
 
 
-def export(run, target):
-    contents = page(run)
+def export(run, target, *, partial=False):
+    contents = page(run, partial=partial)
     with target.open("x", encoding="utf-8") as stream:
         stream.write(contents)
 

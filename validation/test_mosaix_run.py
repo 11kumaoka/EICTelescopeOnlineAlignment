@@ -148,3 +148,33 @@ class RunTest(unittest.TestCase):
         config["active_layers"].append(5)
         with self.assertRaisesRegex(RuntimeError, "all-layer"):
             launcher.verify(*args)
+
+    def test_trigger_ids_must_form_one_chain_including_audited_gaps(self):
+        builder = self.folder/"builder"
+        builder.mkdir()
+        audit = builder/"audit.jsonl"
+        audit.write_text(json.dumps(dict(kind="trigger_id_gap", trigger_ids=[104, 108]))+"\n"
+                         + json.dumps(dict(kind="unchanged_boundary", trigger_ids=[108, 109]))+"\n")
+        replay = dict(common_trigger_rounds=5, incomplete_trigger_rounds=0,
+                      sources=[dict(first_trigger_id=103, last_trigger_id=110)]*6)
+        (self.root/"replay.log").write_text(json.dumps(replay, indent=2))
+        transport = dict(frames=2, counters=dict(trigger_id_gap=1, unchanged_boundary=1),
+                         integration_window_ps=50_000_000)
+        config = dict(active_layers=list(range(6)), run_number=106, integration_window_ps=50_000_000)
+        args = (self.root, self.folder, config, dict(sync_mode="periodic-trigger", sets=None, live=False),
+                dict(tracks=15, selected=10), transport)
+
+        def record(ids):
+            (builder/"subtf-windows.jsonl").write_text("".join(json.dumps(
+                dict(timeframe_id=i, sync=dict(trigger_ids=[t, t+1])))+"\n" for i, t in enumerate(ids)))
+
+        record([103, 109])
+        self.assertEqual(launcher.verify(*args)["timeframes"], 2)
+        for ids in ([103, 110], [109, 103], [103, 108], [102, 103]):
+            with self.subTest(ids=ids), self.assertRaises(RuntimeError):
+                record(ids)
+                launcher.verify(*args)
+        record([103, 109])
+        transport["counters"] = dict(trigger_id_gap=2)
+        with self.assertRaises(RuntimeError):
+            launcher.verify(*args)

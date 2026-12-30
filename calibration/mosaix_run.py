@@ -211,15 +211,20 @@ def verify(folder, run, config, workflow, report, transport):
                   acquisition_resolved=report["tracks"], selected=report["selected"])
     if workflow["sync_mode"] == "periodic-trigger":
         skipped = transport.get("skipped_reversed_stf", 0)
-        result["excluded_trigger_ids"] = check_intervals(
-            run/"builder", None, frames, skipped, config["active_layers"])
+        counters = transport["counters"]
+        bounds = None
         if not workflow["live"]:
             with (folder/"replay.log").open() as log:
                 data = next((line for line in log if line.startswith("{")), "") + log.read()
             replay = json.loads(data)
-            counters = transport["counters"]
             intervals = frames + skipped + counters.get("trigger_id_gap", 0) + counters.get("unchanged_boundary", 0)
             check(replay["common_trigger_rounds"] == intervals + 1, "Trigger coverage mismatch")
+            if replay.get("sources") and replay.get("incomplete_trigger_rounds") == 0:
+                edges = {(s["first_trigger_id"], s["last_trigger_id"]) for s in replay["sources"]}
+                check(len(edges) == 1, "Replay trigger boundaries disagree")
+                bounds = edges.pop()
+        result["excluded_trigger_ids"] = check_intervals(
+            run/"builder", None, frames, skipped, config["active_layers"], counters=counters, bounds=bounds)
     if workflow["sets"]:
         totals = set_outputs.verify(run, run)
         check(totals["selected"] == result["selected"], "Set selection totals differ")
@@ -242,6 +247,20 @@ def inside(folder):
     result["elapsed_seconds"] = elapsed
     write_json(folder/"summary.json", result)
     print("Verified", result, flush=True)
+
+
+def failed_capture(folder, code):
+    """Keep a closed snapshot accessible without promoting or compacting a failed run."""
+    from visualization.mosaix.archive import export
+    target = folder/"monitor.partial.html"
+    try:
+        snapshots = list((folder/"runs").glob("run-*/snapshots/latest.json"))
+        if len(snapshots) == 1:
+            export(snapshots[0].parents[1], target, partial=True)
+            print("Partial monitoring archive", target.resolve(), file=sys.stderr)
+    except Exception as error:
+        print("Partial archive unavailable:", error, file=sys.stderr)
+    raise RuntimeError(f"Capture failed (exit {code}). See {folder.resolve()}")
 
 
 def host(args):
@@ -272,7 +291,8 @@ def host(args):
                 if len(ready) == 1:
                     server = monitor(folder, ready[0].parents[1], workflow["refresh_seconds"])
             time.sleep(1)
-        check(proc.returncode == 0, f"Capture failed. See {folder.resolve()}")
+        if proc.returncode:
+            failed_capture(folder, proc.returncode)
         run = folder/"runs"/read(folder/"configured.json")["run_id"]
         from visualization.mosaix.archive import export
         export(run, (folder/"monitor.html").resolve())

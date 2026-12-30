@@ -19,29 +19,57 @@ def check(condition, message):
         raise RuntimeError(message)
 
 
-def check_intervals(builder, expected, frames, skipped, active=range(6)):
-    """Prove coverage using acquisition trigger pairs, independently of dense wire IDs."""
-    received, excluded = set(), set()
-    with (builder/"subtf-windows.jsonl").open() as stream:
-        for index, line in enumerate(stream):
-            record = json.loads(line)
-            first, last = record["sync"]["trigger_ids"]
-            check(record["timeframe_id"] == index and last == first+1 and first not in received,
-                  "Repeated or malformed transmitted interval")
-            received.add(first)
+def check_intervals(builder, expected, frames, skipped, active=range(6), *, counters=None, bounds=None):
+    """Merge transmitted TFs and audited omissions into one ordered trigger chain."""
+    # A nonconsecutive pair is valid only when the builder recorded that gap.
+    # Keep just the omissions in memory, even for a long continuous run.
+    omitted, excluded = {}, []
+    counts = {"trigger_id_gap": 0, "unchanged_boundary": 0}
+    kinds = (*counts, "skipped_reversed_stf")
     with (builder/"audit.jsonl").open() as stream:
         for line in stream:
-            if "skipped_reversed_stf" not in line:
+            if not any(key in line for key in kinds):
                 continue
             row = json.loads(line)
-            if row["kind"] != "skipped_reversed_stf":
+            kind = row.get("kind")
+            if kind not in kinds:
                 continue
             first, last = row["trigger_ids"]
-            check(last == first+1 and first not in excluded and row["reversed_layers"]
-                  and row["dropped_layers"] == list(active), "Incomplete all-layer exclusion")
-            excluded.add(first)
-    check(len(received) == frames and len(excluded) == skipped and not received & excluded
-          and (expected is None or received | excluded == set(range(1, expected+1))), "Input trigger coverage mismatch")
+            check(first not in omitted and (last > first+1 if kind == "trigger_id_gap" else last == first+1),
+                  "Repeated or malformed omitted interval")
+            omitted[first] = last
+            if kind == "skipped_reversed_stf":
+                check(row["reversed_layers"] and set(row["reversed_layers"]) <= set(active)
+                      and row["dropped_layers"] == list(active), "Incomplete all-layer exclusion")
+                excluded.append(first)
+            else:
+                counts[kind] += 1
+    check(len(excluded) == skipped, "Excluded trigger count mismatch")
+    if counters is not None:
+        check(all(v == counters.get(k, 0) for k, v in counts.items()), "Omitted trigger counts differ")
+    if expected is not None:
+        check(frames + skipped == expected and not any(counts.values()), "Input trigger coverage mismatch")
+        bounds = (1, expected+1)
+
+    def advance(next_id):
+        while next_id in omitted:
+            next_id = omitted.pop(next_id)
+        return next_id
+
+    next_id = bounds[0] if bounds else None
+    sent = 0
+    with (builder/"subtf-windows.jsonl").open() as stream:
+        for line in stream:
+            record = json.loads(line)
+            first, last = record["sync"]["trigger_ids"]
+            if next_id is None:
+                next_id = min(first, min(omitted, default=first))
+            check(record["timeframe_id"] == sent and last == first+1 and first == advance(next_id),
+                  "Missing, out-of-order or malformed transmitted interval")
+            sent += 1
+            next_id = last
+    end = advance(min(omitted, default=None) if next_id is None else next_id)
+    check(sent == frames and not omitted and (not bounds or end == bounds[1]), "Input trigger coverage mismatch")
     return sorted(excluded)
 
 

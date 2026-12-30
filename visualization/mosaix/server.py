@@ -22,7 +22,7 @@ from geometry.mosaix import Geometry, LAYERS, TILES, load_config
 from geometry.mosaix.planes import plane_order
 from visualization.mosaix.subtf_monitor import WindowMonitor
 from visualization.mosaix.intervals import REFRESH_DEFAULTS, refresh_interval
-from visualization.mosaix.set_monitor import set_monitor
+from visualization.mosaix.set_monitor import SCHEMA as SET_SCHEMA, set_monitor
 from visualization.mosaix.fit_monitor import monitor
 from visualization.mosaix.geometry_monitor import geometry_monitor
 from visualization.mosaix.statistics_monitor import statistics_monitor
@@ -99,6 +99,8 @@ def terminal_state(root):
             data = json.loads(path.read_bytes())
             if (isinstance(data, dict) and data.get("run_id") == root.name and data.get("ended_at")
                     and data.get("state") in ("failed", "completed", "stopped")):
+                if data["state"] == "completed" and data.get("termination_reason") == "operator_stop":
+                    return "stopped"
                 return data["state"]
     except (OSError, ValueError):
         pass
@@ -207,6 +209,31 @@ def progress_stamps(roots):
         else:
             stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
     return tuple(stamps)
+
+
+def alignment_state(root, doc):
+    """Run Control finishes before the independent track-set worker."""
+    if (not isinstance(doc, dict) or doc.get("schema") != SET_SCHEMA or doc.get("run_id") != root.name
+            or not isinstance(doc.get("sets"), list)):
+        return "alignment-unavailable"
+    return {"FAILED": "alignment-failed", "RUNNING": "aligning",
+            "COMPLETED": "completed"}.get(doc.get("state"), "alignment-unavailable")
+
+
+@lru_cache(maxsize=2)
+def _set_state(root, stamp):
+    # Do not parse a large progress journal on every /latest.json heartbeat.
+    return alignment_state(root, json.loads((root/"set_alignment/progress.json").read_bytes()))
+
+
+def monitor_state(root):
+    state = terminal_state(root)
+    if state != "completed" or not uses_track_sets(root):
+        return state
+    try:
+        return _set_state(root, progress_stamps((root,)))
+    except (OSError, ValueError, TypeError):
+        return "alignment-unavailable"
 
 
 def encode_feed(data):
@@ -361,7 +388,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(info.st_size))
             if route == "/latest.json":
-                state = terminal_state(self.directory.parent)
+                state = monitor_state(self.directory.parent)
                 if state:
                     self.send_header("X-Mosaix-Run-State", state)
             self.end_headers()

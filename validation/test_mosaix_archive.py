@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from calibration import mosaix_run
 from validation.replay_mosaix_run93 import build_step, finish_replay
 from visualization.mosaix import archive, server
 
@@ -44,6 +45,11 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(handler.wfile.getvalue(), self.index.read_bytes())
         self.assertEqual(server.queue_mask(self.directory, {}), 409)
         self.assertFalse((self.directory / "monitoring_pixel_mask.json").exists())
+
+    def test_operator_stop_is_not_a_complete_replay(self):
+        self.state.write_text(json.dumps(dict(run_id=self.run.name, state="completed", ended_at="now",
+                                              termination_reason="operator_stop")))
+        self.assertEqual(server.monitor_state(self.run), "stopped")
 
     def test_live_set_mode_does_not_depend_on_available_set_results(self):
         root = self.run.parent / "runs" / "run-93-new"
@@ -112,6 +118,40 @@ class ArchiveTest(unittest.TestCase):
         self.assertIn("/fits.json", data)
         self.assertEqual(base64.b64decode(data["/latest.json"]), self.index.read_bytes())
         self.assertEqual(base64.b64decode(data["/" + self.root.name]), self.root.read_bytes())
+
+    def test_completed_acquisition_does_not_hide_failed_or_missing_alignment(self):
+        self.state.write_text(json.dumps(dict(run_id=self.run.name, state="completed", ended_at="now")))
+        root = self.run / "set_alignment"
+        root.mkdir()
+        path = root / "progress.json"
+        progress = dict(schema="mosaix-set-alignment-v1", run_id=self.run.name, sets=[])
+        self.assertEqual(server.monitor_state(self.run), "alignment-unavailable")
+        for state, expected in (("RUNNING", "aligning"), ("COMPLETED", "completed"),
+                                ("FAILED", "alignment-failed")):
+            path.write_text(json.dumps(dict(progress, state=state)))
+            self.assertEqual(server.monitor_state(self.run), expected)
+            self.assertEqual(server.queue_mask(self.directory, {}), 409)
+        bundle = self.run / "jsroot.js"
+        bundle.write_bytes(b"/* pinned bundle */")
+        (self.run / "LICENSE").write_text("License")
+        with patch.object(server, "BUNDLE", bundle), patch.object(server, "SHA256", hashlib.sha256(
+                bundle.read_bytes()).hexdigest()), contextlib.redirect_stderr(io.StringIO()):
+            page = archive.page(self.run)
+        self.assertIn("Acquisition completed · Alignment failed · Partial results", page)
+        self.assertNotIn("· Replay completed · Read only", page)
+        path.write_text(json.dumps(dict(progress, state="COMPLETED", run_id="other")))
+        self.assertEqual(server.monitor_state(self.run), "alignment-unavailable")
+
+    def test_failed_capture_exports_only_a_partial_archive_and_still_fails(self):
+        folder = self.run.parent
+        (folder / "runs").mkdir()
+        run = self.run.rename(folder / "runs" / self.run.name)
+        for failure in (None, OSError("disk full")):
+            with patch.object(archive, "export", side_effect=failure) as save, \
+                 contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, "Capture failed"):
+                mosaix_run.failed_capture(folder, 1)
+            save.assert_called_once_with(run, folder / "monitor.partial.html", partial=True)
+        self.assertFalse((folder / "monitor.html").exists())
 
     def test_build_log_preserves_first_compiler_error(self):
         directory = self.run.parent

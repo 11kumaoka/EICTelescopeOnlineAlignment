@@ -95,3 +95,16 @@ bash run.sh --config configs/beam.json --run 123 --live
 - `inputs.json`、`run.json`、`workflow.json`、`geometry.json`、`pixel_mask.json` で実行条件を確認できます。問題があった場合は同じフォルダ内の各プロセスのログを確認してください。
 
 過去の Run 93 との厳密な比較や専用の回帰試験には従来の `bash validation/start_run93_recovery.sh` を使えます。
+
+## 途中で停止した場合
+
+取得側の `runs/run-*/verification.json` が `passed=true` でも、Track Set の反復は続く場合があります。
+反復を有効にした場合は `set_alignment/progress.json` の `state` と、検証後に出力される
+`summary.json` を確認してください。終了コードが 0 のときだけ起動コマンド全体が成功しています。
+
+- 取得終了後、画面上部で Alignment が処理中、失敗、状態不明のいずれかを確認できます。処理中も各タブを更新できます。取得終了後のマスク変更はできません。
+- `bash run.sh` のコンテナが異常終了し、終了状態とスナップショットが読み出せる場合は `monitor.partial.html` を保存します。部分結果として閲覧でき、元のログや ROOT は残ります。強制終了などで終了状態が未記録の場合は作成できません。
+- `set-worker.log` と `set_alignment/progress.json` で失敗理由を確認します。一時ファイルの削除時に「空でない」「使用中」が続いた場合は各 Set の終了時と全 worker 終了後に再試行します。最後まで残る場合は `cleanup_warning` を記録します。再構成・フィット・検証のエラーは引き続き失敗として扱います。
+- `STABLE` の対象軸は各 Set の `calibration.json` の `fit.axes` で確認できます。Ry、Rz の不確かさが大きい場合は4軸で収束し、理由が `reason` に残ります。
+
+Periodic Trigger の検証では、TF ごとの Trigger ID 対と、全層除外・ID 欠損・境界不変の監査記録を順に突き合わせます。異常を検出した層と全層除外は `builder/audit.jsonl` で確認できます。

@@ -162,23 +162,29 @@ const maskKey = p => [p.layer, p.tile, p.column, p.row].join('/');
 const pixelOf = ({layer, tile, column, row}) => ({layer, tile, column, row});
 let maskVersion, pendingMask, maskError = '';
 let selectedPixels = new Map();
-let replayFailed = false;
-
+let runMessage = '';
 function updateRunState(state) {
   if (window.mosaixArchive) return;
-  const failed = state === 'failed';
-  if (failed === replayFailed) return;
-  replayFailed = failed;
+  const message = {
+    failed: 'Replay failed · Partial results · Last saved data only',
+    stopped: 'Replay stopped',
+    completed: 'Replay completed',
+    aligning: 'Acquisition completed · Alignment in progress',
+    'alignment-failed': 'Acquisition completed · Alignment failed · Partial results',
+    'alignment-unavailable': 'Acquisition completed · Alignment status unavailable'
+  }[state] || '';
+  if (message === runMessage) return;
+  runMessage = message;
   const banner = $('#run-state');
   if (banner) {
-    banner.hidden = !failed;
-    banner.textContent = failed ? 'Replay failed · Partial results · Last saved data only' : '';
+    banner.hidden = !message;
+    banner.textContent = message;
   }
   showHotChannels(current?.hot_channels);
 }
 
 function canApplyMask(mask) {
-  return mask?.live && !window.mosaixArchive && !replayFailed;
+  return mask?.live && !window.mosaixArchive && !runMessage;
 }
 
 function restoreSelection(mask) {
