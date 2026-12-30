@@ -102,6 +102,13 @@ DATA, a hit-free TF has occupancy `unknown`. A hit-free TF is reported as
 `empty` only when all owned windows have explicit Empty DATA for every
 tile and the grace conditions are met.
 
+For per-layer quality, `duplicate_data` follows its resolved Window, even
+when a duplicate arrives late. Diagnostics without a resolved Window, such
+as `window_unresolved`, follow the local Trigger interval in which the
+record was received. The audit field `receipt_trigger_id` identifies its
+opening Trigger. Issues from skipped or unclosed intervals remain in the
+audit and do not flag earlier TFs waiting for publication.
+
 ## Timeslice output contract
 
 ### Replay filter for reversed WindowID

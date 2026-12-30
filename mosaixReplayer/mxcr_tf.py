@@ -79,6 +79,7 @@ class _Window:
     empty: set = field(default_factory=set)
     hits: list = field(default_factory=list)
     late_hits: list = field(default_factory=list)
+    duplicate: bool = False
 
 
 @dataclass
@@ -95,7 +96,8 @@ class _Layer:
     closed_ranges: list = field(default_factory=list)
     frontier: int = -1
     next_hit_id: int = 0
-    issues: set = field(default_factory=set)
+    prefix_issues: set = field(default_factory=set)
+    receipt_issues: set = field(default_factory=set)
     enabled_tiles: frozenset = frozenset(range(12))
     gtas: tuple = tuple(range(12))
     previous_window16: dict = field(default_factory=dict)
@@ -122,6 +124,7 @@ class DirectTFBuilder:
         self.layers = {i: _Layer(WindowResolver(policy, self._reporter(i)), gtas=tuple(mapping))
                        for i, mapping in zip(self.active, mappings)}
         self.markers = {}
+        self.marker_issues = {}
         self.marker_ids = []
         self.boundaries = deque()
         self.previous = None
@@ -160,10 +163,15 @@ class DirectTFBuilder:
 
     def report(self, layer, reason, **fields):
         self.stats[reason] += 1
-        self.audit(dict(layer=layer, kind=reason, **fields))
         if reason in {'anchor_regression', 'window_unresolved', 'trigger_id_regression',
-                      'duplicate_trigger', 'invalid_input', 'unbracketed_tail', 'duplicate_data'}:
-            self.layers[layer].issues.add(reason)
+                      'duplicate_trigger', 'invalid_input', 'unbracketed_tail'}:
+            state = self.layers[layer]
+            if state.latest_id < 0:
+                state.prefix_issues.add(reason)
+            else:
+                fields['receipt_trigger_id'] = state.latest_id
+                state.receipt_issues.add(reason)
+        self.audit(dict(layer=layer, kind=reason, **fields))
 
     def header(self, layer, header):
         hz, cycles = header.clock_hz, header.sync_interval_cycles
@@ -187,7 +195,7 @@ class DirectTFBuilder:
             if count != 1:
                 self.report(layer, 'prefix_window_unresolved', offset=offset, window16=low,
                             candidates=count, lower=lower, upper=anchor)
-                state.issues.add('prefix_window_unresolved')
+                state.prefix_issues.add('prefix_window_unresolved')
             if low == anchor % MODULUS:
                 state.prefix_at_anchor = offset
         state.prefix_windows.clear()
@@ -197,7 +205,7 @@ class DirectTFBuilder:
             if state.prefix_at_anchor is not None:
                 self.report(layer, 'start_window_before_trigger', offset=state.prefix_at_anchor,
                             window=anchor, trigger_id=record.trigger_id)
-                state.issues.add('start_window_before_trigger')
+                state.prefix_issues.add('start_window_before_trigger')
 
     def observe(self, layer, record, now):
         state = self.layers[layer]
@@ -240,6 +248,11 @@ class DirectTFBuilder:
             self.markers[record.trigger_id] = {}
             heappush(self.marker_ids, record.trigger_id)
         self.markers[record.trigger_id][layer] = record.local_absolute_window
+        # Freeze diagnostics at the layer's closing Trigger, not at publication.
+        # Several earlier TFs can still be waiting for another layer or grace.
+        if state.receipt_issues:
+            self.marker_issues.setdefault(record.trigger_id, {})[layer] = state.receipt_issues
+            state.receipt_issues = set()
         self._synchronize(now)
 
     def _synchronize(self, now):
@@ -247,6 +260,7 @@ class DirectTFBuilder:
         while self.marker_ids and self.marker_ids[0] <= limit:
             trigger_id = heappop(self.marker_ids)
             observations = self.markers.pop(trigger_id)
+            issues = self.marker_issues.pop(trigger_id, {})
             self.audit(dict(kind='trigger', trigger_id=trigger_id, windows=observations))
             if len(observations) < len(self.active):
                 self.stats['trigger_id_missing'] += 1
@@ -272,7 +286,7 @@ class DirectTFBuilder:
                 continue
             if len(self.boundaries) >= self.policy.max_buffered:
                 raise ValueError('Too many TF intervals awaiting publication')
-            self.boundaries.append((now, first, begins, windows))
+            self.boundaries.append((now, first, begins, windows, issues))
 
     def _packet(self, layer, packet, absolute, preceding):
         state = self.layers[layer]
@@ -300,6 +314,7 @@ class DirectTFBuilder:
         if window is None:
             window = state.windows[absolute] = _Window()
         if packet.raw in window.packets:
+            window.duplicate = True
             self.report(layer, 'duplicate_data', window=absolute, offset=packet.offset)
             return
         if self.buffered_packets >= self.policy.max_buffered:
@@ -333,7 +348,7 @@ class DirectTFBuilder:
 
     def ready(self, now, *, eos=False):
         while self.boundaries:
-            closed_at, first, begins, ends = self.boundaries[0]
+            closed_at, first, begins, ends, issues = self.boundaries[0]
             pending = self._pending(ends)
             elapsed = now - closed_at
             if not pending and elapsed >= self.policy.wait_ms * 1_000_000:
@@ -345,11 +360,11 @@ class DirectTFBuilder:
             else:
                 break
             self.boundaries.popleft()
-            parent = self._frame(first, begins, ends, reason, pending)
+            parent = self._frame(first, begins, ends, reason, pending, issues)
             if parent is not None:
                 yield parent, closed_at
 
-    def _frame(self, first, begins, ends, reason, pending):
+    def _frame(self, first, begins, ends, reason, pending, receipt_issues):
         reversed_layers = self.reversed_stfs.pop(first, set())
         dropped_hits = {}
         layers = {}
@@ -358,10 +373,10 @@ class DirectTFBuilder:
             name = f'layer{i}'
             hz, cycles = state.timing
             found = []
-            issues = sorted(state.issues)
-            state.issues.clear()
+            issues = state.prefix_issues.union(receipt_issues.get(i, ()))
+            state.prefix_issues.clear()
             if begin == end:
-                issues.append('unchanged_boundary')
+                issues.add('unchanged_boundary')
             for absolute in sorted(state.windows):
                 if absolute >= end:
                     break
@@ -374,6 +389,8 @@ class DirectTFBuilder:
                 if reversed_layers:
                     dropped_hits[i] = dropped_hits.get(i, 0) + len(window.hits) + len(window.late_hits)
                     continue
+                if window.duplicate:
+                    issues.add('duplicate_data')
                 relative = absolute - state.window_shift
                 found.append(dict(absolute_window=absolute, relative_window=relative,
                                   data_packets=len(window.packets),
@@ -392,7 +409,7 @@ class DirectTFBuilder:
                     state.closed_ranges.append((begin, end))
             layers[name] = dict(window_begin=begin, window_end=end, first_trigger_window=state.window_shift,
                                 clock_hz=hz, sync_interval_cycles=cycles, calibration_offset_ps=0,
-                                issues=issues, windows=found)
+                                issues=sorted(issues), windows=found)
         if reversed_layers:
             self.stats['skipped_reversed_stf'] += 1
             self.audit(dict(kind='skipped_reversed_stf', trigger_ids=[first, first + 1],

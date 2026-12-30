@@ -194,6 +194,46 @@ class DirectBuilderTests(unittest.TestCase):
         resolver.push(read(heartbeat(7)))
         self.assertEqual(audit[-1][0], 'anchor_regression')
 
+    def test_unresolved_window_stays_with_its_receipt_interval(self):
+        # Keep TF 1 waiting for progress while TF 2 encounters an unresolved
+        # Window16 on a faster layer. With reversal filtering TF 2 is skipped.
+        for skip in (False, True):
+            with self.subTest(skip=skip):
+                audit = []
+                b = self.new_builder(audit)
+                b.skip_reversed_stf = skip
+                self.pair(b, 1, [2000] * 6)
+                self.pair(b, 2, [2012] * 6)
+                self.observer(b, 3, packet(2014))
+                self.observer(b, 3, packet(991))
+                self.observer(b, 3, packet(992))
+                self.observer(b, 3, trigger(3, 2024))
+                self.observer(b, 3, trigger(4, 2036))
+                for i in (0, 1, 2, 4, 5):
+                    self.observer(b, i, trigger(3, 2024))
+                    self.observer(b, i, trigger(4, 2036))
+                frames = [doc['frame'] for doc, _ in b.ready(0, eos=True)]
+                self.assertEqual([f['trigger_ids'][0] for f in frames], [1, 3] if skip else [1, 2, 3])
+                self.assertEqual([f['layers']['layer3']['issues'] for f in frames],
+                                 [[], []] if skip else [[], ['window_unresolved'], []])
+                unresolved = [r for r in audit if r['kind'] == 'window_unresolved']
+                self.assertEqual([r['receipt_trigger_id'] for r in unresolved], [2] if skip else [2, 2])
+
+    def test_duplicate_issue_follows_resolved_window_even_when_late(self):
+        b = self.builder
+        self.pair(b, 1, [100] * 6)
+        self.pair(b, 2, [112] * 6)
+        self.observer(b, 0, packet(113))
+        self.pair(b, 3, [124] * 6)
+        self.observer(b, 0, packet(113))
+        self.pair(b, 4, [136] * 6)
+        self.observer(b, 0, packet(137))
+        b.finish_inputs()
+        frames = [doc['frame'] for doc, _ in b.ready(0, eos=True)]
+        self.assertEqual([f['layers']['layer0']['issues'] for f in frames],
+                         [[], ['duplicate_data'], []])
+        self.assertEqual(b.stats['unbracketed_tail'], 1)
+
     def test_late_before_and_after_publication_and_tick_invariance(self):
         def run(tick):
             audit = []
