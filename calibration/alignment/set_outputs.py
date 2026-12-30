@@ -87,6 +87,12 @@ def verify(output, run, *, first_only=False):
             stable += 1
         elif receipt["geometry_hash"] != known[row["initial_id"]]:
             raise ValueError("Unapproved geometry was applied")
+        elif row["status"] == "NOT_CONVERGED" and progress.get("chi2_diagnostic_only"):
+            trial = row["history"][0] if row["history"] else None
+            if (not trial or trial["iteration"] != 0 or trial["geometry_hash"] != receipt["geometry_hash"]
+                    or any(trial[k] != receipt["final"][k]
+                           for k in ("events", "resolved", "tracks", "accepted_digest"))):
+                raise ValueError("Rollback does not match the initial replay")
         end = row["last_tf"]+1
         selected += row["selected"]
     if (first_only and len(progress["sets"]) != 1 or

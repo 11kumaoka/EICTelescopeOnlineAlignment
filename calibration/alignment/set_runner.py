@@ -7,6 +7,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import sys
 import threading
 import time
 
@@ -21,6 +22,7 @@ from visualization.mosaix.event_monitor import merge_display, verified_display
 MIN_SEARCH_CUT = 15.
 DEFAULT_SEARCH_CUT = 10000.
 PREFERRED_SEED_MM = 3.
+_BUSY = (errno.ENOTEMPTY, errno.EBUSY)
 
 
 def _write(path, value):
@@ -55,9 +57,19 @@ def _remove_trial(path):
             shutil.rmtree(path)
             return
         except OSError as error:
-            if error.errno not in (errno.ENOTEMPTY, errno.EBUSY) or attempt == 4:
+            if error.errno not in _BUSY or attempt == 4:
                 raise
             time.sleep(.05 * 2**attempt)
+
+
+def _failure_logs(temp, destination):
+    with destination.open("xb") as out:
+        for path in temp.rglob("*.log"):
+            if path.is_file() and not path.is_symlink():
+                out.write((str(path.relative_to(temp))+"\n").encode())
+                with path.open("rb") as log:
+                    log.seek(max(0, path.stat().st_size-16384))
+                    out.write(log.read())
 
 
 def best_candidate(history, *, legacy=False):
@@ -152,6 +164,23 @@ class Coordinator:
                 size, self.progress["peak_scratch_bytes"]))
             _write(self.root/"progress.json", self.progress)
 
+    def _cleanup(self, path):
+        """Retry stale shared-volume entries at the enclosing directory boundary."""
+        if self.debug:
+            return
+        if not path.is_relative_to(self.scratch) or path.resolve() != path:
+            raise ValueError(f"Refusing cleanup outside the private scratch tree: {path}")
+        try:
+            _remove_trial(path)
+        except OSError as error:
+            if error.errno not in _BUSY:
+                raise
+            # Each set owns its trial directories. The last retry covers the
+            # entire private scratch tree only after all workers have exited.
+            if path == self.scratch:
+                self.report(cleanup_warning=str(error))
+            print(f"Warning: scratch cleanup deferred for {path}: {error}", file=sys.stderr, flush=True)
+
     def process(self, *, finished=lambda: True, first_only=False):
         pending = set()
 
@@ -180,8 +209,7 @@ class Coordinator:
                     task.result()
             if not self.progress["sets"]:
                 raise ValueError("No admitted TFs")
-            if not self.debug:
-                self.scratch.rmdir()
+            self._cleanup(self.scratch)
             self.report(state="COMPLETED")
             return self.progress
         except Exception as error:
@@ -237,7 +265,7 @@ class Coordinator:
                 if not valid_residuals(histograms):
                     raise ValueError("Missing or invalid final residual histograms")
                 record["stable_residuals"] = histograms
-            if status in ("NOT_CONVERGED", "GEOMETRY_CONVERGED") and selected is not None:
+            if status == "GEOMETRY_CONVERGED" or (status == "NOT_CONVERGED" and iteration > 0):
                 record["candidate_iteration"] = iteration
             ready = temp/"ready"
             ready.mkdir()
@@ -250,8 +278,7 @@ class Coordinator:
                 raise ValueError("Calibration readback mismatch")
             self.report()
             ready.rename(self.root/name)
-            if not self.debug:
-                _remove_trial(temp)
+            self._cleanup(temp)
             with self.lock:
                 if status == "STABLE" and row["last_tf"] > self.latest[0]:
                     self.latest = (row["last_tf"], cid, geometry)
@@ -261,17 +288,15 @@ class Coordinator:
                     _write(self.root/'events.json', self.display)
             print(name, status, reason, flush=True)
         except Exception as error:
-            if not self.debug and temp.is_dir():
-                # Keep short failure logs while releasing any full wire and ROOT copies.
-                with (self.root/(name+".log")).open("xb") as out:
-                    for path in temp.rglob("*.log"):
-                        if path.is_file() and not path.is_symlink():
-                            out.write((str(path.relative_to(temp))+"\n").encode())
-                            with path.open("rb") as log:
-                                log.seek(max(0,path.stat().st_size-16384))
-                                out.write(log.read())
-                _remove_trial(temp)
             self.report(row, status="FAILED", reason=str(error))
+            if not self.debug and temp.is_dir() and not temp.is_symlink() and not (self.root/name).exists():
+                # A secondary error saving logs or reclaiming space must not
+                # overwrite the reason the ACTS replay or fit actually failed.
+                try:
+                    _failure_logs(temp, self.root/(name+".log"))
+                    self._cleanup(temp)
+                except (OSError, ValueError) as secondary:
+                    self.report(row, cleanup_warning=str(secondary))
             raise
 
     def iterate(self, row, temp, initial, stream, common):
@@ -302,8 +327,7 @@ class Coordinator:
             phase = "GEOMETRY_CONVERGED" if fit["status"] in ("stable", "geometry_converged") else "ITERATING"
             self.report(row, status=phase, history=row["history"]+[step], tracks=stats["tracks"],
                         positions=_positions(geometry), reason=fit["reason"])
-            if not self.debug:
-                _remove_trial(trial)
+            self._cleanup(trial)
             if fit["status"] == "stable":
                 return geometry, "STABLE", fit["reason"], step, fit
             if fit["status"] == "geometry_converged":
@@ -323,7 +347,9 @@ class Coordinator:
         if best:
             i = best["iteration"]
             return poses[i], "NOT_CONVERGED", reason+f"; saved provisional v{i} for this set only", best, None
-        return initial, "NOT_CONVERGED", reason+"; retained initial calibration", None, None
+        # Rollback replays iteration 0. Verify it like any selected step,
+        # without advertising the initial geometry as a provisional update.
+        return initial, "NOT_CONVERGED", reason+"; retained initial calibration", row["history"][0], None
 
 
 def source_closed(run):

@@ -142,9 +142,10 @@ def _write_stage(path, rows, labels, sigma_scale):
             stream.write(struct.pack(f"<i{n}d{n}i", -2*n, *values, *indices))
 
 
-def _pede(root, rows, labels, constraints, expected, errors, rank, build, timeout, sigma_scale):
-    # Every solver file lives inside the owning set's scratch directory.
-    with TemporaryDirectory(dir=root, prefix="pede-") as folder:
+def _pede(rows, labels, constraints, expected, errors, rank, build, timeout, sigma_scale):
+    # Isolate each solver in the system temp directory. Short-lived Pede
+    # files on a bind mount can reappear after the solver removes them.
+    with TemporaryDirectory(prefix="mosaix-pede-") as folder:
         job = Path(folder)
         binary = job/"stage.bin"
         _write_stage(binary, rows, labels, sigma_scale)
@@ -286,7 +287,7 @@ def _result(stage, rows, rms):
                 covariance=[], metrics=metrics)
 
 
-def _stage(root, rows, identity, mapping, x, build, timeout, rules, result):
+def _stage(rows, identity, mapping, x, build, timeout, rules, result):
     stage, metrics = result["stage"], result["metrics"]
     if metrics["parent_tfs"] < rules["min_common"]:
         raise _Weak("Too few independent parent TFs with accepted tracks")
@@ -335,7 +336,7 @@ def _stage(root, rows, identity, mapping, x, build, timeout, rules, result):
     metrics.update(cv_rms_gain_um=gain, cv_rms_se_um=se)
     status = ["0"]
     if build is not None:
-        delta, status = _pede(root, weighted, labels, constraints, delta, errors, q.shape[1], build, timeout, sigma_scale)
+        delta, status = _pede(weighted, labels, constraints, delta, errors, q.shape[1], build, timeout, sigma_scale)
         metrics["pede_status"] = status[0]
         # The proposal is the undamped fit, even for a small or rejected step.
         # Only delta below can move the geometry. Unfitted axes stay missing.
@@ -389,7 +390,7 @@ def _evaluate(directory, layer_x_mm, build, stage, policy, timeout):
     def solve(level):
         result = _result(level, rows, rms)
         try:
-            _stage(root, rows, identity, mapping, x, build, timeout, rules, result)
+            _stage(rows, identity, mapping, x, build, timeout, rules, result)
         except _Weak as exc:
             result["reason"] = str(exc)
         trials.append(dict(stage=level, status=result["status"], reason=result["reason"],

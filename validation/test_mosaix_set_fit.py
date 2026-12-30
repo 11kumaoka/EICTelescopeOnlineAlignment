@@ -84,6 +84,7 @@ class SetFitTest(unittest.TestCase):
         return dy
 
     def kkt(self, binary, sha, job, labels, *args, constraints, presigma):
+        self.assertFalse(job.resolve().is_relative_to(self.root.resolve()))
         self.assertEqual(sha, digest(binary))
         self.assertEqual(presigma, 0.)
         n = len(labels)

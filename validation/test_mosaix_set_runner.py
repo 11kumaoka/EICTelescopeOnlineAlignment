@@ -1,5 +1,6 @@
 """Controller tests use real journals and geometry, with deterministic ACTS and solver doubles."""
 import errno
+from io import StringIO
 import json
 from pathlib import Path
 import shutil
@@ -159,6 +160,73 @@ class SetTests(unittest.TestCase):
                 runner._remove_trial(coord.scratch/"does-not-exist")
             self.assertEqual(delete.call_count, expected)
 
+    def test_busy_worker_directory_is_retried_after_all_sets_and_keeps_stable_geometry(self):
+        remove = shutil.rmtree
+        coord = runner.Coordinator(self.source, self.output, tracks=2, jobs=1)
+        busy = coord.scratch/"set-000000"
+
+        def stale(path):
+            if path == busy:
+                raise OSError(errno.ENOTEMPTY, "Directory not empty", str(path/"iteration-0"))
+            remove(path)
+
+        with patch.object(runner.set_replay, "replay", self.replay), \
+             patch.object(runner.set_fit, "fit_set", return_value=self.fit()), \
+             patch.object(runner.shutil, "rmtree", side_effect=stale), \
+             patch.object(runner.time, "sleep"), patch("sys.stderr", new_callable=StringIO) as log:
+            first, second, tail = coord.process()["sets"]
+        self.assertIn("Directory not empty", log.getvalue())
+        self.assertEqual(first["status"], "STABLE")
+        self.assertEqual(second["initial_id"], first["calibration_id"])
+        self.assertEqual(tail["status"], "INCOMPLETE")
+        self.assertFalse((coord.root/"set-000000.log").exists())
+        self.assertFalse(coord.scratch.exists())
+        self.assertNotIn("cleanup_warning", coord.progress)
+        self.assertEqual(run93_sets.verify(self.output, self.source)["stable"], 2)
+
+    def test_persistent_busy_scratch_is_reported_without_invalidating_verified_output(self):
+        coord = runner.Coordinator(self.source, self.output, tracks=1)
+        stale = OSError(errno.EBUSY, "Busy mount", str(coord.scratch/"set-000000/iteration-0"))
+        with patch.object(runner.set_replay, "replay", self.replay), \
+             patch.object(runner.set_fit, "fit_set", return_value=self.fit()), \
+             patch.object(runner.shutil, "rmtree", side_effect=stale), \
+             patch.object(runner.time, "sleep"), patch("sys.stderr", new_callable=StringIO) as log:
+            result = coord.process(first_only=True)
+        self.assertEqual(result["state"], "COMPLETED")
+        self.assertIn("Busy mount", read(coord.root/"progress.json")["cleanup_warning"])
+        self.assertIn("Busy mount", log.getvalue())
+        self.assertTrue(coord.scratch.exists())
+        self.assertEqual(run93_sets.verify(self.output, self.source, first_only=True)["stable"], 1)
+
+    def test_cleanup_does_not_hide_primary_error_or_ignore_permissions(self):
+        denied = PermissionError(errno.EACCES, "Cannot clean up")
+        for failure in (None, ValueError("Original fit error")):
+            coord = runner.Coordinator(self.source, self.output/str(failure), tracks=1)
+            with patch.object(runner.set_replay, "replay", self.replay), \
+                 patch.object(runner.set_fit, "fit_set", side_effect=failure, return_value=self.fit()), \
+                 patch.object(runner.shutil, "rmtree", side_effect=denied), \
+                 self.assertRaisesRegex(type(failure or denied), "Original fit error" if failure else "Cannot clean up"):
+                coord.process(first_only=True)
+            result = read(coord.root/"progress.json")
+            self.assertEqual(result["state"], "FAILED")
+            self.assertEqual(result["sets"][0]["status"], "FAILED")
+            self.assertEqual(result["reason"], str(failure or denied))
+            self.assertFalse((coord.root/"set-000000").exists())
+
+    def test_cleanup_stays_in_scratch_and_respects_debug(self):
+        coord = runner.Coordinator(self.source, self.output)
+        link = coord.scratch/"set-000000"
+        link.symlink_to(self.source, target_is_directory=True)
+        for path in (coord.root, self.source, link/"builder"):
+            with self.assertRaisesRegex(ValueError, "Refusing cleanup"):
+                coord._cleanup(path)
+        self.assertTrue((self.source/"builder/wire.jsonl").exists())
+        debug = runner.Coordinator(self.source, self.output/"other", debug=True, tracks=1)
+        with patch.object(runner.set_replay, "replay", self.replay), \
+             patch.object(runner.set_fit, "fit_set", return_value=self.fit()):
+            debug.process(first_only=True)
+        self.assertTrue((debug.scratch/"set-000000/iteration-0/audit").is_file())
+
     def test_same_interval_replayed_stable_inheritance_and_cleanup(self):
         with patch.object(runner.set_replay,"replay",self.replay), \
              patch.object(runner.set_fit,"fit_set",side_effect=[
@@ -254,6 +322,8 @@ class SetTests(unittest.TestCase):
                                            iterations=2,search_cut=15.)
                 row, = coord.process(first_only=True)["sets"]
             self.assertEqual(row["status"],"NOT_CONVERGED")
+            self.assertNotIn("candidate_iteration", row)
+            self.assertEqual(self.calls[-1]["iteration"], 0)
             self.assertEqual(coord.latest[0],-1)
             self.assertEqual(self.calls[-1]["geometry"],read(self.geometry))
 
@@ -290,13 +360,15 @@ class SetTests(unittest.TestCase):
             if kw.get("final"):
                 result["accepted_digest"] = "changed"
             return result
-        with patch.object(runner.set_replay,"replay",inconsistent), \
-             patch.object(runner.set_fit,"fit_set",return_value=self.fit()):
-            coord = runner.Coordinator(self.source,self.output,tracks=1,search_cut=15.)
-            with self.assertRaisesRegex(ValueError,"selected iteration"):
-                coord.process(first_only=True)
-        self.assertEqual(coord.progress["state"],"FAILED")
-        self.assertFalse((coord.root/"set-000000").exists())
+        for outcome in ("stable", "rejected", "unobservable"):
+            with self.subTest(outcome=outcome), \
+                 patch.object(runner.set_replay, "replay", inconsistent), \
+                 patch.object(runner.set_fit, "fit_set", return_value=self.fit(outcome)):
+                coord = runner.Coordinator(self.source, self.output/outcome, tracks=1, search_cut=15.)
+                with self.assertRaisesRegex(ValueError, "selected iteration"):
+                    coord.process(first_only=True)
+                self.assertEqual(coord.progress["state"], "FAILED")
+                self.assertFalse((coord.root/"set-000000").exists())
 
     def test_partial_live_line_and_ordered_boundary(self):
         self.rows([1,1,1])
@@ -350,6 +422,14 @@ class SetTests(unittest.TestCase):
         self.assertEqual([s["cut"] for s in self.calls], [1200., 1200.])
         self.assertEqual(self.calls[-1]["geometry"], read(self.geometry))
         self.assertTrue(self.calls[-1]["final"])
+        self.assertNotIn("candidate_iteration", row)
+        self.assertEqual(run93_sets.verify(self.output, self.source, first_only=True)["stable"], 0)
+        receipt = coord.root/"set-000000/calibration.json"
+        data = read(receipt)
+        data["final"]["accepted_digest"] = "changed"
+        receipt.write_text(json.dumps(data))
+        with self.assertRaisesRegex(ValueError, "Rollback"):
+            run93_sets.verify(self.output, self.source, first_only=True)
 
     def test_cleanup_only_owned_verified_capture(self):
         with patch.object(runner.set_replay,"replay",self.replay), \
