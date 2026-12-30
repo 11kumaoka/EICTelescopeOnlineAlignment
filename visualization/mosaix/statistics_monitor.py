@@ -8,6 +8,8 @@ import re
 import stat
 import threading
 
+from .journal import JournalCheckpoint
+
 
 class _Series:
     def __init__(self):
@@ -50,9 +52,8 @@ class _Journal:
         self.reset()
 
     def reset(self):
-        self.stamp = None
+        self.checkpoint = None
         self.offset = 0
-        self.tail = b''
         self.runs = {}
         self.result = {}
 
@@ -61,15 +62,10 @@ class _Journal:
             info = os.fstat(stream.fileno())
             if not stat.S_ISREG(info.st_mode):
                 return {}
-            identity = info.st_dev, info.st_ino
             size = info.st_size
-            stamp = identity, size, info.st_mtime_ns, info.st_ctime_ns
-            if self.stamp == stamp:
+            if self.checkpoint and self.checkpoint.unchanged(info):
                 return self.result
-            # A replaced file, truncation or rewrite invalidates the cursor.
-            # Check the previous boundary even after truncate-and-regrow.
-            if self.stamp and (identity != self.stamp[0] or size <= self.stamp[1] or
-                    os.pread(stream.fileno(), len(self.tail), self.offset-len(self.tail)) != self.tail):
+            if self.checkpoint and self.checkpoint.restarted(stream, info):
                 self.reset()
             try:
                 stream.seek(self.offset)
@@ -83,10 +79,8 @@ class _Journal:
                         self.runs[key] = _Series()
                     self.runs[key].append(self.offset, row)
                     self.offset += len(line)
-                n = min(4096, self.offset)
-                self.tail = os.pread(stream.fileno(), n, self.offset-n)
                 self.result = {key: run.samples(stream) for key, run in self.runs.items()}
-                self.stamp = stamp
+                self.checkpoint = JournalCheckpoint(stream, info, self.offset)
                 return self.result
             except (OSError, ValueError, KeyError, TypeError):
                 self.reset()

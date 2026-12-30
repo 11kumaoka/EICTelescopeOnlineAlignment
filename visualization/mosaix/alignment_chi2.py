@@ -3,31 +3,33 @@ from functools import lru_cache
 import hashlib
 import json
 import math
+import os
 from threading import Lock
+
+from .journal import JournalCheckpoint
 
 
 class TrackAudit:
     def __init__(self):
         self.lock = Lock()
-        self.identity = None
+        self.checkpoint = None
         self.offset = 0
         self.pending = {}
         self.totals = {}
 
     def update(self, path):
-        info = path.stat()
-        identity = info.st_dev, info.st_ino
-        if self.identity != identity or info.st_size < self.offset:
-            self.identity = identity
-            self.offset = 0
-            self.pending.clear()
-            self.totals.clear()
-        if info.st_size == self.offset:
-            return
         with path.open('rb') as stream:
+            info = os.fstat(stream.fileno())
+            if self.checkpoint is None or self.checkpoint.restarted(stream, info):
+                self.offset = 0
+                self.pending.clear()
+                self.totals.clear()
+            elif info.st_size == self.offset:
+                return
+            self.checkpoint = None
             stream.seek(self.offset)
-            while stream.tell() < info.st_size:
-                line = stream.readline()
+            while self.offset < info.st_size:
+                line = stream.readline(info.st_size - self.offset)
                 if not line.endswith(b'\n'):
                     break  # The tracking worker is still writing this event.
                 event = json.loads(line)
@@ -38,6 +40,7 @@ class TrackAudit:
                         value = None
                     self.pending[key] = value
                 self.offset = stream.tell()
+            self.checkpoint = JournalCheckpoint(stream, info, self.offset)
 
     def match(self, root, batches):
         with self.lock:

@@ -12,6 +12,7 @@ import threading
 from geometry.mosaix import Geometry, LAYERS, TILES, decode, load_config
 from .fit_monitor import read, require
 from .geometry_monitor import layer_pose
+from .journal import JournalCheckpoint
 from .tracking_monitor import no_track_stage, residual_um, saved_seeds, seed_source
 
 LIMIT = 200
@@ -26,7 +27,7 @@ _LOCK = threading.Lock()
 @lru_cache(maxsize=8)
 def _cursor(path, device, inode):
     # One append-only cursor per journal. Never keep a file descriptor open.
-    return dict(offset=0, rows={})
+    return dict(rows={}, checkpoint=None)
 
 
 def examples(path):
@@ -37,13 +38,16 @@ def examples(path):
     with _LOCK, path.open('rb', buffering=1024 * 1024) as stream:
         stat = os.fstat(stream.fileno())
         state = _cursor(path, stat.st_dev, stat.st_ino)
-        if stat.st_size < state['offset'] or (stat.st_size == state['offset'] and
-                                              state.get('modified') != stat.st_mtime_ns):
-            state.update(offset=0, rows={})
-        state['modified'] = stat.st_mtime_ns
-        stream.seek(state['offset'])
-        while len(state['rows']) < len(EXAMPLES) and state['offset'] < stat.st_size:
-            line = stream.readline()
+        checkpoint = state['checkpoint']
+        if checkpoint and checkpoint.unchanged(stat):
+            return state['rows'].copy()
+        if checkpoint is None or checkpoint.restarted(stream, stat):
+            offset, rows = 0, {}
+        else:
+            offset, rows = checkpoint.offset, state['rows'].copy()
+        stream.seek(offset)
+        while len(rows) < len(EXAMPLES) and offset < stat.st_size:
+            line = stream.readline(stat.st_size - offset)
             if not line.endswith(b'\n'):
                 break  # A live writer may still be flushing this entry.
             pos = locate(line, b'"tfID"')
@@ -51,9 +55,10 @@ def examples(path):
                 row = json.loads(line)
                 key = row['tfID'], row['eventID']
                 if key in EXAMPLES:
-                    state['rows'][key] = row
-            state['offset'] += len(line)
-        return state['rows'].copy()
+                    rows[key] = row
+            offset += len(line)
+        state.update(rows=rows, checkpoint=JournalCheckpoint(stream, stat, offset))
+        return rows.copy()
 
 
 def recent(path):

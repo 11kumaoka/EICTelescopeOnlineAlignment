@@ -10,6 +10,7 @@ import threading
 
 from geometry.mosaix import LAYERS
 from .fit_monitor import require
+from .journal import JournalCheckpoint
 
 
 # Outer bins include the tails. Keep the chi2 cut visible at 15 in the nominal run.
@@ -132,7 +133,7 @@ class _JournalPair:
 
     def reset(self):
         self.offsets = [0, 0]
-        self.modified = [None, None]
+        self.checkpoints = [None, None]
         self.waiting = [{}, {}]
         self.versions = {}
 
@@ -157,10 +158,10 @@ class _JournalPair:
     def update(self, streams, seeds, byte_budget):
         with self.lock:
             stats = [os.fstat(stream.fileno()) for stream in streams]
-            if any(stat.st_size < pos or (stat.st_size == pos and stamp != stat.st_mtime_ns)
-                   for stat, pos, stamp in zip(stats, self.offsets, self.modified)):
+            # A restart on either side invalidates the entire joined history.
+            if any(check and check.restarted(stream, info)
+                   for check, stream, info in zip(self.checkpoints, streams, stats)):
                 self.reset()
-            self.modified = [s.st_mtime_ns for s in stats]
             for stream, offset in zip(streams, self.offsets):
                 stream.seek(offset)
             try:
@@ -182,6 +183,8 @@ class _JournalPair:
                         self.consume(i, json.loads(line), seeds)
                         self.offsets[i] += len(line)
                         consumed += len(line)
+                self.checkpoints = [JournalCheckpoint(stream, info, pos)
+                                    for stream, info, pos in zip(streams, stats, self.offsets)]
             except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError):
                 self.reset()
                 raise

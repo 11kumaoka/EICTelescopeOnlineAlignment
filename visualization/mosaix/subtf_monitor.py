@@ -6,6 +6,7 @@ import stat
 import threading
 
 from mosaixReplayer.subtf_windows import FORMAT, interval
+from .journal import JournalCheckpoint
 
 
 class WindowMonitor:
@@ -13,10 +14,10 @@ class WindowMonitor:
         self.path = path
         self.limit = history
         self.lock = threading.Lock()
-        self.reset(None)
+        self.reset()
 
-    def reset(self, identity):
-        self.identity = identity
+    def reset(self):
+        self.checkpoint = None
         self.offset = self.total = 0
         self.run = None
         self.recent = deque(maxlen=self.limit)
@@ -61,24 +62,25 @@ class WindowMonitor:
             try:
                 fd = os.open(self.path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             except FileNotFoundError:
-                self.reset(None)
+                self.reset()
                 return None
             with os.fdopen(fd, 'rb') as stream:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError('Not a regular window log')
-                identity = (info.st_dev, info.st_ino)
-                if self.identity != identity or info.st_size < self.offset:
-                    self.reset(identity)
+                if self.checkpoint is None or self.checkpoint.restarted(stream, info):
+                    self.reset()
+                self.checkpoint = None
                 stream.seek(self.offset)
                 while self.offset < info.st_size:
-                    line = stream.readline(65537)
+                    line = stream.readline(min(65537, info.st_size - self.offset))
                     if len(line) > 65536:
                         raise ValueError('Oversized window record')
                     if not line.endswith(b'\n'):
                         break
                     self.add(json.loads(line))
                     self.offset += len(line)
+                self.checkpoint = JournalCheckpoint(stream, info, self.offset)
             if not self.run:
                 return None
             return dict(**self.run, timeframes=self.total, history=list(self.recent),
