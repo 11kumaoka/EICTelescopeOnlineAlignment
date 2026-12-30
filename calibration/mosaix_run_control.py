@@ -201,13 +201,17 @@ def _validate(c):
         # Small samples can still be fitted. Independent validation retains
         # its own minimum number of distinct full-layer parent TFs.
     monitoring = c["monitoring"]
-    if isinstance(monitoring, dict) and "builder_acquisition" in monitoring:
-        _fields(monitoring, "reference_layer snapshots builder_acquisition")
-        if type(monitoring["builder_acquisition"]) is not bool:
-            raise ValueError("Expected boolean builder_acquisition")
-    else:
-        _fields(monitoring, "reference_layer snapshots")
-    ref = c["monitoring"]["reference_layer"]
+    optional = ("builder_acquisition", "snapshot_interval_seconds", "snapshot_timing")
+    _fields(monitoring, "reference_layer snapshots" +
+            "".join(" " + key for key in optional if isinstance(monitoring, dict) and key in monitoring))
+    for key in ("builder_acquisition", "snapshot_timing"):
+        if key in monitoring and type(monitoring[key]) is not bool:
+            raise ValueError(f"Expected boolean {key}")
+    if "snapshot_interval_seconds" in monitoring:
+        interval = monitoring["snapshot_interval_seconds"]
+        if type(interval) not in (int, float) or not 0.001 <= interval <= 86400:
+            raise ValueError("snapshot_interval_seconds must be in [0.001, 86400]")
+    ref = monitoring["reference_layer"]
     _integer(ref, 0, 5)
     if ref not in layers:
         raise ValueError("Inactive monitoring reference")
@@ -266,6 +270,10 @@ def _parameters(c, run):
     # publishes the discarded acquisition origins before sending each TF.
     if c["monitoring"].get("builder_acquisition"):
         selection["MosaixMonitoring:acquisitionLog"] = str(run / "builder/acquisition.jsonl")
+    if "snapshot_interval_seconds" in c["monitoring"]:
+        selection["MosaixMonitoring:snapshotIntervalSeconds"] = c["monitoring"]["snapshot_interval_seconds"]
+    if "snapshot_timing" in c["monitoring"]:
+        selection["MosaixMonitoring:snapshotTiming"] = int(c["monitoring"]["snapshot_timing"])
     return {
         **selection,
         "plugins_to_ignore": "default",

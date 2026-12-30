@@ -12,6 +12,7 @@ import re
 import sys
 
 from . import server
+from .event_monitor import split_events
 
 
 def collect(run):
@@ -48,7 +49,10 @@ def collect(run):
 READER = """
 window.mosaixArchive = true;
 (() => {
-  const data = JSON.parse(document.getElementById('archive-data').textContent);
+  const encoded = document.getElementById('archive-data');
+  const data = JSON.parse(encoded.textContent);
+  encoded.textContent = '';
+  encoded.remove();
   window.fetch = async (path, options = {}) => {
     if ((options.method || 'GET') !== 'GET') return new Response(null, {status: 405});
     if (!Object.prototype.hasOwnProperty.call(data, path)) return new Response(null, {status: 503});
@@ -62,12 +66,28 @@ window.mosaixArchive = true;
 """
 
 
+def pack_events(payload):
+    # Keep all event records in the standalone file. Decode older CKF details
+    # individually on selection instead of parsing both complete lists up front.
+    if not payload.get("/events.json"):
+        return
+    live = json.loads(payload["/events.json"])
+    if not isinstance(live, dict) or not isinstance(live.get("events"), list):
+        return
+    summary, details = split_events(live, live.pop("final", None), "0" * 24)
+    payload["/events.json"] = json.dumps(summary, separators=(",", ":")).encode()
+    for key, event in details.items():
+        payload["/events.json?detail=" + key] = json.dumps(
+            dict(detail=key, event=event), separators=(",", ":")).encode()
+
+
 def page(run):
     run = run.resolve()
     state = server.terminal_state(run)
     if not state:
         raise ValueError("Only closed runs can be archived")
     meta, payload = collect(run)
+    pack_events(payload)
     bundle = server.BUNDLE.read_bytes()
     if hashlib.sha256(bundle).hexdigest() != server.SHA256:
         raise ValueError("Install the pinned JSROOT bundle with visualization/mosaix/prepare.sh")

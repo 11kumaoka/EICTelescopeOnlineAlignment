@@ -41,9 +41,35 @@ async function verify(page, meta, screenshot = '') {
   assert.deepEqual(status.slice(0, 6), [meta.run_id, Object.keys(meta.run_numbers).join(', '),
     '#' + meta.snapshot_id, meta.timeframes.toLocaleString('en-US'), total.toLocaleString('en-US'),
     'Layer ' + meta.reference_layer]);
-  const counts = await page.locator('#active article').evaluateAll(cards =>
-    Object.fromEntries(cards.filter(c => c.querySelector('.count') && !c.classList.contains('inactive')).map(c => [c.dataset.hist,
-      Number(c.querySelector('.count').textContent.split(' ')[0].replaceAll(',', ''))])));
+  const counts = {};
+  const ready = () => page.waitForSelector('#refresh:enabled', {state:'attached'});
+  async function visit(view) {
+    await page.click('[data-tab=' + view + ']');
+    await ready();
+    assert.equal(await page.getAttribute('#active','data-view'), view);
+  }
+  async function record() {
+    await ready();
+    Object.assign(counts, await page.locator('#active article').evaluateAll(cards =>
+      Object.fromEntries(cards.filter(c => c.querySelector('.count') && !c.classList.contains('inactive')).map(c =>
+        [c.dataset.hist, Number(c.querySelector('.count').textContent.split(' ')[0].replaceAll(',', ''))]))));
+  }
+  await visit('hits');
+  await record();
+  await visit('correlations');
+  for (const pairs of (await page.isVisible('#pairs')) ? ['reference','adjacent'] : ['reference']) {
+    if (await page.isVisible('#pairs')) await page.selectOption('#pairs', pairs);
+    await ready();
+    for (const radius of (await page.isVisible('#radius')) ? ['overlap','0','1','2'] : ['overlap']) {
+      if (await page.isVisible('#radius')) await page.selectOption('#radius', radius);
+      await record();
+      assert.equal(await page.locator('#active article').count(), 10);
+    }
+  }
+  if (await page.isVisible('#radius')) await page.selectOption('#radius','0');
+  await ready();
+  await visit('quality');
+  await record();
   const {pixel_mask_counts, timeframes, layer_quality, raw_hits_per_tf, ...entries} = meta.entries;
   assert.equal(await page.locator('#active [data-hist=layer_quality]').count(), 0);
   assert.equal(await page.locator('#active [data-hist=raw_hits_per_tf]').count(), 0);
@@ -80,7 +106,7 @@ async function verify(page, meta, screenshot = '') {
   const windows = Object.keys(counts).some(k => k.startsWith('delta_time_'));
   assert.equal(Object.keys(counts).length, quality + 16 + (windows ? 35 : 0) + (adjacent ? (windows ? 40 : 10) : 0));
   for (const [view, size] of [['correlations', 10], ['hits', 6], ['quality', quality + Number(pixel_mask_counts !== undefined)]]) {
-    await page.click('[data-tab=' + view + ']');
+    await visit(view);
     assert.equal(await page.isVisible('#refresh'), view !== 'quality');
     assert.equal(await page.isVisible('#radius'), windows && view === 'correlations');
     assert.equal(await page.isVisible('#pairs'), adjacent && view === 'correlations');
@@ -106,7 +132,7 @@ async function verify(page, meta, screenshot = '') {
       await page.screenshot({path: path.join(output, screenshot + '-' + view + '.png')});
     }
   }
-  await page.click('[data-tab=correlations]');
+  await visit('correlations');
   console.log('Verified JSROOT plots and entries, reference', meta.reference_layer,
     'snapshot', meta.snapshot_id, 'TF', meta.timeframes, 'hits', total);
 }
@@ -126,7 +152,7 @@ async function checkExisting(browser) {
   await withServer(browser, directory, async (page, url) => {
     await page.waitForSelector('#notice:not(.error):visible');
     await page.click('#toggle');
-    assert.equal(await page.inputValue('#interval'), '2');
+    assert.equal(await page.inputValue('#interval'), 'auto');
     for (const resource of ['README.md', 'server.py', '%2e%2e%2fREADME.md', 'snapshot_999999.root',
       'snapshot_000001.root.tmp', 'latest.json.tmp', 'snapshots/']) {
       assert([403, 404].includes((await page.request.get(url + resource)).status()));
@@ -170,7 +196,8 @@ async function checkExisting(browser) {
     }, {times: 1});
     await page.click('#refresh');
     await page.waitForSelector('#notice', {state: 'hidden'});
-    assert(await active.evaluate(n => n.isConnected));
+    await page.waitForSelector('#refresh:enabled');
+    assert.equal(await page.getAttribute('#active', 'data-snapshot'), String(meta.snapshot_id));
     console.log('Waiting, restricted paths, no-store, bad ROOT, retention retry and last-good view passed');
   });
 }
@@ -204,20 +231,23 @@ async function checkLive(browser) {
       // While paused, each manual update must preserve every other sheet.
       for (const view of ['correlations', 'hits', 'tracks']) {
         await page.click('[data-tab=' + view + ']');
-        const others = await page.locator('#active .sheet:not(.' + view + ')').elementHandles();
+        await page.waitForSelector('#refresh:enabled');
+        assert.equal(await page.getAttribute('#active','data-snapshot'), String(first.snapshot_id));
         await page.click('#refresh');
         await page.waitForSelector('#refresh:enabled');
         assert(await page.isHidden('#notice'), await page.textContent('#notice'));
-        for (const other of others) assert(await other.evaluate(node => node.isConnected));
+        assert.equal(await page.locator('#active .sheet:not(.' + view + ')').count(),0);
         assert.equal(await page.locator('#active .' + view).first().getAttribute('data-snapshot'), String(second.snapshot_id));
         assert.equal(await page.locator('#summary dd').nth(2).textContent(), '#' + second.snapshot_id);
       }
       for (const view of ['alignment', 'statistics', 'quality']) {
         await page.click('[data-tab=' + view + ']');
+        await page.waitForSelector('#refresh:enabled', {state:'attached'});
         assert(await page.isHidden('#refresh'));
       }
       assert.equal(await page.locator('#summary dd').nth(2).textContent(), '#' + first.snapshot_id);
       await page.click('[data-tab=correlations]');
+      await page.waitForSelector('#refresh:enabled');
       assert.equal(await page.textContent('#mode'), 'Paused');
       // Delay and fail the first fetch of the final file. No second poll
       // should begin while the first download is still pending.

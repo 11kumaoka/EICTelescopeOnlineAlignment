@@ -28,8 +28,7 @@ struct MonitoringState {
     if (!totals.tracks) return;
     auto node = pending.extract(std::make_pair(run, id));
     const auto count = node.empty() ? 0 : node.mapped().tracks;
-    if (!totals.timeframeTracks.runs[run].emplace(id, count).second)
-      throw std::runtime_error("Duplicate MOSAIX parent in track monitoring");
+    totals.timeframeTracks.add(run, id, count);
   }
 
   void checkMask(unsigned mask) {

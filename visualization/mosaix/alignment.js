@@ -13,6 +13,7 @@ function alignmentMoments(row) {
 
 const layerColors = ['#007976', '#6551bc', '#c15a14', '#2872c1', '#b33573', '#617c16'];
 
+let alignmentSelection = {};
 function alignmentView(meta, enabled) {
   const sheet = element('section', undefined, 'sheet alignment');
   const summary = meta.track_summary ?? {};
@@ -42,8 +43,10 @@ function alignmentView(meta, enabled) {
   const run = select('Run', 'run');
   const version = select('Inspect', 'version');
   const filter = select('Layers', 'layer');
-  const previous = $('#active .alignment');
-  const saved = name => previous?.querySelector('select[name=' + name + ']')?.value;
+  const saved = name => alignmentSelection[name];
+  controls.onchange = () => {
+    alignmentSelection = {run:run.value, version:version.value, layer:filter.value};
+  };
   for (const id of runs) run.add(new Option(id, id));
   if (runs.includes(saved('run'))) run.value = saved('run');
   filter.add(new Option('All active', 'all'));
@@ -132,6 +135,7 @@ function alignmentView(meta, enabled) {
       }));
       charts.append(versionChart(title, lines, versions.at(-1), v => {
         version.value = String(v);
+        controls.onchange();
         inspect();
       }, {counts}));
     }
@@ -254,9 +258,11 @@ function versionChart(title, lines, last, inspect, {counts, batchSize, batchEnds
 }
 
 // Separate transport failures from unavailable or invalid monitoring data.
-async function monitorRead(url, binary = false, timeout = 15000) {
+async function monitorRead(url, binary = false, timeout = 15000, etag) {
   try {
-    const response = await fetch(url, {cache:'no-store', signal:AbortSignal.timeout(timeout)});
+    const response = await fetch(url, {cache:'no-store', signal:AbortSignal.timeout(timeout),
+      headers:etag ? {'If-None-Match':etag} : {}});
+    if (etag && response.status === 304) return {unchanged:true};
     if (!response.ok) {
       const error = new Error(url + ' (HTTP ' + response.status + ')');
       error.status = response.status;
@@ -293,25 +299,28 @@ function monitorStatus(label, view) {
 }
 
 // Worker results and applied geometry can each change after the last ROOT snapshot.
-function pollAlignment(url, panel, label, render, view = 'alignment', loadOnPause = false) {
-  let last, timer, updating = false;
+function pollAlignment(url, panel, label, render, view = 'alignment') {
+  let last, timer, etag, updating = false, continuing = false;
   const shared = url === '/set_alignment.json' && setMode;
+  if (shared && !window.mosaixArchive) url += '?compact=1';
   const status = monitorStatus(label, shared ? 'sets' : view);
-  const visible = () => plots.dataset.view === view || (shared && ['tracks', 'statistics'].includes(plots.dataset.view));
+  const visible = () => !document.hidden && (plots.dataset.view === view ||
+    (shared && ['tracks', 'statistics'].includes(plots.dataset.view)));
   function schedule() {
     clearTimeout(timer);
-    if (paused || window.mosaixArchive || updating) return;
-    // Keep one usable result even for tabs the operator has not opened yet.
-    timer = setTimeout(poll, visible() ? Number($('#interval').value) * 1000 : 30000);
+    if (paused || window.mosaixArchive || updating || !visible()) return;
+    timer = setTimeout(poll, continuing ? 400 : seconds() * 1000);
   }
   async function poll() {
     clearTimeout(timer);
-    if (updating || (window.mosaixArchive && last !== undefined)) return;
-    if (paused && !(loadOnPause && last === undefined)) return;
+    if (updating || !visible() || ((window.mosaixArchive || paused) && last !== undefined)) return;
     updating = true;
+    const frozen = paused;
+    continuing = false;
     try {
-      const {body:raw} = await monitorRead(url);
-      if (raw !== last) {
+      const {body:raw, headers, unchanged} = await monitorRead(url, false, 15000, etag);
+      if (!visible() || (!frozen && paused && last !== undefined)) return;
+      if (!unchanged && raw !== last) {
         const data = JSON.parse(raw);
         if (view === 'alignment' && (typeof data?.enabled !== 'boolean' || !Array.isArray(data.runs)) ||
             view === 'statistics' && !Array.isArray(data) ||
@@ -319,12 +328,13 @@ function pollAlignment(url, panel, label, render, view = 'alignment', loadOnPaus
         try {
           render(data);
         } catch (error) {
-          // Some renderers update selectors before drawing the chart.
           if (last !== undefined) render(JSON.parse(last));
           throw error;
         }
         last = raw;
+        continuing = view === 'tracks' && !!data?.continuation;
       }
+      if (!unchanged && !window.mosaixArchive) etag = headers?.get?.('ETag');
       status();
     } catch (error) {
       if (last === undefined) panel.replaceChildren();
@@ -334,9 +344,6 @@ function pollAlignment(url, panel, label, render, view = 'alignment', loadOnPaus
       schedule();
     }
   }
-  const select = () => visible() ? poll() : schedule();
-  for (const button of document.querySelectorAll('[data-tab], #toggle'))
-    button.addEventListener('click', select);
-  $('#interval').addEventListener('change', select);
-  if (!window.mosaixArchive) poll();
+  document.addEventListener('mosaix-view', () => visible() ? poll() : schedule());
+  if (visible()) poll();
 }

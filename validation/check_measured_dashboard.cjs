@@ -9,7 +9,11 @@ async function capture(page, directory, url, live) {
   page.on('pageerror', e => errors.push(e.message));
   await page.goto(url);
   await page.selectOption('#interval', '1');
-  const tab = name => page.click('[data-tab=' + name + ']');
+  const ready = () => page.waitForSelector('#refresh:enabled', {state:'attached'});
+  const tab = async name => {
+    await page.click('[data-tab=' + name + ']');
+    await ready();
+  };
   const output = path.join(directory, live ? 'browser' : 'final-browser');
   fs.mkdirSync(output);
   let previous = 0;
@@ -25,7 +29,9 @@ async function capture(page, directory, url, live) {
     previous = id;
     assert.equal(status[5], 'Layer 0');
     assert.equal(status[7], 'L3, L5');
-    assert.equal(await page.locator('#active .inactive').count(), 20);
+    assert.equal(await page.getAttribute('#active','data-view'), 'hits');
+    assert.equal(await page.locator('#active .inactive').count(), 2);
+    assert.equal(await page.locator('#active .correlations').count(), 0);
     assert(await page.isHidden('#notice'));
     if (minimum < 1000) {
       assert(count < 1000 && !fs.existsSync(path.join(directory, 'receiver/eos.json')));
@@ -50,8 +56,15 @@ async function capture(page, directory, url, live) {
   const meta = JSON.parse(fs.readFileSync(path.join(directory, 'snapshots/latest.json')));
   await tab('correlations');
   assert.equal(await page.inputValue('#radius'), '0');
+  if (await page.isVisible('#pairs')) {
+    await page.selectOption('#pairs', 'reference');
+    await ready();
+  }
   for (const radius of ['2', '1', '0']) {
     await page.selectOption('#radius', radius);
+    await ready();
+    assert.equal(await page.locator('#active .correlations').count(), 1);
+    assert.equal(await page.locator('#active .inactive').count(), 4);
     const sheet = page.locator('#active .correlations:visible');
     assert.equal(await sheet.getAttribute('data-radius'), radius);
     for (const card of await sheet.locator('article:not(.inactive)').all()) {
@@ -62,6 +75,7 @@ async function capture(page, directory, url, live) {
     await screenshot('radius-' + radius);
   }
   await tab('quality');
+  assert.equal(await page.locator('#active .windows .inactive').count(), 2);
   assert.equal(await page.locator('#active .windows .plot:has(svg path)').count(), 3);
   await screenshot('windows');
   const expected = [6340, 745, 7480, null, 2065, null];

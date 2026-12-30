@@ -72,7 +72,7 @@ validation in EICrecon. For an existing export, see the
 [Timeslice input guide](mosaixReplayer/docs/eicrecon-parent.md).
 The [beamtest monitoring guide](docs/MOSAIX_HIT_MONITORING.md#beamtest-quick-start)
 covers four-plane measured MXTF replay, six-plane simulated ACTS tracking,
-ROOT snapshots and all five tabs of the local dashboard.
+ROOT snapshots and all seven tabs of the local dashboard.
 
 ## KEK Simulation Timeframe
 

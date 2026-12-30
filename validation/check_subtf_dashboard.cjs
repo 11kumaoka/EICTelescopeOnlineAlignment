@@ -24,7 +24,9 @@ async function main() {
         const [line] = await Promise.race([once(server.stdout,'data'),once(server,'exit').then(()=>{throw Error('Server exit');})]);
         await page.goto(line.toString().trim());
         await page.click('[data-tab=quality]');
+        await page.waitForSelector('#refresh:enabled',{state:'attached'});
         await page.waitForSelector('#subtf article');
+        assert.equal(await page.getAttribute('#active','data-view'),'quality');
         const meta = JSON.parse(fs.readFileSync(path.join(root,run,'snapshots/latest.json')));
         assert.equal(await page.locator('#active .quality article').count(),1 +
           Number('raw_hits_per_tf_l0' in meta.entries) + Number('pixel_mask_counts' in meta.entries));
@@ -46,7 +48,10 @@ async function main() {
           assert.equal(await page.locator('#subtf g[data-layer="0"]').count(),0);
         }
         await page.click('[data-tab=hits]');
+        await page.waitForSelector('#refresh:enabled',{state:'attached'});
         assert.ok(await page.isHidden('#subtf'));
+        assert.equal(await page.locator('#active .quality, #active .windows').count(),0);
+        assert.equal(await page.locator('#active .hits article').count(),6);
         assert.deepEqual(errors,[]);
         console.log(name,labels.join(', '));
       } catch(e) {

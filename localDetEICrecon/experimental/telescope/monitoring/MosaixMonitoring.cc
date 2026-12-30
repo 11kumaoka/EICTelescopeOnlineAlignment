@@ -437,7 +437,9 @@ private:
   mosaix::monitoring::Snapshot capture(std::uint64_t previous) {
     mosaix::monitoring::Snapshot copy;
     TDirectory::TContext context(nullptr);
+    const auto waiting = std::chrono::steady_clock::now();
     std::lock_guard lock(data->mutex);
+    const auto locked = std::chrono::steady_clock::now();
     const auto& totals = data->totals;
     if (!finished && displayMask.update(cfg.snapshots.directory, totals.timeframes)) {
       for (auto& map : maps) map->Reset();
@@ -470,6 +472,8 @@ private:
       clone->SetDirectory(nullptr);
       copy.histograms.push_back(std::move(clone));
     });
+    copy.lockWait = locked - waiting;
+    copy.lockHeld = std::chrono::steady_clock::now() - locked;
     return copy;
   }
 
@@ -707,6 +711,8 @@ extern "C" void InitPlugin(JApplication* app) {
   app->SetDefaultParameter("MosaixMonitoring:yMin", cfg.yMin, "Lower transverse Y bound in mm");
   app->SetDefaultParameter("MosaixMonitoring:yMax", cfg.yMax, "Upper transverse Y bound in mm");
   app->SetDefaultParameter("MosaixMonitoring:snapshotEnabled", cfg.snapshots.enabled, "Publish ROOT snapshots");
+  app->SetDefaultParameter("MosaixMonitoring:snapshotTiming", cfg.snapshots.timing,
+                           "Log event-lock wait, hold and snapshot publication times");
   app->SetDefaultParameter("MosaixMonitoring:snapshotIntervalSeconds", cfg.snapshots.intervalSeconds,
                            "Delay between snapshot writes in seconds");
   app->SetDefaultParameter("MosaixMonitoring:snapshotDirectory", cfg.snapshots.directory,

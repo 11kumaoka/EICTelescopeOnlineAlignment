@@ -18,6 +18,7 @@
 #include <limits>
 #include <mutex>
 #include <string_view>
+#include <syncstream>
 #include <sstream>
 #include <stdexcept>
 
@@ -25,29 +26,26 @@ namespace mosaix::monitoring {
 
 // Build ROOT objects outside the event lock. Sparse IDs are graph coordinates,
 // never empty bins. Reset the rolling sum at every run boundary.
-void TimeframeTracks::write() const {
-  std::uint64_t peak = 0;
-  for (const auto& [run, counts] : runs)
-    for (const auto& [id, n] : counts) peak = std::max(peak, n);
+void TimeframeTracks::write(Cache& cache) const {
   if (peak >= std::numeric_limits<int>::max() - 2)
     throw std::overflow_error("Too many tracks per MOSAIX timeframe");
   TH1D multiplicity("track_multiplicity", "Track Multiplicity;Tracks per parent timeframe;Timeframes",
                     static_cast<int>(peak + 1), -0.5, peak + 0.5);
   multiplicity.SetDirectory(nullptr);
-  for (const auto& [run, counts] : runs) {
+  for (const auto& [run, blocks] : runs) {
+    auto& series = cache[run];
+    series.update(*this, run);
+    if (series.ids.size() > std::numeric_limits<int>::max())
+      throw std::overflow_error("Too many MOSAIX timeframes for TGraph");
+    // Keep full-resolution, independent ROOT objects in every publication.
+    // Fill once per TF to preserve TH1 entries and statistics exactly.
+    for (const double n : series.counts) multiplicity.Fill(n);
     const auto suffix = runs.size() == 1 ? std::string{} : "_run" + std::to_string(run);
-    TGraph tracks, mean;
+    const auto size = static_cast<int>(series.ids.size());
+    TGraph tracks(size, series.ids.data(), series.counts.data());
+    TGraph mean(size, series.ids.data(), series.means.data());
     tracks.SetName(("tracks_per_timeframe" + suffix).c_str());
     mean.SetName(("mean_tracks_per_timeframe" + suffix).c_str());
-    auto first = counts.begin();
-    std::uint64_t sum = 0;
-    for (const auto& [id, n] : counts) {
-      multiplicity.Fill(n);
-      sum += n;
-      if (tracks.GetN() >= window) sum -= (first++)->second;
-      tracks.AddPoint(id, n);
-      mean.AddPoint(id, static_cast<double>(sum) / std::min(window, tracks.GetN()));
-    }
     // ROOT creates the axis histogram when parsing titles with semicolons.
     tracks.SetTitle("Tracks per Timeframe;Parent Timeframe ID;Tracks");
     mean.SetTitle(("Mean Tracks per Timeframe;Parent Timeframe ID;Mean tracks (" +
@@ -74,14 +72,15 @@ struct TemporaryFiles {
   }
 };
 
-void writeRoot(const fs::path& path, const Snapshot& data, const std::string& metadata) {
+void writeRoot(const fs::path& path, const Snapshot& data, const std::string& metadata,
+               TimeframeTracks::Cache& cache) {
   TDirectory::TContext context(nullptr);
   TFile file(path.c_str(), "CREATE");
   if (file.IsZombie()) throw std::runtime_error("cannot create " + path.string());
   for (const auto& h : data.histograms) {
     if (h->Write() <= 0) throw std::runtime_error("cannot write " + std::string(h->GetName()));
   }
-  if (data.tracks) data.timeframeTracks.write();
+  if (data.tracks) data.timeframeTracks.write(cache);
   if (TObjString(metadata.c_str()).Write("snapshot_metadata") <= 0)
     throw std::runtime_error("cannot write snapshot metadata");
   file.Close();
@@ -90,7 +89,7 @@ void writeRoot(const fs::path& path, const Snapshot& data, const std::string& me
 }
 
 void publish(const fs::path& directory, const fs::path& target, const Snapshot& data,
-             const SnapshotConfig& cfg, unsigned reference, std::uint64_t id) {
+             const SnapshotConfig& cfg, unsigned reference, std::uint64_t id, TimeframeTracks::Cache& cache) {
   const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
       data.captured.time_since_epoch()).count();
   Json metadata{{"snapshot_id", id}, {"file", target.filename().string()},
@@ -116,7 +115,7 @@ void publish(const fs::path& directory, const fs::path& target, const Snapshot& 
   const std::string prefix = std::string(".snapshot-") + TUUID().AsString();
   TemporaryFiles temp{directory / (prefix + ".tmp"), directory / (prefix + ".json.tmp")};
   const auto encoded = metadata.dump();
-  writeRoot(temp.root, data, encoded);
+  writeRoot(temp.root, data, encoded, cache);
   std::ofstream index;
   index.exceptions(std::ios::failbit | std::ios::badbit);
   index.open(temp.index);
@@ -160,6 +159,7 @@ void run(std::stop_token stop, SnapshotConfig cfg, unsigned reference, Capture c
   std::uint64_t lastRevision = 0;
   std::uint64_t id = 0;
   fs::path current;
+  TimeframeTracks::Cache cache;
   std::deque<std::pair<Clock::time_point, fs::path>> retired;
   for (;;) {
     timer.wait_for(waitLock, stop, Seconds(cfg.intervalSeconds), [] { return false; });
@@ -173,8 +173,16 @@ void run(std::stop_token stop, SnapshotConfig cfg, unsigned reference, Capture c
         std::ostringstream name;
         name << "snapshot_" << std::setfill('0') << std::setw(6) << ++id << ".root";
         auto target = directory / name.str();
-        publish(directory, target, data, cfg, reference, id);
+        const auto start = Clock::now();
+        publish(directory, target, data, cfg, reference, id, cache);
         lastRevision = data.revision;
+        if (cfg.timing) {
+          using Millis = std::chrono::duration<double, std::milli>;
+          std::osyncstream(std::clog) << "MosaixSnapshotTiming id=" << id << " tf=" << data.timeframes
+              << " lock_wait_ms=" << Millis(data.lockWait).count()
+              << " lock_held_ms=" << Millis(data.lockHeld).count()
+              << " publish_ms=" << Millis(Clock::now() - start).count() << std::endl;
+        }
         if (!current.empty()) retired.emplace_back(Clock::now(), std::move(current));
         current = std::move(target);
       }

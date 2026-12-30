@@ -168,7 +168,7 @@ function showTrackDetails(panel, event, cutoff) {
     const clusters = [...event.otherClusters, ...event.tracks.flatMap(clusterRows)];
     const lookup = new Map(clusters.map(c=>[c.index,c.layer]));
     details.append(element('summary','CKF attempts ('+event.attempts.length+') · Local prediction residuals and σ in µm · Before ambiguity resolution'));
-    for (const a of event.attempts) {
+    function appendAttempt(a) {
       const item = element('div',undefined,'event-track-detail');
       item.append(element('b','Seed #'+a.seed+' · '+a.direction+(a.tileRetry?' · Tile retry':'')),element('span',eventReason(a.status)),
         element('span',a.measurements+' used · '+a.outliers+' outliers'));
@@ -196,6 +196,26 @@ function showTrackDetails(panel, event, cutoff) {
       details.append(item);
     }
     panel.append(details);
+    // A single busy event may have hundreds of CKF attempts. Leave long
+    // collapsed histories alone and build them in small batches when opened.
+    const batch = 20;
+    if (event.attempts.length <= batch) event.attempts.forEach(appendAttempt);
+    else {
+      let cursor = 0, scheduled = false;
+      function schedule() {
+        if (!details.open || scheduled || cursor >= event.attempts.length) return;
+        scheduled = true;
+        requestAnimationFrame(() => {
+          scheduled = false;
+          if (!details.isConnected || !details.open) return;
+          const end = Math.min(cursor + batch, event.attempts.length);
+          while (cursor < end) appendAttempt(event.attempts[cursor++]);
+          schedule();
+        });
+      }
+      details.ontoggle = schedule;
+      schedule();
+    }
   }
 }
 
@@ -217,6 +237,7 @@ function startEvents() {
       </div>
       <strong></strong>
     </div>
+    <div class="event-load" role="status" hidden></div>
     <div class="event-empty" role="status" hidden></div>
     <div class="event-report">
     <div class="event-key">
@@ -245,6 +266,8 @@ function startEvents() {
   const tracked = find('#event-track'), latest = find('#event-last');
   const acquisition = find('#event-acquisition'), final = find('#event-final');
   const key = e => [e.run,e.tf,e.event].join('/');
+  const trackCount = e => e.trackCount ?? e.tracks.length;
+  const loading = find('.event-load');
   const xz = find('#event-xz'), xy = find('#event-xy'), both = find('#event-both');
   const zoom = find('.event-zoom button'), ranges = [0,25,50,100,200,500];
   let feed, data, isFinal, mode = 'track', selected, axis = 0, range = 0;
@@ -258,18 +281,50 @@ function startEvents() {
     residualPlot(find('#event-dy'),e.tracks,0,limit);
     residualPlot(find('#event-dz'),e.tracks,1,limit);
   }
+  // The newest ten entries in both streams are complete. Only the selected
+  // historical event needs its large CKF diagnostic record in the browser.
+  let pending, detail;
+  async function loadDetail(row) {
+    if (pending === row) return;
+    pending = row;
+    try {
+      if (!/^[0-9a-f]{24}-[0-9]{1,4}$/.test(row.detail)) throw Error();
+      const {body} = await monitorRead('/events.json?detail='+row.detail);
+      if (data.events[pick.selectedIndex] !== row) return;
+      const result = JSON.parse(body), e = result?.event;
+      if (!e || result.detail !== row.detail || key(e) !== key(row) || e.version !== row.version ||
+          e.acquisitionEvent !== row.acquisitionEvent || e.tracks.length !== trackCount(row)) throw Error();
+      detail = result;
+      show(pick.selectedIndex);
+    } catch {
+      if (data.events[pick.selectedIndex] !== row) return;
+      detail = undefined;
+      loading.textContent = 'Event details unavailable · Select again to retry or resume updates.';
+      loading.hidden = false;
+    } finally {
+      if (pending === row) pending = undefined;
+    }
+  }
   function show(i) {
-    const e = data.events[i];
+    const row = data.events[i];
+    if (detail && detail.detail !== row?.detail) detail = undefined;
+    const e = detail?.event ?? row;
     pick.selectedIndex = i;
     pick.disabled = latest.disabled = !data.events.length;
     previous.disabled = !e || i === 0;
     next.disabled = !e || i === data.events.length - 1;
-    both.disabled = xy.disabled = xz.disabled = !e;
+    both.disabled = xy.disabled = xz.disabled = !e?.tracks;
+    loading.hidden = !e?.detail;
+    if (e?.detail) {
+      loading.textContent = e.tracks ? 'Loading CKF diagnostics…' : 'Loading event details…';
+      loadDetail(e);
+    }
     tracked.setAttribute('aria-pressed', mode === 'track');
     latest.setAttribute('aria-pressed', mode === 'latest');
     const empty = find('.event-empty');
     empty.hidden = Boolean(e);
-    find('.event-report').hidden = !e;
+    find('.event-report').hidden = !e?.tracks;
+    if (!e?.tracks) find('.event-details').replaceChildren();
     if (!e) {
       find('strong').textContent = '';
       const target = selected ? ' for TF '+selected.tf+' / Event '+selected.event : '';
@@ -284,6 +339,10 @@ function startEvents() {
       return;
     }
     selected = {isFinal, run:e.run, tf:e.tf, event:e.event, acquisitionEvent:e.acquisitionEvent};
+    if (!e.tracks) {
+      find('strong').textContent = '';
+      return;
+    }
     both.setAttribute('aria-pressed', axis === 0);
     xy.setAttribute('aria-pressed', axis === 1);
     xz.setAttribute('aria-pressed', axis === 2);
@@ -315,7 +374,7 @@ function startEvents() {
     showTrackDetails(find('.event-details'),e,data.cutoff);
   }
   function follow() {
-    const index = data.events.findLastIndex(e=>e.tracks.length);
+    const index = data.events.findLastIndex(trackCount);
     tracked.disabled = index < 0;
     if (mode !== 'manual') return show(mode === 'track' && index >= 0 ? index : data.events.length-1);
     // A new geometry can split a time cluster differently. Only use the
@@ -338,7 +397,10 @@ function startEvents() {
   latest.onclick = () => { mode = 'latest'; follow(); };
   xz.onclick = () => { axis = 2; show(pick.selectedIndex); };
   both.onclick = () => { axis = 0; show(pick.selectedIndex); };
-  zoom.onclick = () => { range = (range+1)%ranges.length; residuals(data.events[pick.selectedIndex]); };
+  zoom.onclick = () => {
+    range = (range+1)%ranges.length;
+    residuals(detail?.event ?? data.events[pick.selectedIndex]);
+  };
   xy.onclick = () => { axis = 1; show(pick.selectedIndex); };
   function switchSource(value) {
     if (isFinal === value) return;
@@ -363,9 +425,10 @@ function startEvents() {
     final.setAttribute('aria-pressed', isFinal);
     data = isFinal ? (ready ? result.final : {events:[]}) : result;
     pick.replaceChildren(...data.events.map(e =>
-      new Option((e.example ? '★ ' : '')+'TF '+e.tf+' / Event '+e.event+(e.tracks.length ? ' ●' : ''), key(e))));
+      new Option((e.example ? '★ ' : '')+'TF '+e.tf+' / Event '+e.event+(trackCount(e) ? ' ●' : ''), key(e))));
     follow();
     if (!card.isConnected) panel.replaceChildren(card);
   }
-  pollAlignment('/events.json', panel, 'Event display', render, 'events', true);
+  const url = window.mosaixArchive ? '/events.json' : '/events.json?recent=10';
+  pollAlignment(url, panel, 'Event display', render, 'events');
 }

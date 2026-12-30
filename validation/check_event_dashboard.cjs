@@ -22,7 +22,13 @@ async function check(run, screenshot) {
     await page.click('[data-tab=events]');
     await page.waitForSelector('#events svg');
     const data = await (await page.request.get(url+'events.json')).json();
+    const index = await (await page.request.get(url+'events.json?recent=10')).json();
     const current = data.events.findLast(e=>e.tracks.length);
+    const streams = data.final?.status === 'ready' ? [[data,index],[data.final,index.final]] : [[data,index]];
+    for (const [full,compact] of streams) {
+      assert.equal(compact.events.length,full.events.length);
+      assert.deepEqual(compact.events.slice(-10),full.events.slice(-10));
+    }
     const id = e => [e.run,e.tf,e.event].join('/');
     const choice = page.locator('#events select');
     if (data.final?.status === 'ready' && data.final.events.length) {
@@ -36,6 +42,7 @@ async function check(run, screenshot) {
         await page.click('#event-acquisition');
         assert.equal(await choice.inputValue(),id({...paired,event:paired.acquisitionEvent}));
         await page.click('#event-final');
+        await page.waitForSelector('.event-load', {state:'hidden'});
         assert.equal(await choice.inputValue(),id(paired));
         assert.equal(await page.locator('#event-y g line').count(),paired.tracks.length);
       }
@@ -68,13 +75,23 @@ async function check(run, screenshot) {
     await page.click('#event-next');
     await page.click('#event-track');
     assert.equal(await choice.inputValue(),id(current));
+    // Browse an old event while paused. Its CKF details come from the
+    // snapshot that populated the selector, not a fresh copy of the tail.
+    const old = index.events.find(e=>e.detail && !e.example);
+    if (old) {
+      await choice.selectOption(id(old));
+      await page.waitForSelector('.event-load', {state:'hidden'});
+      const original = data.events.find(e=>id(e)===id(old));
+      assert.equal(await page.locator('#event-y circle[fill="#006bff"]').count(),original.raw.length);
+      assert.equal(await page.locator('#events .event-details table').count(),original.tracks.length);
+    }
     // Replay a changed tail while the user is inspecting a previous event.
     await page.click('#event-last');
     await page.click('#event-back');
     const pinned = await choice.inputValue();
     const incoming = {...data.events.at(-1), tf:data.events.at(-1).tf+1};
     const updated = {...data, events:[...data.events.slice(1), incoming]};
-    await page.route('**/events.json', route => route.fulfill({json:updated}));
+    await page.route('**/events.json?recent=10', route => route.fulfill({json:updated}));
     await page.click('#toggle');
     await page.waitForFunction(value => document.querySelector('#events select').lastElementChild.value === value, id(incoming));
     assert.equal(await choice.inputValue(),pinned);

@@ -267,12 +267,27 @@ function startFits() {
     if (!measured.size) charts.append(element('div', 'N/A · No fitted parameters in this version.', 'track-note'));
   }
 
-  if (setMode) document.addEventListener('mosaix-set-run', ({detail: run}) => {
-    runKey = run ? JSON.stringify([run.run_id, run.run_number]) : undefined;
-    if (data) render();
-  });
-  pollAlignment('/fits.json', panel, 'Fit', next => {
+  let pending = false;
+  function showSelectedRun() {
+    if (pending && data && !document.hidden && plots.dataset.view === 'alignment') {
+      pending = false;
+      render();
+    }
+  }
+  if (setMode) {
+    document.addEventListener('mosaix-view', showSelectedRun);
+    document.addEventListener('mosaix-set-run', ({detail: run}) => {
+      const next = run ? JSON.stringify([run.run_id, run.run_number]) : undefined;
+      if (next !== runKey) {
+        runKey = next;
+        pending = true;
+        showSelectedRun();
+      }
+    });
+  }
+  pollAlignment(setMode && !window.mosaixArchive ? '/fits.json?selection=1' : '/fits.json', panel, 'Fit', next => {
     data = next;
+    pending = false;
     render();
   });
 }

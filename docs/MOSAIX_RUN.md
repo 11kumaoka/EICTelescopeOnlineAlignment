@@ -19,6 +19,29 @@ bash run.sh --config configs/run93.json
 | [configs/run93.json](../configs/run93.json) | 実測6層。ビーム順は P01・00・02・06・03・04。ファイル名が 05 の入力は P06 です。対応する Chip 名とマスクを指定しています。 |
 | [configs/run70.json](../configs/run70.json) | 実測5層の入力例。L0〜4 の取得、Tracking、Monitoring、ROOT 出力を行う構成です。 |
 
+## Monitoring の負荷と更新間隔
+
+通常は画面上部の `Per tab` のままで使えます。表示中のタブに必要なデータだけを読み、バックグラウンドに回ったページでは自動更新を止めます。タブの切り替え時には同じ Snapshot を利用します。手動の Refresh は従来どおり対象タブだけを更新します。Pause 中でも、未表示のタブを開くと独立した集計データを初回だけ取得することがあります。
+
+| 項目 | 設定名 | 既定の間隔 |
+|---|---|---|
+| Run の終了状態 | `status` | 1 秒 |
+| Hit maps / Correlations / Event display | `hits` / `correlations` / `events` | 3 秒 |
+| Data quality / Tracks / Alignment | `quality` / `tracks` / `alignment` | 5 秒 |
+| Statistics | `statistics` | 2 秒 |
+
+画面上部で秒数を選ぶと全タブ共通の間隔に切り替わります。タブ別の既定値は設定 JSON の最上位に `"refresh_seconds": {"hits": 3, "tracks": 5}` のように指定します。各値は 1〜3600 の整数です。起動時には次のように個別に上書きできます。
+
+```bash
+bash run.sh --config configs/run93.json --refresh hits=3 --refresh tracks=5 --snapshot-interval-seconds 2
+```
+
+ROOT Snapshot の書き出しは別周期です。`snapshot_interval_seconds` の既定値は 2 秒です。長くすると表示用ピクセルマスクの反映も遅くなります。計測する場合は設定 JSON の最上位で `"snapshot_timing": true` を指定します。ログの `MosaixSnapshotTiming` にロック待ち、保持、ファイル公開の所要時間がそれぞれ `lock_wait_ms`、`lock_held_ms`、`publish_ms` で出ます。
+
+- **Event display** では Acquisition と Final の各直近 10 件に詳細を含めます。それより古いイベントも従来の一覧から選べます。別の閲覧者が更新を続けて古い一覧の有効期限が切れた場合は、Resume で一覧を更新してください。保存版 HTML には一覧内の全件の詳細を収録します。
+- **Tracks** の長い TF 時系列は画面幅ごとの最小・最大を時刻順に表示します。拡大ボタンを押すと全点を確認できます。表示の集約は ROOT、Tracking、Alignment の入力には影響しません。
+- **Reset maps** の基準はブラウザ内で圧縮された ROOT のまま保持します。別の Layer や Window へ切り替えても同じ基準との差分を表示します。
+
 ## 別の Run を再生する
 
 同じ装置なら設定を再利用できます。以下は6層のファイル名が `00_run000123.mxcr` などの場合の例です。実際の配線と Geometry に合わせて変更してください。

@@ -122,5 +122,5 @@ function startTrackingDiagnostics() {
   version.onchange = ()=>{card.dataset.pinned = version.selectedIndex ? 'yes' : 'no'; draw();};
   layer.onchange = kind.onchange = draw;
   if (!setMode) residual.onchange = draw;
-  pollAlignment('/tracking.json',panel,'Tracking diagnostics',update,'tracks',true);
+  pollAlignment(window.mosaixArchive ? '/tracking.json' : '/tracking.json?incremental=1',panel,'Tracking diagnostics',update,'tracks',true);
 }

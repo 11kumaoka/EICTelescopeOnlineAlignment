@@ -193,11 +193,12 @@ def capture(folder, run, config, *, builder_args, replay_args, worker_args):
                 control.wait(timeout=240)
 
 
-def monitor(folder,run):
+def monitor(folder, run, intervals=None):
+    options = [arg for view, seconds in (intervals or {}).items() for arg in ("--refresh", f"{view}={seconds}")]
     with (folder/"web.log").open("xb") as log:
         server = sp.Popen(PYTHON+["visualization/mosaix/server.py","--snapshots",str(run/"snapshots"),
             "--alignment-run",str(run),"--window-log",str(run/"builder/subtf-windows.jsonl"),
-            "--port","0"],stdout=log,stderr=sp.STDOUT)
+            "--port","0",*options],stdout=log,stderr=sp.STDOUT)
     for _ in range(120):
         time.sleep(.2)
         lines=(folder/"web.log").read_text(errors="replace").splitlines()

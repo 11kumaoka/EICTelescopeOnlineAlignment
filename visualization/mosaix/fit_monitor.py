@@ -170,7 +170,7 @@ def batch(m, job, applied):
     return row
 
 
-def run_data(root):
+def run_data(root, *, include_chi2=True):
     directory, box = root/'mille', root/'mailbox'
     jobs = box/'jobs' if box.exists() else root/'jobs'
     require(not directory.is_symlink() and not box.is_symlink())
@@ -262,7 +262,7 @@ def run_data(root):
                            estimates=[], output=None)
     if not groups:
         return None
-    if batches:
+    if batches and include_chi2:
         try:
             audit_for(root).match(root, batches)
         except (OSError, ValueError, KeyError, TypeError, OverflowError):
@@ -292,10 +292,10 @@ def run_data(root):
                 versions=[groups[v] for v in sorted(groups)])
 
 
-def monitor(roots):
+def monitor(roots, *, include_chi2=True):
     runs = []
     for root in roots:
-        data = run_data(root)
+        data = run_data(root, include_chi2=include_chi2)
         if data:
             require(all((r['id'], r['number']) != (data['id'], data['number']) for r in runs))
             runs.append(data)

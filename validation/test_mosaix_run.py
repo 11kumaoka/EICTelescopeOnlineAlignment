@@ -35,6 +35,16 @@ class RunTest(unittest.TestCase):
                 source=dict(chip_name=f"chip{i}"),
                 acquisition=dict(clock_hz=40_000_000, sync_interval_cycles=cycles))))
 
+    def test_refresh_intervals(self):
+        self.files()
+        self.cfg["refresh_seconds"] = {"quality": 7, "hits": 2}
+        _, workflow, _ = launcher.prepare(self.args("--refresh", "hits=4"), self.folder)
+        self.assertEqual(workflow["refresh_seconds"], {"quality": 7, "hits": 4})
+        for invalid in ({"misspelled": 2}, {"hits": 0}, {"events": True}, {"tracks": 0.25}):
+            self.cfg["refresh_seconds"] = invalid
+            with self.assertRaises(ValueError):
+                launcher.prepare(self.args(), self.folder)
+
     def test_new_run_from_headers_only(self):
         self.files(run=106, cycles=1000)
         self.cfg.update(integration_window_ps=25_000_000,
@@ -82,6 +92,22 @@ class RunTest(unittest.TestCase):
         self.cfg.update(sets=dict(tracks=10))
         with self.assertRaisesRegex(ValueError, "six tracking layers"):
             launcher.preflight(self.args())
+
+    def test_snapshot_settings(self):
+        def monitoring(*arguments):
+            with tempfile.TemporaryDirectory() as directory:
+                c, _, _ = launcher.prepare(self.args("--live", *arguments), Path(directory))
+                return c["monitoring"]
+
+        self.assertNotIn("snapshot_interval_seconds", monitoring())
+        self.cfg.update(snapshot_interval_seconds=7, snapshot_timing=True)
+        configured = monitoring()
+        self.assertEqual(configured["snapshot_interval_seconds"], 7)
+        self.assertIs(configured["snapshot_timing"], True)
+        override = monitoring("--snapshot-interval-seconds", "4.5")
+        self.assertEqual(override["snapshot_interval_seconds"], 4.5)
+        with self.assertRaisesRegex(ValueError, "snapshot_interval_seconds"):
+            monitoring("--snapshot-interval-seconds", "nan")
 
     def test_live_ports_and_hit_correlation(self):
         self.cfg.update(sync_mode="hit-correlation", reference_layer=3, tf_width_us=450)

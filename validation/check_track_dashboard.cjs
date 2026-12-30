@@ -24,6 +24,7 @@ async function visit(browser, directory, test) {
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(line.toString().trim());
     await page.click('[data-tab=tracks]');
+    await page.waitForSelector('#refresh:enabled', {state:'attached'});
     await test(page);
   } finally {
     await page.close();
@@ -34,7 +35,8 @@ async function visit(browser, directory, test) {
 async function verify(page, directory, name) {
   const meta = read(path.join(directory, 'latest.json'));
   const expected = read(path.join(live, name + '.json'));
-  await page.waitForSelector('#active[data-snapshot="' + meta.snapshot_id + '"]');
+  await page.waitForSelector('#active[data-view=tracks][data-snapshot="' + meta.snapshot_id + '"]');
+  await page.waitForSelector('#refresh:enabled', {state:'attached'});
   assert(await page.isHidden('#notice'));
   const measured = name === 'measured';
   const fields = await page.locator('#active .tracks dd').allTextContents();
@@ -44,9 +46,7 @@ async function verify(page, directory, name) {
   const hidden = ['layer_quality', 'raw_hits_per_tf'].filter(k => k in meta.entries);
   const raw = Object.keys(meta.entries).filter(k => k.startsWith('raw_hits_per_tf_l'));
   hidden.push(...raw, ...Object.keys(meta.entries).filter(k => k.includes('_pair') || k.startsWith('delta_window_')));
-  assert.equal(await page.locator('#active .raw-overlay .plot svg.root_canvas').count(), Number(raw.length > 0));
-  assert.equal(await page.locator('#active article').count(),
-    Object.keys(meta.entries).length - hidden.length + Number(raw.length > 0) + (extra ? 2 : 0));
+  assert.equal(await page.locator('#active article').count(), 17 + extra);
   if (extra) {
     for (const key of ['tracks_per_timeframe', 'mean_tracks_per_timeframe']) {
       const card = page.locator('#active [data-hist="' + key + '"]');
@@ -55,29 +55,61 @@ async function verify(page, directory, name) {
     }
   }
   assert.equal(await page.locator('#active .tracks article').count(), 17 + extra);
-  for (const [key, count] of Object.entries(meta.entries)) {
-    if (hidden.includes(key)) continue;
-    const card = page.locator('#active [data-hist="' + key + '"]');
-    if (key === 'timeframes') {
-      assert.equal(await card.locator('.tf-quality-count strong').first().textContent(), meta.timeframes.toLocaleString('en-US'));
-      continue;
+  // Verify all the original histograms by visiting their owning views.
+  const remaining = new Set(Object.keys(meta.entries).filter(key => !hidden.includes(key)));
+  async function verifyVisible() {
+    for (const card of await page.locator('#active article').all()) {
+      const key = await card.getAttribute('data-hist');
+      if (key === 'raw_hits_by_layer' || key.endsWith('_per_timeframe')) continue;
+      assert(remaining.delete(key), 'Unexpected or duplicate histogram: ' + key);
+      const count = meta.entries[key];
+      if (key === 'timeframes') {
+        assert.equal(await card.locator('.tf-quality-count strong').first().textContent(), meta.timeframes.toLocaleString('en-US'));
+        continue;
+      }
+      if (key === 'pixel_mask_counts') {
+        assert.match(await card.locator('.count').textContent(), /before · .* masked · .* after/);
+        continue;
+      }
+      const label = await card.locator('.count').textContent();
+      if (measured && /_l[35]$|_adj[35]_/.test(key)) {
+        assert.equal(label, 'Inactive');
+        continue;
+      }
+      assert.equal(Number(label.split(' ')[0].replaceAll(',', '')), count, key);
+      assert(await card.locator('.plot svg path').count(), key);
+      if (!key.startsWith('residual_')) continue;
+      const [mean, sigma] = expected[key] ?? ['N/A', 'N/A'];
+      assert.deepEqual(await card.locator('.moments span').allTextContents(), ['Mean ' + mean, 'σ ' + sigma]);
+      assert.equal(await card.locator('.empty').count(), count ? 0 : 1);
     }
-    if (key === 'pixel_mask_counts') {
-      assert.match(await card.locator('.count').textContent(), /before · .* masked · .* after/);
-      continue;
-    }
-    const label = await card.locator('.count').textContent();
-    if (measured && /_l[35]$/.test(key)) {
-      assert.equal(label, 'Inactive');
-      continue;
-    }
-    assert.equal(Number(label.split(' ')[0].replaceAll(',', '')), count, key);
-    assert(await card.locator('.plot svg path').count(), key);
-    if (!key.startsWith('residual_')) continue;
-    const [mean, sigma] = expected[key] ?? ['N/A', 'N/A'];
-    assert.deepEqual(await card.locator('.moments span').allTextContents(), ['Mean ' + mean, 'σ ' + sigma]);
-    assert.equal(await card.locator('.empty').count(), count ? 0 : 1);
   }
+  const ready = () => page.waitForSelector('#refresh:enabled', {state:'attached'});
+  async function tab(view) {
+    await page.click('[data-tab=' + view + ']');
+    await ready();
+    assert.equal(await page.getAttribute('#active','data-view'), view);
+    assert.equal(await page.getAttribute('#active','data-snapshot'), String(meta.snapshot_id));
+  }
+  await verifyVisible();
+  await tab('hits');
+  await verifyVisible();
+  await tab('quality');
+  assert.equal(await page.locator('#active .raw-overlay .plot svg.root_canvas').count(), Number(raw.length > 0));
+  await verifyVisible();
+  await tab('correlations');
+  const adjacent = 'corr_x_adj0_l1' in meta.entries;
+  const windows = Object.keys(meta.entries).some(k => k.startsWith('delta_time_'));
+  for (const mode of adjacent ? ['adjacent', 'reference'] : ['reference']) {
+    if (adjacent) { await page.selectOption('#pairs',mode); await ready(); }
+    for (const radius of windows ? ['overlap','0','1','2'] : ['overlap']) {
+      if (windows) { await page.selectOption('#radius',radius); await ready(); }
+      assert.equal(await page.locator('#active .correlations article').count(),10);
+      await verifyVisible();
+    }
+  }
+  assert.deepEqual([...remaining], []);
+  await tab('tracks');
   await page.mouse.move(0, 0);
   await snap(page, name);
   console.log(name, 'all counts and unbinned statistics verified', fields);
@@ -160,7 +192,7 @@ async function replay(browser) {
     await visit(browser, legacy, async page => {
       await page.waitForSelector('#active .tracks .track-note');
       assert.match(await page.textContent('#active .tracks'), /disabled/);
-      assert.equal(await page.locator('#active article').count(), 18);
+      assert.equal(await page.locator('#active article').count(), 0);
       await snap(page, 'disabled');
     });
     await replay(browser);

@@ -16,27 +16,43 @@ function setSvg(name, attributes, text) {
 
 // Both dashboard tabs and the standalone report use only the final, approved replays.
 function renderStableResiduals(panel, run) {
+  const rows = (run?.sets ?? []).filter(row => row.status === 'STABLE');
+  // The live server rolls up only approved sets. An unrelated iteration
+  // can change the set feed without changing a single residual.
+  const summary = run?.residual_summary;
+  const revision = summary?.revision && JSON.stringify([run.run_id, run.run_number,
+    rows.length, summary.ready, summary.revision]);
+  if (revision && panel.firstElementChild?.dataset.residualRevision === revision) return;
   const box = setNode('div', null, 'set-residuals');
   panel.replaceChildren(box);
-  const rows = (run?.sets ?? []).filter(row => row.status === 'STABLE');
   const valid = hist => Number.isSafeInteger(hist?.count) && hist.count >= 0 &&
     Number.isFinite(hist.sum) && Number.isFinite(hist.sum_squares) && hist.sum_squares >= 0 &&
     Array.isArray(hist.bins) && hist.bins.length === 402 &&
     hist.bins.every(v => Number.isSafeInteger(v) && v >= 0) &&
     hist.bins.reduce((a,b) => a+b, 0) === hist.count;
-  const ready = rows.filter(row => {
-    const data = row.stable_residuals;
-    return typeof row.calibration_id === 'string' && row.calibration_id.trim() &&
-      [data?.x, data?.y].every(h => Array.isArray(h) && h.length === 6 && h.every(valid)) &&
-      data.x.every((hist, i) => hist.count === data.y[i].count);
-  });
+  const validLayers = data =>
+    [data?.x, data?.y].every(h => Array.isArray(h) && h.length === 6 && h.every(valid)) &&
+    data.x.every((hist, i) => hist.count === data.y[i].count);
+  const ready = [];
+  if (summary) {
+    if (Number.isSafeInteger(summary.ready) && summary.ready > 0 && summary.ready <= rows.length &&
+        validLayers(summary.histograms)) {
+      ready.push(summary.histograms);
+      if (revision) box.dataset.residualRevision = revision;
+    }
+  } else {
+    // Standalone reports and existing archives carry per-set histograms.
+    for (const row of rows)
+      if (typeof row.calibration_id === 'string' && row.calibration_id.trim() && validLayers(row.stable_residuals))
+        ready.push(row.stable_residuals);
+  }
   box.append(setNode('h2', 'Stable residuals · Run ' + (run?.run_number ?? '—')));
   if (!ready.length) {
     box.append(setNode('small', rows.length ? 'No verified final residual histograms available for this run.' :
       run?.state && run.state !== 'RUNNING' ? 'No stable sets in this run.' : 'Waiting for the first stable set…'));
     return;
   }
-  box.append(setNode('small', ready.length + ' / ' + rows.length + ' stable sets · Final replay only · ' +
+  box.append(setNode('small', (summary?.ready ?? ready.length) + ' / ' + rows.length + ' stable sets · Final replay only · ' +
     'Resolved tracks · Biased residuals of fitted measurements · ' +
     'Measurements per 0.5 µm · Mean and σ include entries outside the plot.'));
   const grid = setNode('div', null, 'set-residual-grid');
@@ -45,8 +61,8 @@ function renderStableResiduals(panel, run) {
     for (let layer = 0; layer < 6; layer++) {
       const bins = Array(402).fill(0);
       let n = 0, sum = 0, squares = 0;
-      for (const row of ready) {
-        const hist = row.stable_residuals[key][layer];
+      for (const data of ready) {
+        const hist = data[key][layer];
         n += hist.count;
         sum += hist.sum;
         squares += hist.sum_squares;
@@ -335,12 +351,20 @@ function setAlignmentView(panel, standalone) {
 
   // Follow the latest set until the operator selects one. Keep that selection across polls.
   let selectedRun, pinned, iterationIndex, layer = 0;
+  // Tracks and Statistics need the set data, but never the Alignment DOM.
+  const views = !standalone && document.getElementById('plots');
+  const visible = () => !views || (!document.hidden && views.dataset.view === 'alignment');
+  let deferred;
+  if (views) document.addEventListener('mosaix-view', () => {
+    if (deferred && visible()) deferred();
+  });
   function publishRun(run) {
     if (!standalone) document.dispatchEvent?.(new CustomEvent('mosaix-set-run', {detail:run}));
   }
   return feed => {
     if (!standalone) document.dispatchEvent?.(new CustomEvent('mosaix-set-feed', {detail:feed}));
     if (!feed.enabled || !feed.runs.length) {
+      deferred = undefined;
       publishRun(null);
       panel.hidden = true;
       panel.replaceChildren();
@@ -354,6 +378,11 @@ function setAlignmentView(panel, standalone) {
         pinned = iterationIndex = selectedVersion = selectedMetric = undefined;
       }
       publishRun(run);
+      if (!visible()) {
+        deferred = display;
+        return;
+      }
+      deferred = undefined;
       const sets = run.sets.slice().reverse();
       const stable = sets.filter(s => s.status === 'STABLE');
       const active = sets.find(s => s.set_id === pinned) ?? sets[0];

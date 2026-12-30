@@ -29,8 +29,10 @@ int main() {
       copy.runs[42] = 3;
       copy.runs[43] = 1;
       copy.timeframeTracks.window = 2;
-      copy.timeframeTracks.runs[42] = {{900000, 0}, {12, 1}, {10, 2}};
-      copy.timeframeTracks.runs[43] = {{10, 0}};
+      copy.timeframeTracks.add(42, 900000, 0);
+      copy.timeframeTracks.add(42, 12, 1);
+      copy.timeframeTracks.add(42, 10, 2);
+      copy.timeframeTracks.add(43, 10, 0);
       auto& runs = copy.tracks.emplace();
       auto& stats = runs["42"]["0"];
       ++stats.events;

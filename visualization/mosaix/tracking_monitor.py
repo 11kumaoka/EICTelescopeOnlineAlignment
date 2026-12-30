@@ -154,7 +154,7 @@ class _JournalPair:
             self.versions[version] = _group()
         _record(self.versions[version], hits, fitted, seed_count)
 
-    def update(self, streams, seeds):
+    def update(self, streams, seeds, byte_budget):
         with self.lock:
             stats = [os.fstat(stream.fileno()) for stream in streams]
             if any(stat.st_size < pos or (stat.st_size == pos and stamp != stat.st_mtime_ns)
@@ -165,7 +165,8 @@ class _JournalPair:
                 stream.seek(offset)
             try:
                 active = [True, True]
-                while any(active):
+                consumed = 0
+                while any(active) and (byte_budget is None or consumed < byte_budget):
                     for i, stream in enumerate(streams):
                         if not active[i]:
                             continue
@@ -180,12 +181,16 @@ class _JournalPair:
                             continue
                         self.consume(i, json.loads(line), seeds)
                         self.offsets[i] += len(line)
+                        consumed += len(line)
             except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError):
                 self.reset()
                 raise
-            return dict(edges=EDGES, versions=deepcopy(self.versions),
+            result = dict(edges=EDGES, versions=deepcopy(self.versions),
                         pending=sum(len(p) for p in self.waiting),
                         unread=any(s.st_size > pos for s, pos in zip(stats, self.offsets)))
+            if byte_budget is not None and result['unread'] and consumed >= byte_budget:
+                result['continuation'] = sum(self.offsets)
+            return result
 
 
 @lru_cache(maxsize=4)
@@ -193,7 +198,7 @@ def _pair(root, identities):
     return _JournalPair()
 
 
-def tracking_monitor(root):
+def tracking_monitor(root, *, byte_budget=None):
     paths = [root/'children.jsonl', root/'tracks.jsonl']
     if any(p.is_symlink() or not p.is_file() for p in paths):
         return None
@@ -201,4 +206,4 @@ def tracking_monitor(root):
         streams = children, tracks
         ids = tuple((s.st_dev, s.st_ino) for s in (os.fstat(f.fileno()) for f in streams))
         source = seed_source(root)
-        return _pair(root, (ids, source)).update(streams, saved_seeds(source))
+        return _pair(root, (ids, source)).update(streams, saved_seeds(source), byte_budget)

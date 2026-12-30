@@ -3,10 +3,15 @@
 python3 -B -m visualization.mosaix.set_monitor RUN_DIRECTORY OUTPUT.html
 """
 import argparse
+from copy import deepcopy
+from functools import lru_cache
+import hashlib
 import json
 import math
 from pathlib import Path
 import sys
+import threading
+from typing import NamedTuple, Optional
 
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -91,33 +96,120 @@ def _offset(previous, increment):
     return result
 
 
-def _run_proposals(sets):
-    """Follow actual calibration ancestry. Only applied steps can change the next starting pose."""
-    stable = {}
-    for row in sets:
-        source = row.get("initial_id", "")
-        offset = [[0.] * 6 for _ in range(6)] if source.startswith("v0-") else stable.get(source)
-        if offset is None:
-            continue
-        for index, step in enumerate(row["history"]):
-            # An incomplete history cannot establish a displacement from the run origin.
-            if step.get("iteration") != index:
-                break
-            if "proposal" in step:
-                target = _offset(offset, step["proposal"])
-                step["run_proposal"] = [
-                    [None if v is None else value for v, value in zip(change, pose)]
-                    for change, pose in zip(step["proposal"], target)]
-            if step.get("status") == "update" and "delta" in step:
-                offset = _offset(offset, step["delta"])
-            elif (step.get("status") == "stable" and index == len(row["history"]) - 1
-                  and row.get("status") == "STABLE" and row.get("calibration_id")):
-                stable[row["calibration_id"]] = offset
+def _proposals(row, offset):
+    """Only a complete applied history can seed a later set."""
+    if offset is None:
+        return None
+    for index, step in enumerate(row["history"]):
+        if step.get("iteration") != index:
+            break
+        if "proposal" in step:
+            target = _offset(offset, step["proposal"])
+            step["run_proposal"] = [
+                [None if v is None else value for v, value in zip(change, pose)]
+                for change, pose in zip(step["proposal"], target)]
+        if step.get("status") == "update" and "delta" in step:
+            offset = _offset(offset, step["delta"])
+        elif (step.get("status") == "stable" and index == len(row["history"]) - 1
+              and row.get("status") == "STABLE" and row.get("calibration_id")):
+            return offset
+        else:
+            break
+    return None
+
+
+def _merge(total, incoming):
+    for axis in ("x", "y"):
+        for dest, source in zip(total[axis], incoming[axis]):
+            for key in ("count", "sum", "sum_squares"):
+                dest[key] += source[key]
+            for index, count in enumerate(source["bins"]):
+                dest["bins"][index] += count
+
+
+class _CachedSet(NamedTuple):
+    token: bytes
+    start: Optional[list]
+    row: dict
+    end: Optional[list]
+    ready: bool
+
+
+class _SetCache:
+    """One generation per live run. Never modify a previously returned feed."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.rows = {}
+        self.keys = ()
+        self.total = None
+        self.revision = None
+
+    def summarize(self, items, compact):
+        rows, stable, verified = {}, {}, []
+        if any(not isinstance(item, dict) or type(item.get("set_id")) is not int for item in items):
+            raise ValueError("Invalid track set")
+        for item in sorted(items, key=lambda row: row["set_id"]):
+            sid = item["set_id"]
+            if sid < 0 or sid in rows or not isinstance(item.get("history", []), list):
+                raise ValueError("Invalid track set or iteration list")
+            source = item.get("initial_id") or ""
+            if not isinstance(source, str):
+                raise ValueError("Invalid initial calibration")
+            start = [[0.] * 6 for _ in range(6)] if source.startswith("v0-") else stable.get(source)
+            # The producer replaces progress.json atomically. Cache only the
+            # last version of each row, including the actual parent pose. A
+            # late or corrected parent must invalidate inherited proposals.
+            token = b""
+            if compact:
+                token = hashlib.sha256(json.dumps(item, separators=(",", ":")).encode()).digest()
+            cached = self.rows.get(sid)
+            residuals = item.get("stable_residuals")
+            if cached and cached.token == token and cached.start == start:
+                _, _, row, end, ready = cached
             else:
-                break
+                row = _fields(item, text=("initial_id", "calibration_id", "status", "reason", "close_reason"),
+                              counts=("set_id", "first_tf", "last_tf", "selected", "tracks", "candidate_iteration"),
+                              arrays=("positions",))
+                row["history"] = [_step(step) for step in item.get("history", [])]
+                end = _proposals(row, start)
+                ready = (row.get("status") == "STABLE" and bool(row.get("calibration_id", "").strip())
+                         and valid_residuals(residuals))
+                if ready and not compact:
+                    row["stable_residuals"] = residuals
+            if end is not None:
+                stable[row["calibration_id"]] = end
+            rows[sid] = _CachedSet(token, start, row, end, ready)
+            if ready and compact:
+                verified.append((token, residuals))
+
+        result = {"sets": [entry.row for entry in rows.values()]}
+        keys = tuple(token for token, _ in verified)
+        if keys != self.keys:
+            # Normal appends cost 12 x 402 bins per new STABLE set. Rebuild
+            # in set order on correction, removal or out-of-order completion.
+            total, first = None, 0
+            if keys[:len(self.keys)] == self.keys:
+                total, first = deepcopy(self.total), len(self.keys)
+            for _, histograms in verified[first:]:
+                if total is None:
+                    total = deepcopy(histograms)
+                else:
+                    _merge(total, histograms)
+            self.keys, self.total = keys, total
+            self.revision = hashlib.sha256(json.dumps(total, separators=(",", ":")).encode()).hexdigest()
+        if self.total:
+            result["residual_summary"] = dict(ready=len(keys), histograms=self.total, revision=self.revision)
+        self.rows = rows
+        return result
 
 
-def _progress(run):
+@lru_cache(maxsize=4)
+def _cache(path, run_id, number):
+    return _SetCache()
+
+
+def _progress(run, compact):
     path = Path(run) / "set_alignment" / "progress.json"
     if path.parent.is_symlink() or path.is_symlink():
         raise ValueError("Expected regular alignment summary")
@@ -135,30 +227,15 @@ def _progress(run):
         if not isinstance(data["chi2_diagnostic_only"], bool):
             raise ValueError("Invalid alignment chi-square policy")
         doc["chi2_diagnostic_only"] = data["chi2_diagnostic_only"]
-    doc["sets"] = []
-    seen = set()
-    for item in data["sets"]:
-        row = _fields(item, text=("initial_id", "calibration_id", "status", "reason", "close_reason"),
-                      counts=("set_id", "first_tf", "last_tf", "selected", "tracks", "candidate_iteration"),
-                      arrays=("positions",))
-        if ("set_id" not in row or row["set_id"] in seen or
-                not isinstance(item.get("history", []), list)):
-            raise ValueError("Invalid track set or iteration list")
-        seen.add(row["set_id"])
-        row["history"] = [_step(step) for step in item.get("history", [])]
-        residuals = item.get("stable_residuals")
-        if (row.get("status") == "STABLE" and row.get("calibration_id", "").strip()
-                and valid_residuals(residuals)):
-            row["stable_residuals"] = residuals
-        doc["sets"].append(row)
-    doc["sets"].sort(key=lambda item: item["set_id"])
-    _run_proposals(doc["sets"])
+    cache = _cache(path, doc["run_id"], doc.get("run_number")) if compact else _SetCache()
+    with cache.lock:
+        doc.update(cache.summarize(data["sets"], compact))
     return doc
 
 
-def set_monitor(runs):
+def set_monitor(runs, *, compact=False):
     """Load the sidecar independently of ROOT snapshots and legacy fit results."""
-    summaries = [doc for run in dict.fromkeys(runs) if (doc := _progress(run)) is not None]
+    summaries = [doc for run in dict.fromkeys(runs) if (doc := _progress(run, compact)) is not None]
     return {"enabled": bool(summaries), "runs": summaries}
 
 

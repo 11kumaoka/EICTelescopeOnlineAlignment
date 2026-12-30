@@ -16,6 +16,7 @@ from calibration.alignment.set_runner import Coordinator
 from calibration.mosaix_inputs import resolve_inputs
 from calibration.mosaix_stream import build_plugins, capture, check, check_intervals, commands, monitor
 from research_common import digest, prefix, write_json
+from visualization.mosaix.intervals import REFRESH_DEFAULTS, refresh_interval
 
 
 def arguments(argv=None):
@@ -33,6 +34,10 @@ def arguments(argv=None):
     p.add_argument("--no-sets", action="store_true", help="Only acquisition, reconstruction and monitoring")
     p.add_argument("--live", action="store_true", help="Receive native MXCR streams on host loopback")
     p.add_argument("--no-monitor", action="store_true", help="Only save the final monitoring archive")
+    p.add_argument("--refresh", action="append", type=refresh_interval, default=[], metavar="VIEW=SECONDS",
+                   help="Per-view monitor interval, repeatable: " + ", ".join(REFRESH_DEFAULTS))
+    p.add_argument("--snapshot-interval-seconds", type=float,
+                   help="Delay between ROOT snapshots and display-mask checks (default 2 seconds)")
     p.add_argument("--debug", action="store_true", help="Keep intermediate files")
     p.add_argument("--check", action="store_true", help="Validate inputs and frozen settings without Docker")
     p.add_argument("--inside", type=Path, help=argparse.SUPPRESS)
@@ -53,7 +58,11 @@ def prepare(args, folder):
     cfg = rc._read(path)
     fields(cfg, "run geometry mask active_layers inputs workers clustering max_raw_hits_per_tf "
            "unfolder tracking sets integration_window_ps sync_mode reference_layer tf_width_us "
-           "skip_reversed_stf", "run")
+           "skip_reversed_stf snapshot_interval_seconds snapshot_timing refresh_seconds", "run")
+    intervals = cfg.get("refresh_seconds", {})
+    fields(intervals, " ".join(REFRESH_DEFAULTS), "refresh_seconds")
+    if any(type(v) is not int or not 1 <= v <= 3600 for v in intervals.values()):
+        raise ValueError("refresh_seconds values must be integers from 1 to 3600")
     base = path.parent
     number = args.run if args.run is not None else cfg.get("run")
     if number is None:
@@ -143,10 +152,15 @@ def prepare(args, folder):
                   pixel_mask_file=str(folder/"pixel_mask.json"), output_directory=str(folder/"runs"),
                   unfolder=unfolder, tracking=tracking, alignment=alignment,
                   monitoring=dict(reference_layer=ref, snapshots=True, builder_acquisition=True))
+    for key in ("snapshot_interval_seconds", "snapshot_timing"):
+        if key in cfg:
+            config["monitoring"][key] = cfg[key]
+    if args.snapshot_interval_seconds is not None:
+        config["monitoring"]["snapshot_interval_seconds"] = args.snapshot_interval_seconds
     rc._validate(config)
     write_json(folder/"run.json", config)
     workflow = dict(live=args.live, sync_mode=mode, skip_reversed_stf=skip, tf_width_us=tf_width,
-                    sets=sets)
+                    sets=sets, refresh_seconds={**intervals, **dict(args.refresh)})
     write_json(folder/"workflow.json", workflow)
     write_json(folder/"inputs.json", planes)
     # The replayer connects to the builder inside the container. In live mode
@@ -256,7 +270,7 @@ def host(args):
             if not args.no_monitor and server is None:
                 ready = list((folder/"runs").glob("run-*/builder/ready.json"))
                 if len(ready) == 1:
-                    server = monitor(folder, ready[0].parents[1])
+                    server = monitor(folder, ready[0].parents[1], workflow["refresh_seconds"])
             time.sleep(1)
         check(proc.returncode == 0, f"Capture failed. See {folder.resolve()}")
         run = folder/"runs"/read(folder/"configured.json")["run_id"]

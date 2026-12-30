@@ -1,10 +1,12 @@
 """Live child events and Run 93 examples in both global X–Z and X–Y."""
+from collections import deque
 from functools import lru_cache
 from hashlib import sha256
 from itertools import product
 import json
 import os
 import re
+import secrets
 import threading
 
 from geometry.mosaix import Geometry, LAYERS, TILES, decode, load_config
@@ -13,6 +15,7 @@ from .geometry_monitor import layer_pose
 from .tracking_monitor import no_track_stage, residual_um, saved_seeds, seed_source
 
 LIMIT = 200
+RECENT = 10
 EXAMPLES = {(6371, 0), (8813, 0), (10631, 0), (50320, 0), (51286, 0),
             (42348, 1), (10339, 0), (7935, 1), (56138, 1),
             (99985, 0), (99906, 0), (99961, 0), (4581, 1), (99805, 0)}
@@ -28,17 +31,23 @@ def _cursor(path, device, inode):
 
 def examples(path):
     """Keep examples even if the user first opens the display after the run."""
-    with _LOCK, path.open('rb') as stream:
+    # Both journals have one tfID per record. The sorted children writer puts
+    # it near the end, the tracks writer before the large CKF diagnostics.
+    locate = bytes.rfind if path.name == 'children.jsonl' else bytes.find
+    with _LOCK, path.open('rb', buffering=1024 * 1024) as stream:
         stat = os.fstat(stream.fileno())
         state = _cursor(path, stat.st_dev, stat.st_ino)
-        if stat.st_size < state['offset']:
+        if stat.st_size < state['offset'] or (stat.st_size == state['offset'] and
+                                              state.get('modified') != stat.st_mtime_ns):
             state.update(offset=0, rows={})
+        state['modified'] = stat.st_mtime_ns
         stream.seek(state['offset'])
         while len(state['rows']) < len(EXAMPLES) and state['offset'] < stat.st_size:
             line = stream.readline()
             if not line.endswith(b'\n'):
                 break  # A live writer may still be flushing this entry.
-            if _TF.search(line):
+            pos = locate(line, b'"tfID"')
+            if pos >= 0 and _TF.match(line, pos):
                 row = json.loads(line)
                 key = row['tfID'], row['eventID']
                 if key in EXAMPLES:
@@ -168,7 +177,7 @@ def project(child, fitted, geometry, tiles, seeds=None):
                 otherClusters=[cluster(i) for i in range(len(rec)) if i not in assigned])
 
 
-def event_monitor(root):
+def event_monitor(root, *, compact=False):
     paths = [root / name for name in ('children.jsonl', 'tracks.jsonl', 'geometry.json')]
     if any(p.is_symlink() or not p.is_file() for p in paths):
         return None
@@ -178,28 +187,105 @@ def event_monitor(root):
     paths.append(directory if directory.is_dir() else root)
     stamps = tuple((s.st_ino, s.st_size, s.st_mtime_ns) for s in map(lambda p: p.stat(), paths))
     live = _events(root, stamps, seed_source(root))
+    final = _sidecar(root)
+    if compact:
+        return _event_index(root, live, final)
+    if final is None:
+        return live
+    return dict(live, final=match_events(live, final) if 'events' in final else final)
+
+
+def _sidecar(root):
     folder = root / 'set_alignment'
     if not folder.exists() or folder.is_symlink():
-        return live
+        return None
     try:
         path = folder / 'events.json'
         if not path.exists():
             progress = read(folder / 'progress.json')
-            return dict(live, final={'status': 'pending' if progress['state']=='RUNNING' else 'unavailable'})
+            return {'status': 'pending' if progress['state'] == 'RUNNING' else 'unavailable'}
         stat = path.lstat()
-        final = _final(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns), read(root/'manifest.json')['run_id'])
-        return dict(live, final=match_events(live, final))
+        return _final(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns), read(root/'manifest.json')['run_id'])
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
         # A bad or stale sidecar must never prevent displaying the acquisition.
-        return dict(live, final={'status': 'unavailable'})
+        return {'status': 'unavailable'}
+
+
+# Share references to the existing two immutable journal snapshots. Never accept
+# a file name or a byte offset from the browser. Late requests cannot end up
+# reading a different event at the same index after a new snapshot is published.
+_INDEX_LOCK = threading.Lock()
+_INDEXES = deque(maxlen=2)
+
+
+def split_events(live, final, token):
+    """Separate heavy details after Acquisition / Final IDs have been matched."""
+    details = {}
+
+    def compact(data):
+        events = data['events']
+        last_track = next((e for e in reversed(events) if e['tracks']), None)
+        rows = []
+        for i, event in enumerate(events):
+            if i >= len(events) - RECENT:
+                # Keep these complete, including CKF diagnostics, even offline.
+                rows.append(event)
+                continue
+            ref = f'{token}-{len(details)}'
+            details[ref] = event
+            if event.get('example') or event is last_track:
+                # Allow immediate display, fetch the large CKF attempts on selection.
+                row = {k: v for k, v in event.items() if k != 'attempts'}
+            else:
+                row = {k: event[k] for k in ('run', 'tf', 'event', 'version', 'acquisitionEvent')
+                       if k in event}
+                row['trackCount'] = len(event['tracks'])
+            rows.append(dict(row, detail=ref))
+        return dict(data, events=rows)
+
+    summary = compact(live)
+    if final is not None:
+        summary['final'] = compact(final) if 'events' in final else final
+    return summary, details
+
+
+def _event_index(root, live, final):
+    with _INDEX_LOCK:
+        for path, before, after, summary, _ in _INDEXES:
+            if path == root and live is before and (final is after or
+                    (final and 'events' not in final and final == after)):
+                return summary
+        matched = match_events(live, final) if final is not None and 'events' in final else final
+        summary, details = split_events(live, matched, secrets.token_hex(12))
+        _INDEXES.append((root, live, final, summary, details))
+        return summary
+
+
+def event_feed(root, query):
+    """Live-only index and exact details. Archives keep the complete original feed."""
+    if query == f'recent={RECENT}':
+        return event_monitor(root, compact=True)
+    match = re.fullmatch(r'detail=([0-9a-f]{24}-[0-9]{1,4})', query)
+    if not match:
+        raise ValueError('Invalid event query')
+    key = match.group(1)
+    with _INDEX_LOCK:
+        for path, _, _, _, details in _INDEXES:
+            if path == root and key in details:
+                return dict(detail=key, event=details[key])
+    return None  # Expired snapshot. Never substitute a similarly numbered event.
 
 
 @lru_cache(maxsize=2)
 def _final(path, stamp, run_id):
     data = read(path)
     require(data['run_id'] == run_id)
+    require(isinstance(data['events'], list))
     for event in data['events']:
-        require(str(event['set']) in data['planes'] and event['version']==event['set'])
+        require(str(event['set']) in data['planes'] and event['version'] == event['set'])
+        require(all(type(event[k]) is int for k in ('run', 'tf', 'event')) and
+                isinstance(event['tracks'], list) and
+                (event.get('identity') is None or isinstance(event['identity'], str)))
     return data
 
 

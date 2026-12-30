@@ -36,9 +36,12 @@ async function main() {
       assert(await page.isHidden('#notice'), await page.textContent('#notice'));
     };
     async function verify(start) {
+      await page.waitForSelector('#refresh:enabled');
       const counts = await page.locator('#active article[data-hist]').evaluateAll(nodes =>
         Object.fromEntries(nodes.map(node => [node.dataset.hist,node.querySelector('.count')?.textContent])));
-      for (const [name,value] of Object.entries(index.entries)) {
+      assert.equal(Object.keys(counts).length, await page.getAttribute('#plots','data-view') === 'hits' ? 6 : 10);
+      for (const name of Object.keys(counts)) {
+        const value = index.entries[name];
         if (!/^(hit_xy_|corr_)/.test(name) || name.includes('_pair') || counts[name] === 'Inactive') continue;
         const delta = start && /^(hit_xy_|corr_)/.test(name) ? start.entries[name] : 0;
         assert.equal(Number(counts[name]?.split(' ')[0].replaceAll(',','')),value-delta,name);
@@ -56,16 +59,18 @@ async function main() {
     await verify(first);
     index = last;
     await click('#refresh');
+    await click('[data-tab=correlations]');
     assert.equal(await page.locator('#active .correlations').first().getAttribute('data-snapshot'), String(first.snapshot_id));
-    await page.click('[data-tab=correlations]');
     await click('#refresh');
+    await verify(first);
     await page.click('[data-tab=hits]');
     await verify(first);
     if (screenshot) await page.screenshot({path:screenshot});
     await click('#reset-maps');
     if (Object.keys(last.entries).some(key => key.includes('_pair'))) {
-      await page.click('[data-tab=correlations]');
+      await click('[data-tab=correlations]');
       await page.selectOption('#pairs','reference');
+      await page.waitForSelector('#refresh:enabled');
       for (const layer of [0,1,2,3,4,5]) {
         if (!(last.active_layer_mask & (1 << layer))) continue;
         await page.selectOption('#reference',String(layer));

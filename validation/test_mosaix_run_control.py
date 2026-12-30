@@ -197,6 +197,28 @@ class ConfigureTests(unittest.TestCase):
         self.assertEqual(model["fixed_layers"], [0,5])
         self.assertEqual(model["target_layers"], [1,2,4])
 
+    def test_snapshot_parameters(self):
+        monitoring = self.c["monitoring"]
+        seconds = "MosaixMonitoring:snapshotIntervalSeconds"
+        timing = "MosaixMonitoring:snapshotTiming"
+        params = rc._parameters(self.c, self.root)
+        self.assertNotIn(seconds, params)
+        self.assertNotIn(timing, params)
+        self.invalid("monitoring", [dict(monitoring, snapshot_interval_seconds=x)
+                                    for x in (False, 0, -1, 0.0009, 86401, "2", None)])
+        self.invalid("monitoring", [dict(monitoring, snapshot_timing=1), dict(monitoring, typo=True)])
+        for value in (0.001, 86400):
+            self.c["monitoring"] = dict(monitoring, snapshot_interval_seconds=value)
+            rc._validate(self.c)
+        self.c["monitoring"] = dict(monitoring, builder_acquisition=True,
+                                    snapshot_interval_seconds=5.5, snapshot_timing=True)
+        self.write()
+        saved = rc.configure(self.file)
+        rc._validate_frozen(self.root / saved["run_id"], saved)
+        params = saved["manifest"]["parameters"]
+        self.assertEqual(params[seconds], 5.5)
+        self.assertEqual(params[timing], 1)
+
     def test_builder_acquisition(self):
         monitoring = self.c["monitoring"]
         key = "MosaixMonitoring:acquisitionLog"

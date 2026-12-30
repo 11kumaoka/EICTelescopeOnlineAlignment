@@ -26,6 +26,7 @@ async function visit(browser, directory, test) {
     page.on('pageerror', e => errors.push(e.message));
     await page.goto(line.toString().trim());
     await page.click('[data-tab=alignment]');
+    await page.waitForSelector('#refresh:enabled',{state:'attached'});
     await page.waitForSelector('#active .alignment');
     await test(page);
     assert(await page.isHidden('#notice'));
@@ -54,16 +55,21 @@ async function real(page, directory, name, integrated=false) {
   assert.equal(await page.locator('#active .version-chart svg').count(), 6);
   if (integrated) {
     assert(Object.keys(run).length >= 2);
-    const entries = read(directory).entries;
+    const {entries, mean_tracks_window} = read(directory);
     const quality = Number('raw_hits_per_tf_l0' in entries) + Number('pixel_mask_counts' in entries);
-    for (const [tab, count] of Object.entries({correlations:10, hits:6, quality, tracks:17})) {
+    for (const [tab, count] of Object.entries({correlations:10, hits:6, quality, tracks:17 + (mean_tracks_window ? 3 : 0)})) {
       await page.click('[data-tab='+tab+']');
+      await page.waitForSelector('#refresh:enabled',{state:'attached'});
+      assert.equal(await page.getAttribute('#active','data-view'),tab);
+      assert.equal(await page.locator('#active .alignment').count(),0);
       const plots = page.locator('#active .sheet.'+tab+' .plot svg.root_canvas:visible');
       if (count) await plots.first().waitFor();
       assert.equal(await plots.count(), count);
       await capture(page, name+'-'+tab);
     }
     await page.click('[data-tab=alignment]');
+    await page.waitForSelector('#refresh:enabled',{state:'attached'});
+    assert.equal(await page.getAttribute('#active','data-view'),'alignment');
   }
   for (const key of integrated ? Object.keys(run) : ['0','1']) {
     await select(page,'version',key);
@@ -153,7 +159,7 @@ async function synthetic(browser) {
     });
     await visit(browser, legacy, async page => {
       assert.match(await page.textContent('#active .alignment'), /disabled/);
-      assert.equal(await page.locator('#active article').count(),18);
+      assert.equal(await page.locator('#active article').count(),0);
       console.log('Legacy hit-only snapshot passed');
     });
     for (const dir of online) {

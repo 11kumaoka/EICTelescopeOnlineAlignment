@@ -35,6 +35,20 @@ class DiagnosticsTest(unittest.TestCase):
         with self.tracks.open('a') as f:
             print(json.dumps(row), file=f)
 
+    def test_chunked_catch_up_does_not_double_count(self):
+        for i in range(4):
+            self.add_child(i)
+            self.add_track(i)
+        previous = 0
+        for i in range(4):
+            row = tracking_monitor(self.run, byte_budget=1)
+            self.assertEqual(row["versions"][0]["events"], i + 1)
+            if i < 3:
+                self.assertGreater(row['continuation'], previous)
+                previous = row['continuation']
+        self.assertNotIn('continuation', row)
+        self.assertEqual(row, tracking_monitor(self.run))
+
     def test_out_of_order_truncated_and_independent_versions(self):
         self.assertIsNone(tracking_monitor(self.run))
         self.add_child(5)

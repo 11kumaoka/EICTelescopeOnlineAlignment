@@ -1,6 +1,7 @@
 #pragma once
 
 #include "TrackStatistics.h"
+#include "TimeframeTracks.h"
 #include <TH1.h>
 #include <optional>
 #include <chrono>
@@ -20,19 +21,14 @@ struct SnapshotConfig {
   double retentionSeconds = 60;
   std::string directory = "monitoring";
   std::string runId;
-};
-
-// Completed parents only. Ordered by source ID, independent of worker completion.
-struct TimeframeTracks {
-  int window = 100;
-  std::map<int, std::map<std::uint64_t, std::uint64_t>> runs;
-  void write() const;
+  bool timing = false;
 };
 
 struct Snapshot {
   TimeframeTracks timeframeTracks;
   nlohmann::json hotChannels, monitoringMask;
   std::uint64_t revision = 0;
+  std::chrono::steady_clock::duration lockWait{}, lockHeld{};
   std::optional<TrackSummary> tracks;
   std::uint64_t timeframes = 0;
   unsigned activeLayerMask = 0;

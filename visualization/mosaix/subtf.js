@@ -5,7 +5,7 @@ const updateSubTF = (() => {
   const panel = document.getElementById('subtf');
   const colors = ['#1260bd','#dc6020','#088368','#8b49b7','#c23364','#537619'];
   const hidden = new Set();
-  let previous, status;
+  let previous, status, etag, last, available;
   const dom = (tag, text) => {
     const el = document.createElement(tag);
     el.textContent = text;
@@ -134,18 +134,24 @@ const updateSubTF = (() => {
     if (key !== previous) {
       hidden.clear();
       previous = key;
+      etag = last = undefined;
       status(null, false);
       panel.replaceChildren();
     }
     if (!meta) return;
     try {
-      const {body} = await monitorRead('/subtf.json', false, 5000);
+      if (last !== undefined && (window.mosaixArchive || paused)) return;
+      const {body, headers, unchanged} = await monitorRead('/subtf.json', false, 5000, etag);
+      if (unchanged || last === body) return status(null, available);
       const data = JSON.parse(body);
       const match = data && meta.run_id && data.run_id === meta.run_id &&
         data.active_layer_mask === (meta.active_layer_mask ?? 63) &&
         runs.length === 1 && Object.hasOwn(meta.run_numbers,data.run_number);
       display(meta,match ? data : null);
-      status(null, !!match);
+      etag = headers?.get?.('ETag');
+      last = body;
+      available = !!match;
+      status(null, available);
     } catch (error) {
       if (!panel.childElementCount) display(meta,null);
       status(error);

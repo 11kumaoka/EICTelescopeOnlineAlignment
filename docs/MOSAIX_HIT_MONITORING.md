@@ -427,7 +427,10 @@ uploads or remote resources are enabled.
   history, falling back to the latest event if none has a track. **Latest event**
   includes events with no tracks. Previous, Next and the event selector keep a
   manual selection until it leaves the history. Pause to hold it longer.
-  The view polls `/events.json` only while open, independently of ROOT publication.
+  The live view polls `/events.json?recent=10` only while open, independently
+  of ROOT publication. The ten newest events in each source include full
+  diagnostics. Select any older entry to fetch its details. Saved HTML
+  includes the full details of all listed events and works offline.
   It joins completed lines in `children.jsonl` and `tracks.jsonl` by TF and event
   ID under the parent of `--snapshots`. It keeps up to 200 matched events from
   the last 400 records (at most 8 MiB per journal). It uses `geometry.json`
@@ -439,7 +442,9 @@ uploads or remote resources are enabled.
 - **Refresh** in Hit maps, Correlations or Tracks updates only that view,
   including its snapshot summary and timestamps. Pause automatic updates to
   compare different snapshots across tabs. The other views keep their data
-  until the next shared update. The automatic interval defaults to two seconds.
+  until the next shared update. The default **Per tab** intervals are 3 s
+  for maps, correlations and events, 5 s for data quality, tracks and
+  alignment, and 2 s for statistics. See [run options](MOSAIX_RUN.md).
   **Resume** immediately checks for a new snapshot. **Retrieved** is the
   browser's last successful snapshot acquisition time. **Captured** is
   the writer timestamp. Both use local time. An unchanged snapshot gives
@@ -493,14 +498,21 @@ restores the full view. A change of run, active mask or reference layer
 also clears the starting point. Run totals, other views, ROOT files,
 reconstruction, alignment and other browser tabs are unaffected.
 
-The browser fetches an uncached index and downloads each new ROOT file
-in a single GET. JSROOT reads the complete ArrayBuffer locally. This
-avoids range requests racing retention. The client checks the embedded
-metadata and each histogram's entries, then swaps all staged plots and
-the header together. It schedules the next poll after completion. A
-missing ROOT file triggers one immediate index retry. Errors leave the
-previous display intact. New histogram views can be registered in
-`views` in `visualization/mosaix/dashboard.js`.
+The browser fetches an uncached index. Views that need ROOT fetch the
+compressed file in one GET to avoid a race with retention. JSROOT verifies
+the embedded metadata and reads the selected histograms. Reset keeps one
+compressed baseline for all map and correlation selections. A view only
+replaces its last successful plots after validation. Identical maps reuse
+their existing plots. A missing file triggers one immediate index retry.
+Background pages stop polling. Event, tracking and set diagnostics use
+conditional requests. The original full JSON feeds remain available.
+
+For a quick regression on a six-layer track-set run, use
+`node validation/check_mosaix_snapshot_ui.cjs <snapshot-directory>` with
+the pinned JSROOT bundle installed. This reads the real ROOT data, checks
+tab and correlation selections, and measures preparation time with a test
+painter. Browser layout, rendering and tab memory require a separate browser
+measurement.
 
 ### Browser regression and results
 
@@ -782,16 +794,15 @@ Child が生成されなかった TF と全 Child の Track 数が 0 の TF は�
 
 `-PMosaixMonitoring:meanTracksWindow=100` で幅を指定する（正の整数、既定 100 TF）。
 Run 冒頭は利用できる TF 数で割る。幅は `latest.json` の `mean_tracks_window`、
-各時系列の点数は `run_numbers` で確認できる。全履歴を保持するため、
-メモリと Snapshot 作成コストは確定 TF 数に応じて増える。
+各時系列の点数は `run_numbers` で確認できる。ROOT には全 TF を保存する。
+一覧表示では横方向の各区間の最小点と最大点を時刻順に残す。拡大表示は全点を使う。
+ライブ表示で 50,000 点以上の大きな系列は、利用できれば Web Worker で集約する。
 
-#### 今後の改善課題（長時間運転）
-
-5 層・6 層の連続運転で、確定 TF 数に対するプロセスの常駐メモリ、
-Snapshot 取得時のロック保持時間、ROOT 書き出し時間、ファイルサイズを測定する。
-更新間隔を超える場合は、確定済み履歴の分割保存と Web 表示範囲の制限を検討する。
-その際も全期間の Multiplicity、0 本の TF、遅れて確定する TF と Run 境界での
-移動平均の正しさを回帰試験で確認する。
+Snapshot 取得時は TF ID を 1,024 ごとの範囲に分け、ブロックの参照を共有する。
+書き出し側は最初に変わったブロックから移動平均を再計算する。遅れて確定した TF、
+0 本の TF、欠番、Run 境界は `MosaixTimeframeHistoryTest` で検証する。
+全履歴の保存と ROOT ファイルの書き出し量は依然として TF 数に応じて増える。
+ロック時間と公開時間の計測方法は [Run の設定](MOSAIX_RUN.md) を参照。
 
 ### Chrome での再検証
 

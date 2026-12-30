@@ -28,11 +28,13 @@ function startStatistics() {
   controls.append(label, status, element('span', 'Per-layer hit windows count occupied intervals.', 'track-note'));
   const content = element('div', undefined, 'align-charts');
   const summary = element('dl');
-  let runs, setRuns = [];
+  let runs, setRuns = [], pending = false;
+  const history = new WeakMap();
   const hidden = new Set();
   const value = n => Number.isFinite(n) ? format(n) : 'N/A';
 
   function render() {
+    pending = false;
     const rows = runs[select.selectedIndex].samples;
     const last = rows.at(-1);
     status.textContent = (last.final ? 'Final' : 'Latest sample') + ' · ' + last.elapsed.toFixed(2) + ' s';
@@ -91,7 +93,7 @@ function startStatistics() {
         graph.append(svg('text',{x:225,y:80},empty));
         return;
       }
-      const max = Math.max(1, ...numbers);
+      const max = numbers.reduce((maximum, value) => Math.max(maximum, value), 1);
       const start = bySet ? points[0].set_id : 0;
       const end = bySet ? points.at(-1).set_id : last.elapsed;
       const x = t => end > start ? 56 + 368 * (t - start) / (end - start) : 240;
@@ -135,17 +137,25 @@ function startStatistics() {
       return;
     }
     const run = setRuns.find(r => r.run_id === last.run_id && r.run_number === last.run_number);
-    const totals = trackSetStatistics(run?.sets ?? []);
+    if (run && !history.has(run)) history.set(run, trackSetStatistics(run.sets));
+    const totals = history.get(run) ?? [];
     chart('Geometry changes', [['Re-tracked updates',r=>r.updates],['STABLE sets',r=>r.stable]],
       'Cumulative within-set corrections followed by tracking · Acquisition updates ' + value(last.updates) +
       ' · Rollbacks ' + value(last.rollbacks), totals);
     chart('Final tracks · STABLE sets', [['Resolved',r=>r.resolved],['Alignment accepted',r=>r.accepted]],
       'Cumulative final reconstruction · Each STABLE set contributes once.', totals);
   }
-  if (setMode) document.addEventListener('mosaix-set-feed', ({detail}) => {
-    setRuns = detail.enabled ? detail.runs : [];
-    if (runs?.length) render();
-  });
+  function showSetStatistics() {
+    if (pending && runs?.length && !document.hidden && plots.dataset.view === 'statistics') render();
+  }
+  if (setMode) {
+    document.addEventListener('mosaix-view', showSetStatistics);
+    document.addEventListener('mosaix-set-feed', ({detail}) => {
+      setRuns = detail.enabled ? detail.runs : [];
+      pending = true;
+      showSetStatistics();
+    });
+  }
   select.onchange = render;
   pollAlignment('/statistics.json', panel, 'Statistics', data => {
     runs = data;

@@ -1,7 +1,7 @@
 """Serve only the MOSAIX dashboard and monitoring data on IPv4 loopback."""
 
 import argparse
-from functools import partial
+from functools import lru_cache, partial
 import hashlib
 import json
 from itertools import product
@@ -21,17 +21,19 @@ if not __package__:
 from geometry.mosaix import Geometry, LAYERS, TILES, load_config
 from geometry.mosaix.planes import plane_order
 from visualization.mosaix.subtf_monitor import WindowMonitor
+from visualization.mosaix.intervals import REFRESH_DEFAULTS, refresh_interval
 from visualization.mosaix.set_monitor import set_monitor
 from visualization.mosaix.fit_monitor import monitor
 from visualization.mosaix.geometry_monitor import geometry_monitor
 from visualization.mosaix.statistics_monitor import statistics_monitor
-from visualization.mosaix.event_monitor import event_monitor
+from visualization.mosaix.event_monitor import event_monitor, event_feed
 from visualization.mosaix.tracking_monitor import tracking_monitor
 
 HERE = Path(__file__).resolve().parent
 BUNDLE = HERE.parents[1] / "external/jsroot-7.10.1/jsroot.js"
 SHA256 = "9b249e68171cea7018377f195670ddf559aeb45144e1df190e7059d5e167dda8"
 ASSETS = {
+    "/series.js": (HERE / "series.js", "text/javascript"),
     "/tracking.js": (HERE / "tracking.js", "text/javascript"),
     "/events.js": (HERE / "events.js", "text/javascript"),
     "/events.css": (HERE / "events.css", "text/css"),
@@ -137,10 +139,11 @@ def uses_track_sets(root):
     return False
 
 
-def planes_script(planes, bounds, set_mode=False):
+def planes_script(planes, bounds, set_mode=False, intervals=None):
     return (f"const daqPlanes = {json.dumps(planes)};\n"
             f"const sensorBounds = {json.dumps(bounds)};\n"
-            f"window.mosaixSetMode = {json.dumps(set_mode)};")
+            f"window.mosaixSetMode = {json.dumps(set_mode)};\n"
+            f"window.mosaixIntervals = {json.dumps({**REFRESH_DEFAULTS, **(intervals or {})})};")
 
 
 def validate_mask(command):
@@ -191,8 +194,62 @@ def queue_mask(directory, command):
         return 202
 
 
+def progress_stamps(roots):
+    stamps = []
+    for root in roots:
+        path = root / "set_alignment" / "progress.json"
+        if path.parent.is_symlink() or path.is_symlink():
+            raise ValueError("Unexpected link")
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            stamps.append(None)
+        else:
+            stamps.append((info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+    return tuple(stamps)
+
+
+def encode_feed(data):
+    payload = json.dumps(data, allow_nan=False, separators=(",", ":")).encode()
+    return payload, '"' + hashlib.blake2s(payload, digest_size=16).hexdigest() + '"'
+
+
+class _ProgressChanged(ValueError):
+    pass
+
+
+@lru_cache(maxsize=2)
+def compact_sets(roots, stamps):
+    # The writer atomically replaces progress.json. Never cache a mixed generation.
+    result = encode_feed(set_monitor(roots, compact=True))
+    if progress_stamps(roots) != stamps:
+        raise _ProgressChanged("Set progress changed while reading")
+    return result
+
+
+def live_feed(path, directory, runs, windows):
+    route, _, query = path.partition("?")
+    if route == "/fits.json" and query == "selection=1":
+        # In set mode the actual fits come from the set worker. Avoid reading
+        # the acquisition tracks journal twice just to show selection totals.
+        return encode_feed(monitor(runs, include_chi2=False))
+    if route == "/tracking.json" and query == "incremental=1":
+        # Don't let a late first visit monopolize the request thread for the full journal.
+        return encode_feed(tracking_monitor(directory.parent, byte_budget=64 * 1024 * 1024))
+    if route == "/events.json" and query:
+        return encode_feed(event_feed(directory.parent, query))
+    if route == "/set_alignment.json" and query == "compact=1":
+        roots = tuple(dict.fromkeys([directory.parent, *runs]))
+        try:
+            return compact_sets(roots, progress_stamps(roots))
+        except _ProgressChanged:
+            return compact_sets(roots, progress_stamps(roots))
+    return encode_feed(feed(route, directory, runs, windows))
+
+
 class Handler(BaseHTTPRequestHandler):
-    def __init__(self, *args, directory, runs=(), windows=None, planes=None, bounds=None, **kwargs):
+    def __init__(self, *args, directory, runs=(), windows=None, planes=None, bounds=None, intervals=None, **kwargs):
+        self.intervals = intervals
         self.bounds = bounds
         self.planes = planes
         self.windows = windows
@@ -247,7 +304,7 @@ class Handler(BaseHTTPRequestHandler):
         route = self.path.partition("?")[0]
         if route == "/planes.js":
             set_mode = any(uses_track_sets(run) for run in (self.directory.parent, *self.runs))
-            payload = planes_script(self.planes, self.bounds, set_mode).encode()
+            payload = planes_script(self.planes, self.bounds, set_mode, getattr(self, 'intervals', None)).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/javascript")
             self.send_header("Content-Length", str(len(payload)))
@@ -257,11 +314,16 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route in FEEDS:
             try:
-                data = feed(route, self.directory, self.runs, self.windows)
-                payload = json.dumps(data, allow_nan=False).encode()
+                payload, etag = live_feed(self.path, self.directory, self.runs, self.windows)
             except (OSError, ValueError, KeyError, TypeError, IndexError, OverflowError):
                 return self.send_error(503, "Monitoring metadata unavailable or inconsistent")
+            if self.headers.get("If-None-Match") == etag:
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.end_headers()
+                return
             self.send_response(200)
+            self.send_header("ETag", etag)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(payload)))
             self.end_headers()
@@ -317,6 +379,8 @@ def main():
                         help="Run directory containing mille and mailbox or jobs (repeatable)")
     parser.add_argument("--window-log", type=Path, help="Matching TF Builder subtf-windows.jsonl")
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--refresh", action="append", type=refresh_interval, default=[], metavar="VIEW=SECONDS",
+                        help="Auto refresh per view, repeatable. Views: " + ", ".join(REFRESH_DEFAULTS))
     args = parser.parse_args()
     if not BUNDLE.is_file() or hashlib.sha256(BUNDLE.read_bytes()).hexdigest() != SHA256:
         parser.error("Run bash visualization/mosaix/prepare.sh to install the pinned JSROOT bundle")
@@ -330,7 +394,7 @@ def main():
         mapping = args.window_log.parent / 'daq_planes.json'
         if mapping.exists() and plane_order(json.loads(mapping.read_text())['daq_planes']) != planes:
             parser.error("Window log and snapshots have different DAQ mappings")
-    handler = partial(Handler, planes=planes, bounds=sensor_bounds(args.snapshots.resolve().parent),
+    handler = partial(Handler, planes=planes, intervals=dict(args.refresh), bounds=sensor_bounds(args.snapshots.resolve().parent),
                       windows=WindowMonitor(args.window_log), directory=args.snapshots.resolve(),
                       runs=[p.resolve() for p in args.alignment_run])
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as http:

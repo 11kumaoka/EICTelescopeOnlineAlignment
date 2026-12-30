@@ -113,6 +113,8 @@ if(TELESCOPE_BUILD_MOSAIX_MONITORING)
     EICrecon::algorithms_tracking_library algorithms::core spdlog::spdlog DD4hep::DDCore DD4hep::DDRec
     JANA::jana2_shared_lib EDM4EIC::edm4eic EDM4HEP::edm4hep Acts::Core Acts::PluginDD4hep)
   if(BUILD_TESTING)
+    add_executable(MosaixTimeframeHistoryTest tools/MosaixTimeframeHistoryTest.cc)
+    add_test(NAME MosaixTimeframeHistoryTest COMMAND MosaixTimeframeHistoryTest)
     add_executable(MosaixTrackSnapshotTest tools/MosaixTrackSnapshotTest.cc monitoring/SnapshotWriter.cc)
     target_link_libraries(MosaixTrackSnapshotTest PRIVATE ROOT::Hist ROOT::RIO
       Threads::Threads nlohmann_json::nlohmann_json)

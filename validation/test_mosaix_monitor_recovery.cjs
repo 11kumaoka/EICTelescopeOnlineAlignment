@@ -63,6 +63,7 @@ async function dashboard(archive = false, setMode = false) {
       querySelectorAll:()=>[tab],createElement:()=>new Node(),createElementNS:()=>new Node()},
     clearTimeout:fn=>timers.delete(fn),setTimeout(fn,ms){timers.set(fn,ms);return fn;},
     async fetch(url) {
+      url = url.split('?')[0];
       calls.push(url);
       const value = data[url];
       if (value instanceof Error) throw value;
@@ -78,17 +79,33 @@ async function dashboard(archive = false, setMode = false) {
   await new Promise(setImmediate);
   const select = async view => {
     plots.dataset.view = view;
-    await Promise.all(tab.listeners.map(fn=>fn()));
+    await Promise.all(listeners['mosaix-view'].map(fn=>fn()));
   };
   const warnings = view => plots.children.filter(node=>node.dataset.feed === view && node.textContent)
     .map(node=>node.textContent).join(' ');
   return {get,data,run,select,warnings,timers,calls};
 }
 
-test('unseen tabs retain results during disconnect and clear stale warnings on identical recovery',async()=>{
+test('background pages suspend polling, including the set feed shared across tabs', async () => {
+  const {run, select, calls} = await dashboard(false, true);
+  assert.deepEqual(calls, ['/latest.json']);
+  await select('statistics');
+  assert.deepEqual(calls.slice(1).sort(), ['/set_alignment.json','/statistics.json']);
+  run('document.hidden = true');
+  const count = calls.length;
+  for (const name of ['alignment', 'events', 'tracks', 'statistics']) await select(name);
+  await run('refresh()');
+  assert.equal(calls.length, count);
+  run('document.hidden = false');
+  await select('events');
+  assert.deepEqual(calls.slice(count), ['/events.json']);
+});
+
+test('hidden tabs stay idle, visited tabs retain results on disconnect and clear stale warnings on identical recovery',async()=>{
   const {get,data,select,warnings,timers} = await dashboard();
-  assert.equal([...timers.values()].filter(t=>t===30000).length,6);
+  assert.equal([...timers.values()].filter(t=>t===30000).length,0);
   for (const [view,feeds] of [['events',['events']],['alignment',['fits','geometry']],['statistics',['statistics']]]) {
+    await select(view);
     const previous = feeds.map(feed=>get(feed).children[0]);
     assert.ok(previous.every(Boolean));
     const original = {...data};
@@ -106,6 +123,7 @@ test('unseen tabs retain results during disconnect and clear stale warnings on i
 
 test('HTTP and invalid payloads differ from an offline server and never erase the last event',async()=>{
   const {get,data,select,warnings} = await dashboard();
+  await select('events');
   const events = data['/events.json'], card = get('events').children[0];
   card.querySelector('#event-back').onclick();
   for (const [value,re] of [[503,/HTTP 503/],['{',/Invalid/],[{},/Invalid/],[{events:[{}]},/Invalid/]]) {
@@ -431,4 +449,41 @@ for (const archive of [false,true]) test((archive ? 'saved' : 'live') +
   assert.doesNotMatch(textOf(get('fits')),/Pending|Not applied|No fitted/);
   assert.match(textOf(get('set-alignment')),/Alignment fits.*Total χ² per track set/);
   assert.ok(!calls.includes('/geometry.json'));
+});
+
+test('event detail stays pinned while paused and a late reply cannot replace the selection',async()=>{
+  const {get,data,select,run,calls} = await dashboard();
+  const events = data['/events.json'].events;
+  const first = {...events[0], seedCount:3};
+  const ref = '0123456789abcdef01234567-1';
+  events[0] = {run:93,tf:1,event:1,version:0,trackCount:0,detail:ref};
+  run('paused=true');
+  await select('events');
+  const part = key=>get('events').children[0].querySelector(key);
+  const n = calls.length;
+  data['/events.json'] = {detail:ref,event:first};
+  part('#event-back').onclick();
+  assert.equal(part('.event-report').hidden,true);
+  assert.equal(part('.event-load').hidden,false);
+  part('#event-next').onclick();
+  await new Promise(setImmediate);
+  assert.equal(part('select').value,'93/1/2');
+  assert.equal(part('.event-report').hidden,false);
+  assert.doesNotMatch(textOf(part('.event-info')),/Seeds 3/);
+  assert.equal(calls.length,n+1);
+  data['/events.json'] = null;
+  part('#event-back').onclick();
+  await new Promise(setImmediate);
+  assert.match(part('.event-load').textContent,/unavailable/);
+  assert.equal(part('.event-report').hidden,true);
+  part('#event-next').onclick();
+  data['/events.json'] = {detail:ref,event:first};
+  part('#event-back').onclick();
+  await new Promise(setImmediate);
+  assert.equal(part('select').value,'93/1/1');
+  assert.equal(part('.event-load').hidden,true);
+  assert.equal(part('.event-report').hidden,false);
+  assert.match(textOf(part('.event-info')),/Seeds 3/);
+  part('#event-xy').onclick();
+  assert.equal(calls.length,n+3);
 });

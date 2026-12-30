@@ -24,7 +24,12 @@ async function main() {
     page.on('pageerror',e=>errors.push(e.message));
     await page.goto(url.toString().trim());
     await page.waitForSelector('#active',{state:'attached'});
-    const click = name => page.click('[data-tab="'+name+'"]');
+    const ready = () => page.waitForSelector('#refresh:enabled', {state:'attached'});
+    const click = async name => {
+      await page.click('[data-tab="'+name+'"]');
+      await ready();
+      assert.equal(await page.getAttribute('#active','data-view'), name);
+    };
     const shot = name => page.screenshot({path:path.join(output,name+'.png'),fullPage:true});
     const expected = ['00','01','02','06','03','04'];
     const meta = JSON.parse(fs.readFileSync(path.join(run,'snapshots/latest.json'),'utf8'));
@@ -32,16 +37,20 @@ async function main() {
     await click('correlations');
     assert.equal(await page.inputValue('#radius'),'0');
     await page.selectOption('#radius','2');
+    await ready();
     if (meta.entries.corr_x_adj0_l1 !== undefined) {
       assert.equal(await page.inputValue('#pairs'),'adjacent');
       for (const radius of ['overlap','0','1','2']) {
         await page.selectOption('#radius',radius);
+        await ready();
+        assert.equal(await page.locator('#active .correlations').count(), 1);
         const tag = radius==='overlap' ? '' : '_w'+radius;
         assert.deepEqual(await page.locator('#active .correlations:not([hidden]) article').evaluateAll(nodes=>nodes.map(n=>n.dataset.hist)),
           ['x','y'].flatMap(a=>[0,1,2,3,4].map(i=>'corr_'+a+tag+'_adj'+i+'_l'+(i+1))));
       }
       await shot('adjacent');
       await page.selectOption('#pairs','reference');
+      await ready();
       await page.waitForSelector('#active [data-hist="corr_x_w2_ref0_l3"]');
     }
     for (const [view,hist] of [['correlations','corr_x_w2_ref0_l3'],['quality','delta_time_ref0_l3'],
