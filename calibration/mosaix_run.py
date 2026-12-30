@@ -58,9 +58,11 @@ def prepare(args, folder):
     """Freeze resolved inputs. Only the container paths differ from host preflight."""
     path = args.config.expanduser().resolve()
     cfg = rc._read(path)
-    fields(cfg, "run geometry mask active_layers inputs workers clustering max_raw_hits_per_tf "
+    fields(cfg, "run geometry mask monitoring active_layers inputs workers clustering max_raw_hits_per_tf "
            "unfolder tracking sets integration_window_ps sync_mode reference_layer tf_width_us "
            "skip_reversed_stf snapshot_interval_seconds snapshot_timing refresh_seconds full_snapshot_every", "run")
+    monitoring = cfg.get("monitoring", {})
+    fields(monitoring, "example_events", "monitoring")
     intervals = cfg.get("refresh_seconds", {})
     fields(intervals, " ".join(REFRESH_DEFAULTS), "refresh_seconds")
     if any(type(v) is not int or not 1 <= v <= 3600 for v in intervals.values()):
@@ -157,6 +159,9 @@ def prepare(args, folder):
                                   compact_diagnostics=not args.debug,
                                   full_snapshot_every=(args.full_snapshot_every if args.full_snapshot_every is not None
                                                        else cfg.get("full_snapshot_every", 10))))
+    # A --run override must not pin a different run's demo events.
+    if cfg.get("run", number) == number:
+        config["monitoring"].update(monitoring)
     for key in ("snapshot_interval_seconds", "snapshot_timing"):
         if key in cfg:
             config["monitoring"][key] = cfg[key]

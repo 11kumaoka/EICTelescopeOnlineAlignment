@@ -17,6 +17,13 @@
     },
     "endpoint": "tcp://127.0.0.1:560{plane}"
   },
+  "monitoring": {
+    "example_events": [
+      [6371, 0], [8813, 0], [10631, 0], [50320, 0], [51286, 0],
+      [42348, 1], [10339, 0], [7935, 1], [56138, 1], [99985, 0],
+      [99906, 0], [99961, 0], [4581, 1], [99805, 0]
+    ]
+  },
   "workers": 4,
   "max_raw_hits_per_tf": 1000,
   "unfolder": {"max_residual": 5.0, "preferred_seed_residual_mm": 3.0},

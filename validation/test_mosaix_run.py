@@ -55,6 +55,25 @@ class RunTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launcher.prepare(self.args(), self.folder)
 
+    def test_configured_examples_are_frozen_and_scoped_to_the_run(self):
+        examples = [[0, 0], [91, 2]]
+        self.cfg["monitoring"] = dict(example_events=examples)
+        self.files()
+        launcher.prepare(self.args(), self.folder)
+        saved = rc.configure(self.folder/"run.json")
+        self.assertEqual(saved["manifest"]["config"]["monitoring"]["example_events"], examples)
+        self.files(run=106)
+        new = self.root/"other"
+        new.mkdir()
+        config, _, _ = launcher.prepare(self.args("--run", "106"), new)
+        self.assertNotIn("example_events", config["monitoring"])
+        for i, invalid in enumerate((None, [True], [[-1, 1]], [[0, 0.2]], [[0, True]], [[2]], [[2, 1], [2, 1]])):
+            self.cfg["monitoring"]["example_events"] = invalid
+            folder = self.root/f"invalid-{i}"
+            folder.mkdir()
+            with self.assertRaises(ValueError):
+                launcher.prepare(self.args(), folder)
+
     def test_refresh_intervals(self):
         self.files()
         self.cfg["refresh_seconds"] = {"quality": 7, "hits": 2}

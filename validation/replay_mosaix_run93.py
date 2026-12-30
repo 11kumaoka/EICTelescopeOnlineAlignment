@@ -149,6 +149,7 @@ def prepare(folder, profile="standard", coarse_from=None, freeze=False, tracks=D
     shutil.copyfile(ORIGINAL/"pixel_mask.json",folder/"pixel_mask.json")
     shutil.copyfile(BASE/"planes.json", folder/"planes.json")
     c = read(ORIGINAL/"manifest.json")["config"]
+    c["monitoring"].update(read(Path("configs/run93.json"))["monitoring"])
     c["geometry"]["config"] = str(folder/"geometry.json")
     c["pixel_mask_file"] = str(folder/"pixel_mask.json")
     c["output_directory"] = str(folder/"runs")

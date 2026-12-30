@@ -19,6 +19,8 @@ bash run.sh --config configs/run93.json
 | [configs/run93.json](../configs/run93.json) | 実測6層。ビーム順は P01・00・02・06・03・04。ファイル名が 05 の入力は P06 です。対応する Chip 名とマスクを指定しています。 |
 | [configs/run70.json](../configs/run70.json) | 実測5層の入力例。L0〜4 の取得、Tracking、Monitoring、ROOT 出力を行う構成です。 |
 
+時間による Event Identification では `unfolder.recovery_min_layers` が Tracking 対象の層数を超えると、起動前にエラーになります。例えば4層で通常5層・救済4層の設定は使用できます。通常の再構成と各 Set の再 Tracking では、イベント識別、クラスタリング、Seed、CKF、採用条件の設定を共通の処理で生成します。再 Tracking は Set ごとの Geometry と出力先を使用します。
+
 ## Monitoring の負荷と更新間隔
 
 通常は画面上部の `Per tab` のままで使えます。表示中のタブに必要なデータだけを読み、バックグラウンドに回ったページでは自動更新を止めます。タブの切り替え時には同じ Snapshot を利用します。手動の Refresh は従来どおり対象タブだけを更新します。Pause 中でも、未表示のタブを開くと独立した集計データを初回だけ取得することがあります。
@@ -77,7 +79,25 @@ bash run.sh --config configs/beam.json --run 123 \
 
 検出器モデルは6層、各12タイル、ビーム軸は Global +X です。5層読み出しでは Geometry に6層を記述したまま `daq_planes` を省き、`active_layers` で読み出し範囲を指定します。6層を読み出してそのうち5層以上の測定点を使う設定と、5層しか読み出さない構成は異なります。反復 Alignment には6層の読み出しと Tracking が必要です。`"sets": false` または `--no-sets` で取得と再構成だけを実行できます。
 
+### Event display に残すイベント
+
+設定 JSON の最上位に次の項目を追加できます。各組は取得時の TF 番号と、その TF 内のイベント番号です。どちらも 0 から数えます。
+
+```json
+{
+  "monitoring": {
+    "example_events": [[6371, 0], [42348, 1]]
+  }
+}
+```
+
+Acquisition と Final でそれぞれ該当するイベントを直近200件の範囲外でも一覧に残し、★で示します。Final でも Set 内で振り直した TF 番号は使用しません。再構成でイベント番号が変わると、同じ番号が同じ Hit の集合を表すとは限りません。指定は表示用で、Track の選別には影響しません。
+
+Run 93 の14件は `configs/run93.json` で指定しています。省略時や空配列では固定しません。設定内の `run` を `--run` で別の番号に変更した場合も固定を解除します。過去の Run の設定はそのまま保たれ、指定がない旧 manifest から再表示する際に Run 番号による自動選択は行いません。
+
 ## 同期とライブ入力
+
+Periodic Trigger 方式では、MXCR ヘッダーの対象外タイルからの DATA を `unconfigured_tile` として監査ログと該当する層の品質情報に記録します。この理由だけで Hit や TF を削除することはありません。
 
 既定の `sync_mode` は `periodic-trigger` です。Window ID が逆転した区間は全有効層で除外します。変更する場合は `skip_reversed_stf` を指定します。ヒットで同期する場合は `sync_mode` を `hit-correlation` とし、`reference_layer` と `tf_width_us` を指定できます。TF 幅の既定は 600 µs で、積分窓の整数倍にします。
 

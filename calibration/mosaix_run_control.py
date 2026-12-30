@@ -20,7 +20,8 @@ import tempfile
 import time
 import uuid
 
-from calibration.reconstruction.mosaix import PODIO_COLLECTIONS
+from calibration.reconstruction.mosaix import (PODIO_COLLECTIONS, alignment_selection,
+                                              split_parameters, tracking_parameters)
 from geometry.mosaix import Geometry, encode
 
 REPO = Path(__file__).resolve().parents[1]
@@ -208,9 +209,19 @@ def _validate(c):
         # its own minimum number of distinct full-layer parent TFs.
     monitoring = c["monitoring"]
     optional = ("builder_acquisition", "snapshot_interval_seconds", "snapshot_timing",
-                "compact_diagnostics", "full_snapshot_every")
+                "compact_diagnostics", "full_snapshot_every", "example_events")
     _fields(monitoring, "reference_layer snapshots" +
             "".join(" " + key for key in optional if isinstance(monitoring, dict) and key in monitoring))
+    examples = monitoring.get("example_events", [])
+    if not isinstance(examples, list):
+        raise ValueError("monitoring.example_events must be a list of [TF ID, event ID] pairs")
+    for pair in examples:
+        if not isinstance(pair, list) or len(pair) != 2:
+            raise ValueError("Expected [TF ID, event ID] in monitoring.example_events")
+        for index in pair:
+            _integer(index, 0, 2**64 - 1)
+    if len(set(map(tuple, examples))) != len(examples):
+        raise ValueError("Duplicate monitoring.example_events")
     if "full_snapshot_every" in monitoring:
         _integer(monitoring["full_snapshot_every"], 1, 32)
     for key in ("builder_acquisition", "snapshot_timing", "compact_diagnostics"):
@@ -241,17 +252,17 @@ def _parameters(c, run):
     # Values are resolved JANA parameters, never shell arguments.
     files = {key: str(run / name) for key, name in ARTIFACTS.items()}
     source = "telescope_zmq_source:"
-    selection = {}
+    mask = None
     if "layers" in c["tracking"] or c["alignment"].get("min_layers") == 5:
         mask = sum(1 << i for i in c["tracking"].get("layers", c["active_layers"]))
-        selection = {"MosaixTimeframeSplitter:tracking_layer_mask": mask,
-                     "MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask": mask,
-                     "MosaixSplitting:alignmentConfig": str(run / "alignment.json")}
-    elif _five_planes(c):
-        selection = {"MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask": 31,
-                     "MosaixSplitting:alignmentConfig": str(run / "alignment.json")}
-    if c["alignment"].get("online") or {"mode", "fixed_layers"} & c["alignment"].keys():
-        selection["MosaixSplitting:alignmentConfig"] = str(run / "alignment.json")
+    use_alignment = (mask is not None or _five_planes(c) or c["alignment"].get("online")
+                     or {"mode", "fixed_layers"} & c["alignment"].keys())
+    selection = split_parameters(c, layer_mask=mask,
+                                 alignment_file=run / "alignment.json" if use_alignment else None,
+                                 pixel_mask=run / "pixel_mask.json" if "pixel_mask_file" in c else None)
+    if mask is None and _five_planes(c):
+        # Older five-plane manifests only set the alignment mask.
+        selection["MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask"] = 31
     if c["alignment"].get("online"):
         alignment_source = {source + "alignment_mailbox": str(run / "mailbox"),
                             source + "mosaix_measured": 1,
@@ -261,16 +272,7 @@ def _parameters(c, run):
                             source + "alignment_first_sequence": str(2**64 - 1),
                             source + "alignment_global_y_mm": 0}
     if "integration_window_ps" in c:
-        width = c["integration_window_ps"]
-        selection[source + "integration_window_ps"] = width
-        selection["MosaixTimeframeSplitter:timeResolution_MOSAIX"] = width / 1000
-        selection["MosaixSplitting:MosaixHitReconstruction:timeResolution"] = width / 1000
-    if "beam_q_over_p" in c["tracking"]:
-        selection["MosaixSplitting:MosaixSeeds:beamQOverP"] = c["tracking"]["beam_q_over_p"]
-    if "max_raw_hits_per_tf" in c:
-        selection["MosaixTimeframeSelection:max_raw_hits_per_tf"] = c["max_raw_hits_per_tf"]
-    if "pixel_mask_file" in c:
-        selection["MosaixSplitting:MosaixHitReconstruction:pixel_mask_file"] = str(run / "pixel_mask.json")
+        selection[source + "integration_window_ps"] = c["integration_window_ps"]
     if "max_set_seconds" in c["alignment"]:
         from calibration.alignment.measured_online import set_windows
         selection["MosaixMille:maxSetWindows"] = set_windows(c["alignment"]["max_set_seconds"])
@@ -298,14 +300,9 @@ def _parameters(c, run):
         source + "run_id": run.name,
         source + "run_number": c["run_number"],
         **{source + key + "_file": files[key] for key in ("ready", "progress", "eos")},
-        "MosaixSplitting:MosaixHitReconstruction:enableClustering": int(c["clustering"]),
-        "mosaix_split_timeframes": 1,
-        **{"MosaixTimeframeSplitter:" + k: v for k, v in c["unfolder"].items()},
-        "mosaix_seed_tracks": 1,
-        "MosaixTracking:MosaixCKF:Chi2CutOff": c["tracking"]["chi2_cut_off"],
+        **tracking_parameters(c["tracking"]["chi2_cut_off"]),
         "mosaix_child_audit:output": files["children"],
         "mosaix_tracking_audit:output": files["tracks"],
-        "MosaixSplitting:eventAlignment": 1,
         **alignment_source,
         "MosaixMille:output": files["alignment"],
         "MosaixMille:versioned": 1,
@@ -503,12 +500,7 @@ def configure(config_file, *, reprocess_of=None):
                 policy_file = run / "measured_policy.json"
                 _save(policy_file, policy_document(a))
                 manifest["sha256"][policy_file.name] = _digest(policy_file)
-            if c["alignment"].get("min_layers") == 5:
-                model["min_layers"] = 5
-                if c["alignment"].get("require_endpoints"):
-                    model["require_endpoints"] = True
-                if a.get("max_outliers"):
-                    model["max_outliers"] = 1
+            model.update(alignment_selection(a))
             _save(alignment, model)
             manifest["sha256"][alignment.name] = _digest(alignment)
         _save(run / "manifest.json", manifest)

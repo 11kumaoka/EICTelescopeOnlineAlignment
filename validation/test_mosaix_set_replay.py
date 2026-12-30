@@ -172,6 +172,7 @@ class SetReplayTest(unittest.TestCase):
         acquisition = dict(
             integration_window_ps=25_000_000, clustering=False, max_raw_hits_per_tf=0,
             tracking=dict(beam_q_over_p=.25, recovery='seeds'), alignment=dict(min_layers=6),
+            monitoring=dict(example_events=[[40, 0], [41, 1], [42, 0], [43, 0]]),
             unfolder=dict(search_time_ns=1200, min_track_hits=4, search_window_range=2,
                           event_identification='time', max_initial_slope=.2, max_residual=5.,
                           recovery_min_layers=3, min_coincident_layers=4))
@@ -198,6 +199,42 @@ class SetReplayTest(unittest.TestCase):
         self.assertFalse({'min_layers', 'max_outliers', 'require_endpoints'} & alignment.keys())
         meta = json.loads((final/'provenance.json').read_text())
         self.assertEqual((meta['shortSeeds'], meta['tileRetry'], meta['integrationWindowPs']), (True, False, 25_000_000))
+        self.assertNotIn('exampleEvents', meta)
+        self.assertEqual(json.loads((final/'set.json').read_text())['exampleEvents'], [[41, 1], [42, 0]])
+
+    def test_native_replay_matches_acquisition_selection(self):
+        from calibration import mosaix_run_control as rc
+        config = json.loads((REPO/'calibration/config/mosaix_run_example.json').read_text())
+        config.update(run_number=93, integration_window_ps=25_000_500, clustering=False,
+                      max_raw_hits_per_tf=876, pixel_mask_file=str(self.mask),
+                      output_directory=str(self.root/'runs'))
+        config['tracking'].update(chi2_cut_off=42., beam_q_over_p=-.125, recovery='seeds')
+        config['unfolder'].update(max_residual=2., preferred_seed_residual_mm=.75,
+                                  search_time_ns=27500, max_initial_slope=.1)
+        config['alignment'].update(min_layers=5, require_endpoints=True, max_outliers=1,
+                                   mode='xyzrxyz', fixed_layers=[])
+        (self.root/'run.json').write_text(json.dumps(config))
+        manifest = rc.configure(self.root/'run.json')['manifest']
+        live = self.root/'runs'/manifest['run_id']
+        trial = (self.root/'trial').resolve()
+        with (patch.object(mosaix, 'environment', return_value={}),
+              patch.object(mosaix.subprocess, 'Popen', side_effect=InterruptedError) as launch,
+              self.assertRaises(InterruptedError)):
+            sr.replay(trial, self.source, self.config, live/'pixel_mask.json', **self.kwargs,
+                      acquisition=manifest['config'], seed_mm=2., preferred_mm=.75, cut=42.)
+        self.assertEqual(launch.call_args.kwargs['env']['MOSAIX_RECOVERY_TRACKING'], 'seeds')
+        flags = [arg[2:].split('=', 1) for arg in launch.call_args.args[0] if arg.startswith('-P')]
+        replay = dict(flags)
+        self.assertEqual(len(flags), len(replay), 'Duplicate JANA parameter')
+        prefixes = ('MosaixTimeframe', 'MosaixSplitting:', 'MosaixTracking:', 'mosaix_seed_tracks',
+                    'mosaix_split_timeframes', 'telescope_zmq_source:integration_window_ps')
+        expected = {k: str(v) for k, v in manifest['parameters'].items() if k.startswith(prefixes)}
+        # The two processes own separate files with the same alignment selection.
+        expected['MosaixSplitting:alignmentConfig'] = str(trial/'alignment.json')
+        self.assertEqual({k: v for k, v in replay.items() if k.startswith(prefixes)}, expected)
+        self.assertEqual(json.loads((live/'alignment.json').read_text()),
+                         json.loads((trial/'alignment.json').read_text()))
+        self.assertEqual((manifest['parameters']['MosaixMille:versioned'], replay['MosaixMille:versioned']), (1, '0'))
 
     def test_residual_projection_uses_corrected_tile_and_layer(self):
         self.config['flip_layers_x'] = [3]
@@ -305,6 +342,12 @@ class SetReplayTest(unittest.TestCase):
 
         frames = [Frame(eventID=i) for i in range(2)]
         with patch.object(sr, 'verify_frame') as check:
+            with patch('visualization.mosaix.event_monitor.LIMIT', 1):
+                self.assertEqual(len(sr._verify_frames(self.root, spec, frames)), 1)
+                for tf, expected_count in ((1, 1), (42, 2)):
+                    saved = sr._verify_frames(self.root, dict(spec, exampleEvents=[[tf, 0]]), frames)
+                    self.assertEqual(len(saved), expected_count)
+            check.reset_mock()
             offsets = sr._verify_frames(self.root, spec, frames)
             self.assertEqual(len(offsets), 2)
             with (self.root/'children.jsonl').open('rb') as journal:

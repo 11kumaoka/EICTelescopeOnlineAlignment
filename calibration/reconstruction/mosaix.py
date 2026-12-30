@@ -17,6 +17,45 @@ PODIO_COLLECTIONS = ('EventHeader', 'MosaixRawHits', 'MosaixRecHits', 'MosaixMea
                      'MosaixTrackParameters', 'MosaixTracks', 'MosaixTrackLinks')
 
 
+def tracking_parameters(cut):
+    """Native tracking options shared by acquisition and all reconstruction passes."""
+    return {'mosaix_seed_tracks': 1, 'MosaixSplitting:eventAlignment': 1,
+            'MosaixTracking:MosaixCKF:Chi2CutOff': cut}
+
+
+def split_parameters(config, *, pixel_mask=None, alignment_file=None, layer_mask=None):
+    """Translate resolved reconstruction settings to JANA without changing the manifest."""
+    params = {
+        'mosaix_split_timeframes': 1,
+        'MosaixSplitting:MosaixHitReconstruction:enableClustering': int(config['clustering']),
+        **{'MosaixTimeframeSplitter:' + key: value for key, value in config['unfolder'].items()},
+    }
+    if layer_mask is not None:
+        params['MosaixTimeframeSplitter:tracking_layer_mask'] = layer_mask
+        params['MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask'] = layer_mask
+    if alignment_file is not None:
+        params['MosaixSplitting:alignmentConfig'] = str(alignment_file)
+    if pixel_mask is not None:
+        params['MosaixSplitting:MosaixHitReconstruction:pixel_mask_file'] = str(pixel_mask)
+    if 'integration_window_ps' in config:
+        width_ns = config['integration_window_ps'] / 1000
+        params['MosaixTimeframeSplitter:timeResolution_MOSAIX'] = width_ns
+        params['MosaixSplitting:MosaixHitReconstruction:timeResolution'] = width_ns
+    if 'beam_q_over_p' in config['tracking']:
+        params['MosaixSplitting:MosaixSeeds:beamQOverP'] = config['tracking']['beam_q_over_p']
+    if 'max_raw_hits_per_tf' in config:
+        params['MosaixTimeframeSelection:max_raw_hits_per_tf'] = config['max_raw_hits_per_tf']
+    return params
+
+
+def alignment_selection(selection):
+    """Native alignment.json omits default values, including the six-hit requirement."""
+    if selection.get('min_layers') != 5:
+        return {}
+    return {key: selection[key] for key in ('min_layers', 'require_endpoints', 'max_outliers')
+            if selection.get(key)}
+
+
 def podio_options(directory):
     return [f'-Ppodio:output_file={directory}/reconstructed.root',
             '-Ppodio:output_collections=' + ','.join(PODIO_COLLECTIONS)]
@@ -42,14 +81,14 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
                    f'-Pplugins=log,{source_plugin},dd4hep,evaluator,acts,algorithms_init,beam,'
                    'MosaixSplitting,MosaixTracking,MosaixMille',
                    f'-Pdd4hep:xml_files={directory}/reconstruction.xml', '-Pacts:MaterialMap=',
-                   '-Pmosaix_seed_tracks=1', '-PMosaixSplitting:eventAlignment=1',
+                   *(f'-P{k}={v}' for k, v in tracking_parameters(cut).items()),
                    f'-Ptelescope_zmq_source:alignment_first_sequence={count}',
                    f'-Ptelescope_zmq_source:alignment_volume={encode(4, 0, 0, 0)}',
                    f'-Ptelescope_zmq_source:run_id={run_id}', f'-Ptelescope_zmq_source:ready_file={ready}',
                    f'-Ptelescope_zmq_source:eos_file={directory}/eos.json',
                    f'-Pmosaix_tracking_audit:output={directory}/tracks.jsonl',
                    f'-PMosaixMille:output={directory}/mille',
-                   f'-PMosaixTracking:MosaixCKF:Chi2CutOff={cut}', *extra, 'mosaix-tf-ack:'+endpoint]
+                   *extra, 'mosaix-tf-ack:'+endpoint]
         if mxtf:
             command.insert(-1, f'-Ptelescope_zmq_source:run_number={run_number}')
             command.insert(-1, f'-Ptelescope_zmq_source:integration_window_ps={integration_window_ps}')

@@ -51,7 +51,8 @@ class TrackingTest(unittest.TestCase):
         journal(directory/'children.jsonl', [rec])
         journal(directory/'tracks.jsonl', [dict(self.fit,tfID=1,eventID=1)])
         write_json(directory/'display-offsets.json', [[0,0]])
-        display = monitor.verified_display(directory, corrected, self.spec)
+        display = monitor.verified_display(directory, corrected, dict(self.spec, exampleEvents=[[42, 1]]))
+        self.assertTrue(display["events"][0]["example"])
         write_json(self.root/'events.json', display)
         data = monitor.event_monitor(self.run)
         current = data['events'][0]

@@ -45,6 +45,8 @@ class JournalRestartTest(unittest.TestCase):
 
     def test_old_run93_example_must_not_replace_current_event(self):
         (self.root/'geometry.json').write_text(json.dumps(Geometry().config))
+        (self.root/'manifest.json').write_text(json.dumps(dict(
+            config=dict(monitoring=dict(example_events=[[6371, 0]])))))
         child = dict(run=93, tfID=6371, eventID=0, alignmentVersion=0, hits=[], recHits=[], rawHits=[])
         track = dict(tfID=6371, eventID=0, resolvedTracks=[], trackingDiagnostics=dict(seedCount=0))
         write(self.children, child)

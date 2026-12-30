@@ -14,7 +14,9 @@ class CompactEventTest(unittest.TestCase):
         self.addCleanup(work.cleanup)
         self.root = Path(work.name)
         (self.root / 'geometry.json').write_text(json.dumps(Geometry().config))
-        (self.root / 'manifest.json').write_text(json.dumps(dict(run_id='sample')))
+        self.manifest = self.root / 'manifest.json'
+        self.manifest.write_text(json.dumps(dict(run_id='sample',
+            config=dict(monitoring=dict(example_events=[[6371, 0]])))))
         self.append(6371)  # Run 93 example preceding the history window.
         for tf in range(7000, 7200):
             self.append(tf)
@@ -29,6 +31,25 @@ class CompactEventTest(unittest.TestCase):
         for key, record in [('children', child), ('tracks', fit)]:
             with (self.root / f'{key}.jsonl').open('a') as stream:
                 print(json.dumps(record, sort_keys=True), file=stream)
+
+    def test_only_explicit_examples_are_kept_even_for_run93(self):
+        before = monitor.event_monitor(self.root)
+        self.assertEqual([e['tf'] for e in before['events'] if e['example']], [6371])
+        self.manifest.write_text(json.dumps(dict(run_id='sample')))
+        unpinned = monitor.event_monitor(self.root)
+        self.assertEqual(len(unpinned['events']), monitor.LIMIT)
+        self.assertFalse(any(e['example'] for e in unpinned['events']))
+        self.manifest.write_text(json.dumps(dict(run_id='sample', config=dict(
+            monitoring=dict(example_events=[[7000, 0], [6371, 1]])))))
+        changed = monitor.event_monitor(self.root, compact=True)
+        self.assertEqual([e['tf'] for e in changed['events'] if e.get('example')], [7000])
+
+    def test_other_run_can_pin_its_own_event(self):
+        path = self.root / 'children.jsonl'
+        rows = [dict(json.loads(line), run=105) for line in path.read_text().splitlines()]
+        path.write_text(''.join(json.dumps(row) + '\n' for row in rows))
+        pinned = [e for e in monitor.event_monitor(self.root)['events'] if e['example']]
+        self.assertEqual([(e['run'], e['tf'], e['event']) for e in pinned], [(105, 6371, 0)])
 
     def test_saved_event_details_are_individually_readable(self):
         from visualization.mosaix.archive import pack_events

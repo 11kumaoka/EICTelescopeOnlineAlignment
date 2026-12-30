@@ -1,4 +1,4 @@
-"""Live child events and Run 93 examples in both global X–Z and X–Y."""
+"""Live child events and configured examples in both global X–Z and X–Y."""
 from collections import deque
 from contextlib import nullcontext
 from dataclasses import dataclass
@@ -21,10 +21,6 @@ from .tracking_monitor import no_track_stage, residual_um, saved_seeds, seed_sou
 
 LIMIT = 200
 RECENT = 10
-EXAMPLES = {(6371, 0), (8813, 0), (10631, 0), (50320, 0), (51286, 0),
-            (42348, 1), (10339, 0), (7935, 1), (56138, 1),
-            (99985, 0), (99906, 0), (99961, 0), (4581, 1), (99805, 0)}
-_TF = re.compile(rb'"tfID"\s*:\s*(?:' + b'|'.join(str(k).encode() for k, _ in EXAMPLES) + rb')\b')
 _LOCK = threading.Lock()
 
 
@@ -62,19 +58,20 @@ def _entry(path, offset, line, row):
 
 
 @lru_cache(maxsize=8)
-def _cursor(path, device, inode):
+def _cursor(path, device, inode, pinned):
     # One append-only cursor per journal. Never keep a file descriptor open.
-    return dict(rows={}, checkpoint=None)
+    ids = b'|'.join(str(tf).encode() for tf in sorted({tf for tf, _ in pinned}))
+    return dict(rows={}, checkpoint=None, pattern=re.compile(rb'"tfID"\s*:\s*(?:' + ids + rb')\b'))
 
 
-def examples(path):
+def examples(path, pinned):
     """Keep examples even if the user first opens the display after the run."""
     # Both journals have one tfID per record. The sorted children writer puts
     # it near the end, the tracks writer before the large CKF diagnostics.
     locate = bytes.rfind if path.name == 'children.jsonl' else bytes.find
     with _LOCK, path.open('rb', buffering=1024 * 1024) as stream:
         stat = os.fstat(stream.fileno())
-        state = _cursor(path, stat.st_dev, stat.st_ino)
+        state = _cursor(path, stat.st_dev, stat.st_ino, pinned)
         checkpoint = state['checkpoint']
         if checkpoint and checkpoint.unchanged(stat):
             return state['rows'].copy()
@@ -83,15 +80,15 @@ def examples(path):
         else:
             offset, rows = checkpoint.offset, state['rows'].copy()
         stream.seek(offset)
-        while len(rows) < len(EXAMPLES) and offset < stat.st_size:
+        while len(rows) < len(pinned) and offset < stat.st_size:
             line = stream.readline(stat.st_size - offset)
             if not line.endswith(b'\n'):
                 break  # A live writer may still be flushing this entry.
             pos = locate(line, b'"tfID"')
-            if pos >= 0 and _TF.match(line, pos):
+            if pos >= 0 and state['pattern'].match(line, pos):
                 row = json.loads(line)
                 key = row['tfID'], row['eventID']
-                if key in EXAMPLES:
+                if key in pinned:
                     rows[key] = _entry(path, offset, line, row)
             offset += len(line)
         state.update(rows=rows, checkpoint=JournalCheckpoint(stream, stat, offset))
@@ -187,7 +184,7 @@ def identity(child):
     return sha256(json.dumps([raw, rec], separators=(',', ':')).encode()).hexdigest()
 
 
-def project(child, fitted, geometry, tiles, seeds=None):
+def project(child, fitted, geometry, tiles, seeds=None, *, pinned=()):
     raw = []
     for cell, *_ in child['rawHits']:
         layer, tile, column, row = decode(cell)
@@ -235,7 +232,7 @@ def project(child, fitted, geometry, tiles, seeds=None):
                 seedCount=count, ckfCount=len(fitted['tracks']) if 'tracks' in fitted else None,
                 stage=no_track_stage(fitted, count), attempts=diagnostics.get('attempts', []),
                 version=child['alignmentVersion'], raw=raw, clusters=len(rec), tracks=tracks,
-                example=child['run'] == 93 and (child['tfID'], child['eventID']) in EXAMPLES,
+                example=(child['tfID'], child['eventID']) in pinned,
                 otherClusters=[cluster(i) for i in range(len(rec)) if i not in assigned])
 
 
@@ -247,6 +244,9 @@ def event_monitor(root, *, compact=False):
     directory = root / 'mille'
     require(not directory.is_symlink())
     paths.append(directory if directory.is_dir() else root)
+    manifest = root / 'manifest.json'
+    if manifest.is_file() and not manifest.is_symlink():
+        paths.append(manifest)
     sidecar = attempts_path(paths[1])
     if sidecar.exists():
         require(not sidecar.is_symlink())
@@ -284,13 +284,13 @@ def _sidecar(root):
         return {'status': 'unavailable'}
 
 
-def _acquisition(child_ref, fit_ref, geometry, tiles, seed_token, checkpoint, details):
+def _acquisition(child_ref, fit_ref, geometry, tiles, seed_token, checkpoint, pinned, details):
     child = json.loads(child_ref.read())
     fit = json.loads(fit_ref.read())
     if details:
         fit = with_attempts(fit_ref.path, fit, checkpoint)
     seeds = saved_seeds(seed_token) if 'seedCount' not in fit.get('trackingDiagnostics', {}) else None
-    return project(child, fit, geometry, tiles, seeds)
+    return project(child, fit, geometry, tiles, seeds, pinned=pinned)
 
 
 def _load(row, details=True):
@@ -445,6 +445,7 @@ def verified_display(directory, geometry, spec, *, compact=False):
     """Use the identical child/track rows just checked against the final PODIO frames."""
     model = Geometry(geometry, pose='corrected')
     tiles = [[model.tile_pose(i, t) for t in range(TILES)] for i in range(LAYERS)]
+    pinned = frozenset(map(tuple, spec.get('exampleEvents', [])))
     rows = []
     with (directory/'children.jsonl').open('rb') as children, (directory/'tracks.jsonl').open('rb') as tracks:
         for cpos, tpos in read(directory/'display-offsets.json'):
@@ -456,7 +457,7 @@ def verified_display(directory, geometry, spec, *, compact=False):
             require((child['tfID'], child['eventID']) == (fit['tfID'], fit['eventID']))
             require(child['originalTFID'] == spec['firstTF'] + child['tfID'])
             fit = with_attempts(directory/'tracks.jsonl', fit)
-            event = project(dict(child, tfID=child['originalTFID']), fit, model, tiles)
+            event = project(dict(child, tfID=child['originalTFID']), fit, model, tiles, pinned=pinned)
             event.update(version=spec['trackSetID'], set=spec['trackSetID'],
                          calibration=spec['appliedCalibrationID'], setStatus=spec['alignmentStatus'])
             # The scratch directory is reclaimed before the set is published.
@@ -519,10 +520,19 @@ def _events(root, stamps, seed_token):
             info = os.fstat(stream.fileno())
             checkpoint = JournalCheckpoint(stream, info, info.st_size)
     keys = set(sorted(children.keys() & tracks.keys())[-LIMIT:])
-    if any(child.get('run') == 93 for child in children.values()):
-        children.update(examples(root / 'children.jsonl'))
-        tracks.update(examples(root / 'tracks.jsonl'))
-        keys.update(k for k in EXAMPLES & children.keys() & tracks.keys() if children[k]['run'] == 93)
+    config = {}
+    manifest = root / 'manifest.json'
+    if manifest.is_file() and not manifest.is_symlink():
+        try:
+            config = read(manifest)['config']
+        except (OSError, KeyError, TypeError, ValueError):
+            pass
+    cutoff = config.get('tracking', {}).get('chi2_cut_off')
+    pinned = frozenset(map(tuple, config.get('monitoring', {}).get('example_events', [])))
+    if pinned:
+        children.update(examples(root / 'children.jsonl', pinned))
+        tracks.update(examples(root / 'tracks.jsonl', pinned))
+        keys.update(pinned & children.keys() & tracks.keys())
     geometry = Geometry(load_config(root / 'geometry.json'))
     transforms, planes, events = {}, {}, []
     missing = set()
@@ -540,14 +550,7 @@ def _events(root, stamps, seed_token):
             transforms[version], planes[version] = data
         events.append(dict(run=child['run'], tf=key[0], event=key[1], version=version,
                            identity=child['identity'], trackCount=tracks[key]['trackCount'],
-                           example=child['run'] == 93 and key in EXAMPLES,
+                           example=key in pinned,
                            _project=partial(_acquisition, child['source'], tracks[key]['source'],
-                                            geometry, transforms[version], seed_token, checkpoint)))
-    cutoff = None
-    manifest = root / 'manifest.json'
-    if manifest.is_file() and not manifest.is_symlink():
-        try:
-            cutoff = read(manifest)['config']['tracking']['chi2_cut_off']
-        except (OSError, KeyError, TypeError, ValueError):
-            pass
+                                            geometry, transforms[version], seed_token, checkpoint, pinned)))
     return dict(planes=planes, events=events, cutoff=cutoff)

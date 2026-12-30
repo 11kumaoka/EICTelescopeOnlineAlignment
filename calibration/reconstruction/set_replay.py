@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from calibration.alignment.mosaix_envelope import fit_air_envelope
 from calibration.mosaix_tf_audit import unsigned
-from calibration.reconstruction.mosaix import reconstruct
+from calibration.reconstruction.mosaix import alignment_selection, reconstruct, split_parameters
 from calibration.reconstruction.mosaix_podio import verify_frame
 from calibration.reconstruction.set_residuals import HIST_BINS, HIST_LIMIT_UM
 from geometry.mosaix import Geometry, LAYERS, TILES
@@ -213,7 +213,7 @@ def _offsets(stream):
 
 
 def _verify_frames(directory, spec, frames):
-    from visualization.mosaix.event_monitor import EXAMPLES, LIMIT
+    from visualization.mosaix.event_monitor import LIMIT
     with (directory / 'children.jsonl').open('rb') as children, (directory / 'tracks.jsonl').open('rb') as tracks:
         child_pos, track_pos = _offsets(children), _offsets(tracks)
         expected = {}
@@ -231,9 +231,8 @@ def _verify_frames(directory, spec, frames):
         # of order. Keep only offsets, and only use them after ROOT validation.
         keys = sorted(child_pos)
         selected = set(keys[-LIMIT:])
-        if child_pos and spec['runNumber'] == 93:
-            selected.update((tf-spec['firstTF'], event) for tf, event in EXAMPLES
-                            if (tf-spec['firstTF'], event) in child_pos)
+        pinned = {(tf-spec['firstTF'], event) for tf, event in spec.get('exampleEvents', [])}
+        selected.update(pinned & child_pos.keys())
         offsets = [(child_pos[key], track_pos[key]) for key in sorted(selected)]
         for frame in frames:
             meta = json.loads(str(frame.get_parameter('MosaixPhysicsEvent')))
@@ -315,37 +314,26 @@ def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, fir
     recovery = tracking.get('recovery', '0')
     width = config.get('integration_window_ps', 50_000_000)
     hit_limit = config.get('max_raw_hits_per_tf', 1000 if acquisition is None else 0)
-    clustering = int(config.get('clustering', True))
     unfolder = dict(config.get('unfolder', dict(event_identification='time', min_track_hits=3,
                                                 search_time_ns=50000, search_window_range=1)))
-    unfolder.update(max_residual=seed_mm, preferred_seed_residual_mm=preferred_mm,
-                    timeResolution_MOSAIX=width / 1000, tracking_layer_mask=63)
+    unfolder.update(max_residual=seed_mm, preferred_seed_residual_mm=preferred_mm)
     selection = config.get('alignment', dict(min_layers=5, require_endpoints=True, max_outliers=1))
     alignment = dict(schema='mosaix-layer-rigid-v1', active_layers=list(range(LAYERS)),
-                     target_layers=list(range(LAYERS)), fixed_layers=[], mode='xyzrxyz')
-    # In the native alignment schema, omitting min_layers means all six.
-    if selection.get('min_layers', LAYERS) == 5:
-        alignment.update({key: selection[key] for key in ('min_layers', 'require_endpoints', 'max_outliers')
-                          if selection.get(key)})
+                     target_layers=list(range(LAYERS)), fixed_layers=[], mode='xyzrxyz',
+                     **alignment_selection(selection))
     write_json(directory / 'alignment.json', alignment)
-    options = [
-        '-Pmosaix_split_timeframes=1',
-        f'-PMosaixSplitting:MosaixHitReconstruction:enableClustering={clustering}',
-        f'-PMosaixSplitting:MosaixHitReconstruction:timeResolution={width / 1000}',
-        f'-PMosaixSplitting:MosaixHitReconstruction:pixel_mask_file={mask}',
-        f'-PMosaixSplitting:alignmentConfig={directory}/alignment.json',
-        f'-PMosaixTimeframeSelection:max_raw_hits_per_tf={hit_limit}',
-        *[f'-PMosaixTimeframeSplitter:{k}={v}' for k, v in unfolder.items()],
-        '-PMosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask=63',
-        '-PMosaixMille:versioned=0',
-    ]
+    # Replay always selects the six layers, with a single local geometry version.
+    replay_config = dict(unfolder=unfolder, tracking=tracking, clustering=config.get('clustering', True),
+                         integration_window_ps=width, max_raw_hits_per_tf=hit_limit)
+    params = split_parameters(replay_config, pixel_mask=mask, alignment_file=directory / 'alignment.json',
+                              layer_mask=(1 << LAYERS) - 1)
+    params['MosaixMille:versioned'] = 0
+    options = [f'-P{k}={v}' for k, v in params.items()]
     # Omit the unused branch dump only for ephemeral trials. Final replay
     # and acquisition retain every attempt. Legacy/debug callers stay inline.
     if config.get('monitoring', {}).get('compact_diagnostics') and tracking_variant is None:
         mode = 'sidecar' if final else 'summary'
         options.append(f'-Pmosaix_tracking_audit:diagnostics={mode}')
-    if 'beam_q_over_p' in tracking:
-        options.append(f"-PMosaixSplitting:MosaixSeeds:beamQOverP={tracking['beam_q_over_p']}")
     if final and tracking_variant is not None:
         raise ValueError('Tracking comparisons cannot publish calibrations')
     if final:
@@ -370,6 +358,9 @@ def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, fir
     stats = _statistics(directory, count, run_number,
                         stable_model=model if final and status == 'STABLE' else None)
     if final:
+        examples = config.get('monitoring', {}).get('example_events', [])
+        if examples:
+            spec['exampleEvents'] = [[tf, event] for tf, event in examples if first_tf <= tf < first_tf + count]
         write_json(directory / 'set.json', dict(spec, events=stats['events'], resolvedTracks=stats['resolved'],
                                                 acceptedTracks=stats['tracks'], acceptedDigest=stats['accepted_digest']))
         log_path = directory / 'verify.log'

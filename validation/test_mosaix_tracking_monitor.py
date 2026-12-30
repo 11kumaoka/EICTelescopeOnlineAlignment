@@ -85,6 +85,8 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertEqual(tracking_monitor(self.run)['versions'], {})
 
     def test_examples_residual_and_stage(self):
+        (self.run / 'manifest.json').write_text(json.dumps(dict(
+            config=dict(monitoring=dict(example_events=[[42348, 1]])))))
         self.add_child(42348)
         self.add_track(42348)
         item = event_monitor(self.run)['events'][0]
