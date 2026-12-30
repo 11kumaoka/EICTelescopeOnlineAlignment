@@ -6,6 +6,7 @@ from mosaixReplayer.mxcr import (DATA_HEADER, HEARTBEAT_HEADER, TRIGGER_HEADER, 
 from mosaixReplayer.mxcr_export import data_record, header
 from mosaixReplayer.mxtf import project
 from mosaixReplayer.mxcr_tf import DirectTFBuilder, Policy, WindowResolver
+from mosaixReplayer.subtf_windows import record as window_record
 
 NS_MS = 1_000_000
 PROFILE = dict(info_high=1, field=0, sequence_modulus=256, flags=0)
@@ -179,10 +180,49 @@ class DirectBuilderTests(unittest.TestCase):
         self.assertEqual(window['observed_tiles'], [5, 11])
         self.assertEqual(window['explicit_empty_tiles'], [11])
         self.assertEqual(window['data_packets'], 2)
+        self.assertEqual(b.stats['unconfigured_tile'], 0)  # Header omits tiles.
         for tag, tile, word in ((1, 0, 0xe000), (192, 12, 0xe000), (0, 0, 0xe001), (0, 0, 0xa000)):
             raw = DATA_HEADER.pack(1, 1, 0, tag, tile, 0, 0, 0) + word.to_bytes(2, 'little')
             with self.assertRaises(FormatError):
                 b._packet(0, read(raw), 65536, 65536)
+
+    def test_unconfigured_tile_follows_resolved_window_and_retains_hits(self):
+        # The configured GTA 0 maps to logical tile 1, not 0.
+        mapping = [1, 0, *range(2, 12)]
+        b = DirectTFBuilder(self.policy, [mapping] * 6, self.audit.append)
+        decoder = MixedStreamDecoder()
+        timing = dict(clock_hz=40_000_000, sync_interval_cycles=2000)
+        list(decoder.feed(header(dict(tiles=['UTA[0,0,0]'], acquisition=timing))))
+        for layer in range(6):
+            b.header(layer, decoder.header)
+        self.pair(b, 1, [65534] * 6)
+        self.observer(b, 0, packet(65534, tile=0))
+        self.pair(b, 2, [65536] * 6)
+        self.observer(b, 0, packet(65536, tile=1))
+        self.pair(b, 3, [65538] * 6)
+        self.observer(b, 0, packet(65537, tile=1))  # Arrives late but still belongs to TF 2.
+        self.observer(b, 1, packet(65538, pixels=(), tile=1))
+        self.pair(b, 4, [65540] * 6)
+        for layer in range(6):
+            self.observer(b, layer, heartbeat(65542))
+        docs = [doc for doc, _ in b.ready(5 * NS_MS)]
+        self.assertEqual([project(doc, 50_000_000)['hits'] for doc in docs],
+                         [[[0, 1, 38, 5, 0]], [[0, 0, 38, 5, 0], [0, 0, 38, 5, 1]], []])
+        issues = [[row['quality']['issues'] for row in window_record(doc, range(6), 0, 'test')['layers'][:2]]
+                  for doc in docs]
+        self.assertEqual(issues, [[[], []], [['unconfigured_tile'], []], [[], ['unconfigured_tile']]])
+        self.assertEqual(b.stats['unconfigured_tile'], 3)
+        entries = [r for r in self.audit if r['kind'] == 'unconfigured_tile']
+        self.assertEqual([(r['layer'], r['gta'], r['logical_tile'], r['window']) for r in entries],
+                         [(0, 1, 0, 65536), (0, 1, 0, 65537), (1, 1, 0, 65538)])
+        # A packet received after publication belongs to the audit only.
+        self.observer(b, 0, packet(65535, tile=1), ms=6)
+        self.pair(b, 5, [65544] * 6, ms=7)
+        (next_doc, _), = b.ready(7 * NS_MS, eos=True)
+        self.assertEqual(b.stats['unconfigured_tile'], 4)
+        self.assertEqual(b.stats['post_publication_data'], 1)
+        for doc in (docs[0], next_doc):
+            self.assertEqual(doc['frame']['layers']['layer0']['issues'], [])
 
     def test_ambiguous_wrap_is_audited(self):
         audit = []

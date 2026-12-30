@@ -124,7 +124,8 @@ def _validate(c):
         raise ValueError("Unknown event identification mode")
     minimum = unfolder.get("min_coincident_layers", 5)
     _integer(minimum, 3, 6)
-    _integer(unfolder.get("recovery_min_layers", 4), 3, minimum)
+    recovery_min = unfolder.get("recovery_min_layers", 4)
+    _integer(recovery_min, 3, minimum)
     for key in ("search_time_ns", "recovery_max_residual_z_mm", "max_residual",
                 "preferred_seed_residual_mm", "max_initial_slope"):
         value = unfolder.get(key, 1)
@@ -147,10 +148,15 @@ def _validate(c):
                 or len(set(selected)) != len(selected)
                 or c["unfolder"]["min_track_hits"] > len(selected)):
             raise ValueError("Tracking requires at least four distinct readout layers and enough hits")
+    # Time clustering runs after the tracking mask. Only the recovery threshold
+    # must be reachable: a four-layer detector can still recover a five-layer cut.
+    n_tracking = len(tracking.get("layers", layers))
+    if unfolder.get("event_identification", "time") == "time" and recovery_min > n_tracking:
+        raise ValueError(f"recovery_min_layers={recovery_min} exceeds {n_tracking} tracking layers in time mode")
     recovery = tracking.get("recovery", "0")
     if recovery not in ("0", "seeds", "backward", "1"):
         raise ValueError("Expected tracking recovery mode 0, seeds, backward or 1")
-    if recovery != "0" and len(tracking.get("layers", layers)) != 6:
+    if recovery != "0" and n_tracking != 6:
         raise ValueError("Tracking recovery requires six tracking layers")
     beam = tracking.get("beam_q_over_p", -1.)
     if type(beam) not in (int, float) or not 0 < abs(beam) < math.inf:
@@ -172,7 +178,7 @@ def _validate(c):
         raise ValueError("max_outliers=1 requires both endpoints")
     if "min_layers" in alignment:
         _integer(alignment["min_layers"], 5, 6)
-        if len(tracking.get("layers", layers)) != 6:
+        if n_tracking != 6:
             raise ValueError("min_layers requires six tracking layers")
     _integer(c["alignment"]["accepted_tracks_per_batch"])
     if "max_set_seconds" in alignment:
@@ -186,7 +192,7 @@ def _validate(c):
             raise ValueError("Timed track sets require ordered single-worker time events, "
                              "builder acquisition offsets and no post-run fit_only")
     if alignment.get("online") or "fixed_layers" in alignment or "mode" in alignment:
-        if len(tracking.get("layers", layers)) != 6:
+        if n_tracking != 6:
             raise ValueError("Measured rigid alignment requires all six tracking layers")
         if alignment.get("fit_only"):
             raise ValueError("Online alignment and post-run Fit only are mutually exclusive")

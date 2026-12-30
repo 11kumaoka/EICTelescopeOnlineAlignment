@@ -119,6 +119,48 @@ class ArchiveTest(unittest.TestCase):
         self.assertEqual(base64.b64decode(data["/latest.json"]), self.index.read_bytes())
         self.assertEqual(base64.b64decode(data["/" + self.root.name]), self.root.read_bytes())
 
+    def test_completed_capture_requires_every_feed_and_verified_set_display(self):
+        self.state.write_text(json.dumps(dict(run_id=self.run.name, state="completed", ended_at="now")))
+        (self.run / "set_alignment").mkdir()
+        bundle = self.run / "jsroot.js"
+        bundle.write_bytes(b"/* pinned bundle */")
+        (self.run / "LICENSE").write_text("License")
+        journal = self.run / "children.jsonl"
+        journal.write_bytes(b"retained")
+        events = dict(events=[], final=dict(run_id=self.run.name, events=[]))
+        feeds = {"/events.json": events, "/subtf.json": self.meta,
+                 "/tracking.json": dict(versions={}, pending=0, unread=False),
+                 "/set_alignment.json": dict(runs=[dict(schema=server.SET_SCHEMA,
+                    run_id=self.run.name, state="COMPLETED", sets=[])])}
+
+        def feed(route, *args):
+            result = feeds.get(route, {"runs": []})
+            if isinstance(result, Exception):
+                raise result
+            return result
+
+        with patch.object(server, "BUNDLE", bundle), patch.object(server, "SHA256", hashlib.sha256(
+                bundle.read_bytes()).hexdigest()), patch.object(server, "feed", feed), \
+                contextlib.redirect_stderr(io.StringIO()):
+            for i, (route, failure) in enumerate((
+                ("/events.json", ValueError("broken journal")), ("/events.json", None),
+                ("/events.json", dict(events=[], final=dict(status="unavailable"))),
+                ("/subtf.json", dict(self.meta, timeframes=1)), ("/tracking.json", dict(pending=1)),
+                ("/set_alignment.json", dict(runs=[])))):
+                target = self.run / f"attempt-{i}.html"
+                with patch.dict(feeds, {route: failure}), self.assertRaisesRegex(RuntimeError, "Partial monitoring"):
+                    archive.export(self.run, target, require_complete=True)
+                self.assertFalse(target.exists())
+                partial = target.with_suffix(".partial.html").read_text()
+                self.assertNotIn("· Replay completed · Read only", partial)
+                self.assertIn("archive-data", partial)
+                self.assertEqual(journal.read_bytes(), b"retained")
+            target = self.run / "monitor.html"
+            saved = archive.export(self.run, target, require_complete=True)
+            self.assertIn("Replay completed", target.read_text())
+            self.assertEqual(saved, archive.SavedMonitor(self.run.name, self.meta["timeframes"],
+                                                        hashlib.sha256(target.read_bytes()).hexdigest()))
+
     def test_completed_acquisition_does_not_hide_failed_or_missing_alignment(self):
         self.state.write_text(json.dumps(dict(run_id=self.run.name, state="completed", ended_at="now")))
         root = self.run / "set_alignment"

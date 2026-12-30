@@ -80,6 +80,7 @@ class _Window:
     hits: list = field(default_factory=list)
     late_hits: list = field(default_factory=list)
     duplicate: bool = False
+    unconfigured_tile: bool = False
 
 
 @dataclass
@@ -298,6 +299,13 @@ class DirectTFBuilder:
             pixels = []
         else:
             pixels = decode(packet, verify_checksum=True, profile='plane0-20261217')['pixels']
+        logical = state.gtas[packet.tile_raw]
+        unconfigured = logical not in state.enabled_tiles
+        if unconfigured:
+            # Count each resolved DATA packet, even a duplicate or one received
+            # after publication. Only its own Window can flag a published TF.
+            self.report(layer, 'unconfigured_tile', window=absolute, offset=packet.offset,
+                        gta=packet.tile_raw, logical_tile=logical, record_kind=packet.kind)
         late = preceding is not None and absolute < preceding
         if late:
             self.stats['data_older_than_preceding_trigger'] += 1
@@ -321,7 +329,8 @@ class DirectTFBuilder:
             raise ValueError('Too many DATA packets awaiting publication')
         window.packets.add(packet.raw)
         self.buffered_packets += 1
-        logical = state.gtas[packet.tile_raw]
+        if unconfigured:
+            window.unconfigured_tile = True
         window.observed.add(logical)
         if not pixels:
             window.empty.add(logical)
@@ -391,6 +400,8 @@ class DirectTFBuilder:
                     continue
                 if window.duplicate:
                     issues.add('duplicate_data')
+                if window.unconfigured_tile:
+                    issues.add('unconfigured_tile')
                 relative = absolute - state.window_shift
                 found.append(dict(absolute_window=absolute, relative_window=relative,
                                   data_packets=len(window.packets),

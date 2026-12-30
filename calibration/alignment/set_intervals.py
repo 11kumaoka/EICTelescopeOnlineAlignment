@@ -2,6 +2,7 @@
 from contextlib import ExitStack
 from decimal import Decimal
 import hashlib
+from itertools import islice
 import json
 from pathlib import Path
 import time
@@ -104,9 +105,13 @@ def _parents(run, manifest, finished):
                         _require(frame["timeframe_id"] == seq == tick["timeframe_id"]
                                  and len(frame["hits"]) == parents[seq]["hits"]
                                  and tick["run_id"] == rid and tick["run_number"] == number
-                                 and tick["offset"] > previous, f"Invalid MXTF or clock at TF {seq}")
+                                 and type(tick["offset"]) is int and tick["offset"] > previous,
+                                 f"Invalid MXTF or clock at TF {seq}")
                         previous = tick["offset"]
-                        yield seq, previous, sum(group.values()), start, raw
+                        stop = tick.get("end_offset")
+                        _require(stop is None or type(stop) is int and stop >= previous,
+                                 f"Invalid acquisition end at TF {seq}")
+                        yield seq, previous, stop, sum(group.values()), start, raw
                         del parents[seq]
                         events.pop(seq, None)
                         seq += 1
@@ -115,6 +120,39 @@ def _parents(run, manifest, finished):
             if not progress:
                 _require(not closed, f"Missing records at TF {seq}")
                 time.sleep(.05)
+
+
+def _legacy_duration(run, manifest, tf):
+    """A pre-end_offset capture can prove the last TF width via its layer log."""
+    from mosaixReplayer.subtf_windows import FORMAT, interval
+
+    path = run/"builder/subtf-windows.jsonl"
+    if not path.is_file():
+        return None
+    # Only for timed, legacy EOS. A stopped builder may have extra unadmitted TFs.
+    with path.open("rb") as stream:
+        line = next(islice(stream, tf, None), b"")
+    if not line.endswith(b'\n'):
+        return None
+    entry = json.loads(line)
+    if (entry.get("schema") != FORMAT or entry.get("timeframe_id") != tf
+            or entry.get("run_id") != manifest["run_id"]
+            or entry.get("run_number") != manifest["config"]["run_number"]
+            or entry.get("mode") not in ("periodic-trigger", "hit-correlation")
+            or entry["mode"] == "hit-correlation" and entry.get("sync", {}).get("partial") is not False):
+        return None
+    layers = entry.get("layers", [])
+    active = manifest["config"].get("active_layers", range(6))
+    if not layers or sorted(c["layer_id"] for c in layers) != sorted(active):
+        return None
+    # In old logs the relative per-layer origins are unknown. Only a common
+    # duration proves the difference between consecutive minimum origins.
+    width = layers[0].get("n_window")
+    if type(width) is int and all(
+            c.get("n_window") == width == interval(c.get("window_begin"), c.get("window_end"))
+            for c in layers):
+        return width
+    return None
 
 
 def intervals(run, tracks=100, seconds=None, *, finished=lambda: True):
@@ -126,7 +164,7 @@ def intervals(run, tracks=100, seconds=None, *, finished=lambda: True):
     windows = None if seconds is None else set_windows(seconds, width)
     row = None
     serial = 0
-    for tf, tick, count, start, raw in _parents(run, manifest, finished):
+    for tf, tick, stop, count, start, raw in _parents(run, manifest, finished):
         if row and windows and tick - row["first_window"] >= windows:
             yield dict(row, close_reason="time", wire_sha256=digest.hexdigest())
             row = None
@@ -139,8 +177,16 @@ def intervals(run, tracks=100, seconds=None, *, finished=lambda: True):
         if row["selected"] >= tracks:
             yield dict(row, close_reason="tracks", wire_sha256=digest.hexdigest())
             row = None
+        elif windows and stop is not None and stop - row["first_window"] >= windows:
+            yield dict(row, close_reason="time", wire_sha256=digest.hexdigest())
+            row = None
     if row:
-        yield dict(row, close_reason="end", wire_sha256=digest.hexdigest())
+        reason = "end"
+        if windows and stop is None:
+            duration = _legacy_duration(run, manifest, tf)
+            if duration is not None and tick + duration - row["first_window"] >= windows:
+                reason = "time"
+        yield dict(row, close_reason=reason, wire_sha256=digest.hexdigest())
 
 
 def extract(run, row, dest):

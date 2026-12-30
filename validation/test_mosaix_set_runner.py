@@ -1,5 +1,6 @@
 """Controller tests use real journals and geometry, with deterministic ACTS and solver doubles."""
 import errno
+from contextlib import ExitStack
 from io import StringIO
 import json
 from pathlib import Path
@@ -7,10 +8,11 @@ import shutil
 import tempfile
 import threading
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from calibration.alignment import set_runner as runner
 from calibration.alignment.set_intervals import extract, intervals, read, set_windows
+from mosaixReplayer.acquisition_log import AcquisitionLog
 from research_common import REPO, digest, write_json
 from validation import run93_sets
 from visualization.mosaix.set_monitor import set_monitor
@@ -44,7 +46,7 @@ class SetTests(unittest.TestCase):
         journal(self.source/"mille/events.jsonl", [dict(run=number, run_id=self.source.name, tf=i,
                 sequence=i, event=0, version=0, tracks=[{}]*c) for i,c in enumerate(counts) if c >= 0])
         journal(self.source/"builder/acquisition.jsonl", [dict(run_number=number, run_id=self.source.name,
-                timeframe_id=i, offset=12*i) for i in range(n)])
+                timeframe_id=i, offset=12*i, end_offset=12*(i+1)) for i in range(n)])
         journal(self.source/"builder/wire.jsonl", [dict(timeframe_id=i, hits=[]) for i in range(n+1)])
         (self.source/"boundary.json").write_text(json.dumps(dict(accepted=n,run_id=self.source.name)))
 
@@ -74,13 +76,65 @@ class SetTests(unittest.TestCase):
                          [(0,2,3),(3,5,1)])
         timed = list(intervals(self.source, 100, .0012))
         self.assertEqual([(r["first_tf"],r["last_tf"],r["close_reason"]) for r in timed],
-                         [(0,1,"time"),(2,3,"time"),(4,5,"end")])
+                         [(0,1,"time"),(2,3,"time"),(4,5,"time")])
         with patch.object(runner.set_replay,"replay",self.replay), \
              patch.object(runner.set_fit,"fit_set",return_value=self.fit()) as solve:
             result = runner.Coordinator(self.source,self.output,seconds=.0012,
                                         search_cut=15.).process()
-        self.assertEqual(solve.call_count,2)
-        self.assertEqual([r["status"] for r in result["sets"]],["STABLE","STABLE","INCOMPLETE"])
+        self.assertEqual(solve.call_count,3)
+        self.assertEqual([r["status"] for r in result["sets"]],["STABLE"]*3)
+
+    def test_acquisition_end_offsets_and_partial_final_frame(self):
+        for mode in ("periodic", "hit"):
+            folder = self.base/mode
+            folder.mkdir()
+            with ExitStack() as stack:
+                clock = AcquisitionLog(stack, folder, 93, self.source.name)
+                if mode == "periodic":
+                    clock.append(dict(frame=dict(index=0, layers={
+                        "a":dict(window_begin=109, window_end=122, first_trigger_window=100),
+                        "b":dict(window_begin=210, window_end=221, first_trigger_window=200)})))
+                else:
+                    clock.append(dict(frame=dict(index=0, begin=-12, end=0,
+                                                 coverage=[dict(begin=-12, end=-2), dict(begin=-12, end=-1)])))
+            stamp = read(folder/"acquisition.jsonl")
+            self.assertEqual((stamp["offset"], stamp["end_offset"]), (9,21) if mode == "periodic" else (0,11))
+
+    def test_timed_set_closes_without_waiting_for_next_tf_and_count_wins(self):
+        self.rows([1, 1])
+        part, = intervals(self.source, 100, .0012)
+        self.assertEqual(part["close_reason"], "time")
+        self.assertEqual(next(intervals(self.source, 2, .0012))["close_reason"], "tracks")
+        self.rows([1, 1, 0])
+        self.assertEqual(next(intervals(self.source, 100, .0012)), part)
+        self.rows([1, 1])
+        path = self.source/"builder/acquisition.jsonl"
+        clock = list(map(json.loads, path.read_text().splitlines()))
+        clock[-1]["end_offset"] = 23
+        journal(path, clock)
+        self.assertEqual(next(intervals(self.source, 100, .0012))["close_reason"], "end")
+        clock[-1]["end_offset"] = 11
+        journal(path, clock)
+        with self.assertRaisesRegex(ValueError, "acquisition end"):
+            list(intervals(self.source, 100, .0012))
+
+    def test_legacy_clock_uses_only_proven_final_width(self):
+        self.rows([0,0])
+        path = self.source/"builder/acquisition.jsonl"
+        clock = list(map(json.loads, path.read_text().splitlines()))
+        for item in clock:
+            del item["end_offset"]
+        journal(path, clock)
+        self.assertEqual(next(intervals(self.source, 100, .0012))["close_reason"], "end")
+        log = path.with_name("subtf-windows.jsonl")
+        layer = dict(window_begin=10, window_end=22, n_window=12)
+        entry = dict(clock[1], schema="mosaix-subtf-windows-v1", mode="periodic-trigger",
+                     layers=[dict(layer, layer_id=i) for i in range(6)])
+        journal(log, [{}, entry, {}])
+        self.assertEqual(next(intervals(self.source, 100, .0012))["close_reason"], "time")
+        entry["layers"][1].update(window_end=21, n_window=11)
+        journal(log, [{}, entry, {}])
+        self.assertEqual(next(intervals(self.source, 100, .0012))["close_reason"], "end")
 
     def test_bad_journals_and_changed_slice_stop(self):
         part = next(intervals(self.source,1))
@@ -285,6 +339,43 @@ class SetTests(unittest.TestCase):
         self.assertEqual(coord.latest[0], -1)
         self.assertNotIn("stable_residuals", coord.progress["sets"][0])
 
+    def test_incomplete_final_counts_and_root_metadata_must_agree(self):
+        with patch.object(runner.set_replay, "replay", self.replay):
+            coord = runner.Coordinator(self.source, self.output, tracks=100)
+            tail, = coord.process()["sets"]
+        self.assertEqual((tail["status"], tail["selected"], tail["tracks"]), ("INCOMPLETE", 5, 24))
+        path = coord.root/"set-000000/calibration.json"
+        data = read(path)
+        for key, value in (("tracks", 1_000_000), ("tracks", 23), ("events", 27),
+                           ("resolved", 26), ("accepted_digest", "changed")):
+            path.write_text(json.dumps(dict(data, final={**data["final"], key:value})))
+            with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, "final replay"):
+                run93_sets.verify(self.output, self.source)
+        path.write_text(json.dumps(data))
+        self.assertEqual(run93_sets.verify(self.output, self.source)["sets"], 1)
+
+        meta = dict(sourceRunID=self.source.name, runNumber=93, trackSetID=0, firstTF=0, count=5,
+                    initialCalibrationID=coord.v0, appliedCalibrationID=tail["calibration_id"],
+                    alignmentStatus="INCOMPLETE", alignmentIteration=0, geometryHash=data["geometry_hash"],
+                    sourceWireSHA256=tail["wire_sha256"], maskSHA256=data["mask_sha256"],
+                    events=26, resolvedTracks=25, acceptedTracks=24, acceptedDigest=tail["accepted_digest"])
+        root = MagicMock()
+        file = root.TFile.Open.return_value.__enter__.return_value
+        file.TestBit.return_value = False
+        file.Get.return_value.GetString.side_effect = lambda: json.dumps(meta)
+        with patch.dict("sys.modules", ROOT=root):
+            self.assertEqual(run93_sets.verify(self.output, self.source, check_root=True)["sets"], 1)
+            file.Get.assert_called_once_with("MosaixTrackSet")
+            for key in ("acceptedTracks", "resolvedTracks", "events", "acceptedDigest", "geometryHash"):
+                with self.subTest(key=key), patch.dict(meta, {key:0}), self.assertRaisesRegex(ValueError, "ROOT"):
+                    run93_sets.verify(self.output, self.source, check_root=True)
+
+        # Legacy progress did not duplicate the events, resolved count and digest.
+        for key in ("events", "resolved", "accepted_digest"):
+            del tail[key]
+        (coord.root/"progress.json").write_text(json.dumps(coord.progress))
+        self.assertEqual(run93_sets.verify(self.output, self.source)["sets"], 1)
+
     def test_old_worker_does_not_rewind_newer_stable(self):
         a_started, c_started, a_done = (threading.Event() for _ in range(3))
         def controlled(*args, **kw):
@@ -467,7 +558,15 @@ class SetTests(unittest.TestCase):
             (self.source/item).write_text(item)
         sibling = self.source.parent/"run-93-other"
         sibling.mkdir()
-        run93_sets.compact(self.base,self.source)
+        from visualization.mosaix.archive import SavedMonitor
+        saved = SavedMonitor(self.source.name, 5, digest(self.base/"monitor.html"))
+        for invalid in (None, saved._replace(timeframes=4), saved._replace(run_id=sibling.name),
+                        saved._replace(sha256="0"*64)):
+            with self.assertRaisesRegex(ValueError, "monitoring archive"):
+                run93_sets.compact(self.base, self.source, monitor=invalid)
+            self.assertTrue((self.source/"tracks.jsonl").exists())
+            self.assertFalse((self.base/"acquisition").exists())
+        run93_sets.compact(self.base, self.source, monitor=saved)
         self.assertTrue(sibling.exists())
         for item in ("tracks.jsonl", "tracks.jsonl.attempts.zlib"):
             self.assertEqual((self.base/"acquisition"/item).read_text(), item)

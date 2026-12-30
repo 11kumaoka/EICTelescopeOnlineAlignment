@@ -1,4 +1,5 @@
 """Launch, verify and retain the final outputs of independent MOSAIX track sets."""
+import json
 from pathlib import Path
 import shutil
 import sys
@@ -28,10 +29,35 @@ def command(cfg, source, output, *, nominal=None, policy=None):
     return argv
 
 
-def verify(output, run, *, first_only=False):
+def _verify_root(path, receipt):
+    """Cross-check the committed file against its receipt in the EIC environment."""
+    import ROOT
+
+    final = receipt["final"]
+    iteration = (receipt["history"][-1]["iteration"] if receipt["status"] == "STABLE"
+                 else receipt.get("candidate_iteration", 0))
+    expected = dict(sourceRunID=receipt["run_id"], runNumber=receipt["run_number"],
+                    trackSetID=receipt["set_id"], firstTF=receipt["first_tf"],
+                    count=receipt["last_tf"]-receipt["first_tf"]+1,
+                    initialCalibrationID=receipt["initial_id"], appliedCalibrationID=receipt["calibration_id"],
+                    alignmentStatus=receipt["status"], alignmentIteration=iteration, geometryHash=receipt["geometry_hash"],
+                    sourceWireSHA256=receipt["wire_sha256"], maskSHA256=receipt["mask_sha256"],
+                    events=final["events"], resolvedTracks=final["resolved"], acceptedTracks=final["tracks"],
+                    acceptedDigest=final["accepted_digest"])
+    with ROOT.TFile.Open(str(path), "READ") as file:
+        record = file.Get("MosaixTrackSet")
+        if file.TestBit(ROOT.TFile.kRecovered) or not record:
+            raise ValueError(f"Missing or recovered ROOT set metadata: {path}")
+        actual = json.loads(str(record.GetString()))
+        if any(type(actual.get(k)) is not type(v) or actual[k] != v for k, v in expected.items()):
+            raise ValueError(f"ROOT set metadata mismatch: {path}")
+
+
+def verify(output, run, *, first_only=False, check_root=False):
     root = output/"set_alignment"
     progress = read(root/"progress.json")
-    identity = read(run/"manifest.json")["run_id"]
+    manifest = read(run/"manifest.json")
+    identity = manifest["run_id"]
     if progress["state"] != "COMPLETED" or progress["run_id"] != identity or not progress["sets"]:
         raise ValueError("Incomplete set alignment")
     initial = read(root/"initial.json")
@@ -45,6 +71,7 @@ def verify(output, run, *, first_only=False):
         if (row["set_id"] != index or row["first_tf"] != end or row["last_tf"] < end
                 or row["status"] not in ("STABLE", "GEOMETRY_CONVERGED", "NOT_CONVERGED", "INCOMPLETE")
                 or row["initial_id"] not in known or receipt["run_id"] != identity
+                or receipt["run_number"] != manifest["config"]["run_number"]
                 or any(receipt[k] != v for k, v in row.items())
                 or receipt["root_sha256"] != digest(folder/"reconstructed.root")
                 or receipt["mask_sha256"] != initial["mask_sha256"]
@@ -93,6 +120,17 @@ def verify(output, run, *, first_only=False):
                     or any(trial[k] != receipt["final"][k]
                            for k in ("events", "resolved", "tracks", "accepted_digest"))):
                 raise ValueError("Rollback does not match the initial replay")
+        # INCOMPLETE has no trial to compare. Always check the final replay
+        # against its own published counts, not the acquisition's selected count.
+        final = receipt["final"]
+        if (any(type(final.get(k)) is not int or final[k] < 0 for k in ("events", "resolved", "tracks"))
+                or final["tracks"] > final["resolved"] or (not final["events"] and final["resolved"])
+                or type(row["tracks"]) is not int or row["tracks"] != final["tracks"]
+                or not isinstance(final.get("accepted_digest"), str)
+                or any(k in row and row[k] != final[k] for k in ("events", "resolved", "accepted_digest"))):
+            raise ValueError(f"Inconsistent final replay for set {index}")
+        if check_root:
+            _verify_root(folder/"reconstructed.root", receipt)
         end = row["last_tf"]+1
         selected += row["selected"]
     if (first_only and len(progress["sets"]) != 1 or
@@ -119,7 +157,7 @@ def archive(folder, run, cfg):
         write_json(folder/"summary.json", result)
 
 
-def compact(folder, run):
+def compact(folder, run, *, monitor=None):
     """Only for a successful, fresh launcher capture after the live monitor closes."""
     folder = folder.resolve()
     run = run.resolve()
@@ -132,6 +170,11 @@ def compact(folder, run):
     result = verify(run, run)
     if result["selected"] != read(run/"verification.json")["selected"]:
         raise ValueError("Set totals disagree with acquisition")
+    # Bind the in-memory completeness check to the bytes actually saved.
+    target = folder/"monitor.html"
+    if (monitor is None or monitor.run_id != run.name or monitor.timeframes != result["timeframes"]
+            or target.is_symlink() or digest(target) != monitor.sha256):
+        raise ValueError("Refusing cleanup without a complete matching monitoring archive")
     # No globbing over the source or older runs. Only files made by this launcher.
     for name in ("manifest.json", "verification.json", "termination.json", "boundary.json"):
         shutil.copyfile(run/name, folder/name)

@@ -10,9 +10,16 @@ import json
 from pathlib import Path
 import re
 import sys
+from typing import NamedTuple
 
 from . import server
 from .event_monitor import split_events
+
+
+class SavedMonitor(NamedTuple):
+    run_id: str
+    timeframes: int
+    sha256: str
 
 
 def collect(run):
@@ -79,15 +86,49 @@ def pack_events(payload):
     for key, event in details.items():
         payload["/events.json?detail=" + key] = json.dumps(
             dict(detail=key, event=event), separators=(",", ":")).encode()
+    return summary
 
 
-def page(run, *, partial=False):
+def _problems(meta, payload, set_mode, events):
+    """Empty event lists are valid. Missing or unfinished feeds are not."""
+    for route in server.FEEDS:
+        if route not in payload or payload[route] == b"null":
+            yield route
+    if "map_base" in meta:
+        yield "incomplete ROOT maps"
+    windows = json.loads(payload.get("/subtf.json", b"null"))
+    if windows is not None and (not isinstance(windows, dict) or windows.get("run_id") != meta["run_id"]
+                                or windows.get("timeframes") != meta["timeframes"]):
+        yield "window coverage"
+    tracking = json.loads(payload.get("/tracking.json", b"null"))
+    if tracking is not None and (not isinstance(tracking, dict) or "versions" not in tracking
+                                 or tracking.get("pending") or tracking.get("unread")):
+        yield "unpaired tracking records"
+    if events is None:
+        if payload.get("/events.json", b"null") != b"null":
+            yield "invalid event display"
+    elif set_mode:
+        final = events.get("final")
+        if (not isinstance(final, dict) or not isinstance(final.get("events"), list)
+                or final.get("run_id") != meta["run_id"]):
+            yield "final event display"
+
+
+def _render(run, partial):
     run = run.resolve()
     state = server.terminal_state(run)
     if not state:
         raise ValueError("Only closed runs can be archived")
     meta, payload = collect(run)
-    pack_events(payload)
+    events = None
+    try:
+        events = pack_events(payload)
+    except (ValueError, KeyError, TypeError, IndexError, OverflowError) as error:
+        print(f"Unavailable /events.json: {error}", file=sys.stderr)
+        payload.pop("/events.json", None)
+    set_mode = server.uses_track_sets(run)
+    problems = list(_problems(meta, payload, set_mode, events))
+    del events
     bundle = server.BUNDLE.read_bytes()
     if hashlib.sha256(bundle).hexdigest() != server.SHA256:
         raise ValueError("Install the pinned JSROOT bundle with visualization/mosaix/prepare.sh")
@@ -99,8 +140,7 @@ def page(run, *, partial=False):
     def script(match):
         path = match.group(1)
         if path == "/planes.js":
-            code = server.planes_script(server.run_planes(run), server.sensor_bounds(run),
-                                        server.uses_track_sets(run))
+            code = server.planes_script(server.run_planes(run), server.sensor_bounds(run), set_mode)
         elif path == "/jsroot-7.10.1.js":
             code = bundle.decode()
         else:
@@ -118,7 +158,7 @@ def page(run, *, partial=False):
               "img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'")
     template = template.replace('<meta charset="utf-8">', '<meta charset="utf-8">\n'
                                 f'<meta http-equiv="Content-Security-Policy" content="{policy}">')
-    if state == "completed" and server.uses_track_sets(run):
+    if state == "completed" and set_mode:
         # Label this exact archived generation, even if a worker is still running.
         feed = json.loads(payload.get("/set_alignment.json", b"{}")) or {}
         runs = feed.get("runs", [])
@@ -130,19 +170,38 @@ def page(run, *, partial=False):
               "completed": "Replay completed"}[state]
     if partial and state not in ("failed", "alignment-failed"):
         status = "Capture failed · Partial results"
+    if problems:
+        if state == "completed" and not partial:
+            status = "Acquisition completed"
+        status += " · Partial monitoring: " + ", ".join(problems)
+    if state != "completed" or partial:
+        problems.append(state if not partial else "partial capture")
     message = (f"Saved snapshot #{int(meta['snapshot_id'])} · {int(meta['timeframes']):,} TF"
                f" · {status} · Read only")
     template = template.replace('id="run-state" class="monitor-warning" role="status" hidden>',
                                 'id="run-state" class="monitor-warning" role="status">' + message)
     # Inline scripts run immediately, so place them after all controls, in their original order.
     scripts.append('<template id="jsroot-license">' + html.escape(license_text) + '</template>')
-    return template.replace("</body>", "\n".join(scripts) + "\n</body>")
+    return template.replace("</body>", "\n".join(scripts) + "\n</body>"), meta, problems
 
 
-def export(run, target, *, partial=False):
-    contents = page(run, partial=partial)
-    with target.open("x", encoding="utf-8") as stream:
-        stream.write(contents)
+def page(run, *, partial=False):
+    return _render(run, partial)[0]
+
+
+def export(run, target, *, partial=False, require_complete=False):
+    contents, meta, problems = _render(run, partial)
+    if require_complete and problems:
+        target = target.with_suffix(".partial.html")
+    data = contents.encode("utf-8")
+    with target.open("xb") as stream:
+        stream.write(data)
+    if problems:
+        if require_complete:
+            raise RuntimeError(f"Partial monitoring ({', '.join(problems)}). "
+                               f"Kept source files and {target}")
+        return None
+    return SavedMonitor(meta["run_id"], meta["timeframes"], hashlib.sha256(data).hexdigest())
 
 
 if __name__ == "__main__":

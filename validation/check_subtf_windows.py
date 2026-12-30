@@ -30,10 +30,12 @@ def check(directory):
                 if index == 0:
                     first = frame['begin']
                 offset = frame['begin'] - first
+                end = max((b for a, b in bounds.values() if b > a), default=frame['begin']) - first
             else:
                 offset = min(v['window_begin'] - v['first_trigger_window'] for v in frame['layers'].values())
+                end = min(v['window_end'] - v['first_trigger_window'] for v in frame['layers'].values())
             assert timing == dict(timeframe_id=index, run_id=row['run_id'], run_number=row['run_number'],
-                                  offset=offset)
+                                  offset=offset, end_offset=end)
             assert [v['layer_id'] for v in row['layers']] == sorted(bounds)
             for layer in row['layers']:
                 a, b = bounds[layer['layer_id']]

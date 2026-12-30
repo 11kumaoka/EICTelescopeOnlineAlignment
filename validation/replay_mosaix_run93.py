@@ -239,6 +239,7 @@ def inside(folder):
         if "archive" in sets:
             os.environ["MOSAIX_RECOVERY_TRACKING"] = mode
             sp.run(run93_sets.command(sets, sets["archive"], folder), check=True)
+            run93_sets.verify(folder, Path(sets["archive"]), first_only=sets["first_set"], check_root=True)
             if sets.get("compare_tracking"):
                 from validation.run93_tracking import compare
                 compare(Path(sets["archive"]), folder, folder/"tracking-comparison.json")
@@ -277,7 +278,7 @@ def inside(folder):
     removed = check_intervals(run/"builder", 100000, transport["frames"],
                               transport["skipped_reversed_stf"])
     if sets:
-        result = run93_sets.verify(run, run)
+        result = run93_sets.verify(run, run, check_root=True)
         check(result["selected"] == report["selected"], "Acquisition counts differ")
         summary = dict(profile="iterative", replay_seconds=elapsed, **result,
                        excluded_trigger_ids=removed, acquisition_resolved=report["tracks"])
@@ -476,7 +477,7 @@ def host(args):
             run = run or folder/"runs"/read(folder/"configured.json")["run_id"]
             if sets or args.no_monitor or server is None or server.poll() is not None:
                 from visualization.mosaix.archive import export
-                export(run, (folder/"monitor.html").resolve())
+                saved = export(run, (folder/"monitor.html").resolve(), require_complete=True)
             if sets:
                 run93_sets.archive(folder, run, sets)
                 clean = not sets["debug"]
@@ -507,7 +508,7 @@ def host(args):
             server.terminate()
             server.wait(timeout=5)
         if clean:
-            run93_sets.compact(folder, run)
+            run93_sets.compact(folder, run, monitor=saved)
 
 
 if __name__=="__main__":

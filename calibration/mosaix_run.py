@@ -231,7 +231,7 @@ def verify(folder, run, config, workflow, report, transport):
         result["excluded_trigger_ids"] = check_intervals(
             run/"builder", None, frames, skipped, config["active_layers"], counters=counters, bounds=bounds)
     if workflow["sets"]:
-        totals = set_outputs.verify(run, run)
+        totals = set_outputs.verify(run, run, check_root=True)
         check(totals["selected"] == result["selected"], "Set selection totals differ")
         result.update(totals)
     return result
@@ -300,9 +300,9 @@ def host(args):
             failed_capture(folder, proc.returncode)
         run = folder/"runs"/read(folder/"configured.json")["run_id"]
         from visualization.mosaix.archive import export
-        export(run, (folder/"monitor.html").resolve())
         if workflow["sets"]:
             set_outputs.archive(folder, run, workflow["sets"])
+        saved = export(run, folder/"monitor.html", require_complete=True)
     except KeyboardInterrupt:
         if proc.poll() is None:
             proc.send_signal(signal.SIGINT)
@@ -313,7 +313,7 @@ def host(args):
             server.terminate()
             server.wait(timeout=5)
     if workflow["sets"] and not args.debug:
-        set_outputs.compact(folder, run)
+        set_outputs.compact(folder, run, monitor=saved)
     print("Monitoring archive", (folder/"monitor.html").resolve(), flush=True)
     if not args.no_monitor and sys.platform == "darwin":
         sp.run(["open", str(folder/"monitor.html")], check=False)

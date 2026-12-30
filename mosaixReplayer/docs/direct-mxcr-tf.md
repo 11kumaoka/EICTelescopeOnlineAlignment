@@ -102,9 +102,15 @@ DATA, a hit-free TF has occupancy `unknown`. A hit-free TF is reported as
 `empty` only when all owned windows have explicit Empty DATA for every
 tile and the grace conditions are met.
 
-For per-layer quality, `duplicate_data` follows its resolved Window, even
-when a duplicate arrives late. Diagnostics without a resolved Window, such
-as `window_unresolved`, follow the local Trigger interval in which the
+If the MXCR header specifies `tiles`, each resolved DATA packet from an
+unlisted GTA is counted and audited as `unconfigured_tile`, including Empty
+DATA. The audit records the raw GTA, logical tile, layer, offset and absolute
+Window. The builder retains the hits under the usual duplicate and lateness
+rules. Omitting `tiles` leaves all twelve GTAs enabled.
+
+For per-layer quality, `duplicate_data` and `unconfigured_tile` follow their
+resolved Window, even when DATA arrives late. Diagnostics without a resolved
+Window, such as `window_unresolved`, follow the local Trigger interval in which the
 record was received. The audit field `receipt_trigger_id` identifies its
 opening Trigger. Issues from skipped or unclosed intervals remain in the
 audit and do not flag earlier TFs waiting for publication.

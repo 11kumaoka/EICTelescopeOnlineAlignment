@@ -134,6 +134,29 @@ class ConfigureTests(unittest.TestCase):
     def test_switch(self):
         self.invalid("clustering", ["false", 1, None])
 
+    def test_time_recovery_needs_enough_enabled_tracking_layers(self):
+        from calibration import mosaix_run as launcher
+        profile = dict(run=105, geometry=str(rc.REPO / self.c["geometry"]["config"]),
+                       tracking=dict(layers=[0, 2, 3, 5]), unfolder=dict(recovery_min_layers=5))
+        self.file.write_text(json.dumps(profile))
+        args = launcher.arguments(["--config", str(self.file), "--live", "--check"])
+        with self.assertRaisesRegex(ValueError, "recovery_min_layers=5.*4 tracking layers"):
+            launcher.preflight(args)
+
+        # A primary five-layer requirement remains usable via four-layer recovery.
+        self.c["tracking"]["layers"] = [0, 2, 3, 5]
+        rc._validate(self.c)
+        self.c["unfolder"]["recovery_min_layers"] = 5
+        with self.assertRaisesRegex(ValueError, "recovery_min_layers"):
+            rc._validate(self.c)
+        self.c["unfolder"]["event_identification"] = "track"
+        rc._validate(self.c)
+        self.c["tracking"].pop("layers")
+        self.c["active_layers"] = list(range(5))
+        self.c["unfolder"].update(event_identification="time", min_coincident_layers=6, recovery_min_layers=6)
+        with self.assertRaisesRegex(ValueError, "recovery_min_layers=6.*5 tracking layers"):
+            rc._validate(self.c)
+
     def test_any_five_of_six(self):
         alignment = self.c["alignment"]
         self.invalid("alignment", [dict(alignment, min_layers=x) for x in (4, 7, True, 5.0)])

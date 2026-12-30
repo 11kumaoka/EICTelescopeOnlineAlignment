@@ -261,7 +261,9 @@ class Coordinator:
             if not root.stat().st_size or digest(stream) != row["wire_sha256"]:
                 raise ValueError("Missing ROOT output or changed input")
             record = dict(row, status=status, reason=reason, calibration_id=cid,
-                          positions=_positions(geometry), tracks=stats["tracks"])
+                          positions=_positions(geometry), tracks=stats["tracks"],
+                          events=stats["events"], resolved=stats["resolved"],
+                          accepted_digest=stats["accepted_digest"])
             if status == "STABLE":
                 histograms = stats.pop("stable_residuals", None)
                 if not valid_residuals(histograms):

@@ -95,7 +95,8 @@ bash run.sh --config configs/beam.json --run 123 --live
 - `monitor.html` で取得と最終結果、`alignment.html` で各 Set の反復を確認できます。後者は反復 Alignment が有効な場合に作成します。
 - 取得側の Geometry は v0 に固定します。各 Set は開始時点で利用できる直前の STABLE を初期値とし、その Set の TF だけで再 Tracking とフィットを繰り返します。χ² を新しい収束条件には使いません。
 - `set_alignment/set-*/` に各 Set の最終 ROOT と `calibration.json` を保存します。各 Set の収束状態は個別に記録されます。Tracks の residual は検証済み STABLE の最終再構成から集計します。
-- 成功時は出力検証と HTML 保存の後に反復用の一時データを削除します。`--debug` で中間結果も残せます。反復しない場合の ROOT は `runs/run-*/reconstructed.root` です。
+- `INCOMPLETE` を含む全 Set で最終再構成の Track 数などを検証します。EIC 環境では ROOT ファイルの `MosaixTrackSet` とも照合します。
+- 監視データの保存内容、Run ID、TF 数、保存した HTML のハッシュを確認してから、取得用の一時データを削除します。`--debug` で中間結果も残せます。反復しない場合の ROOT は `runs/run-*/reconstructed.root` です。
 - `inputs.json`、`run.json`、`workflow.json`、`geometry.json`、`pixel_mask.json` で実行条件を確認できます。問題があった場合は同じフォルダ内の各プロセスのログを確認してください。
 
 過去の Run 93 との厳密な比較や専用の回帰試験には従来の `bash validation/start_run93_recovery.sh` を使えます。
@@ -109,7 +110,9 @@ bash run.sh --config configs/beam.json --run 123 --live
 | STABLE | 検証済みの収束値 | 開始時に利用可能な後続 Set の初期値 |
 | GEOMETRY_CONVERGED | その Set の収束値 | なし |
 | NOT_CONVERGED | 条件を満たす最良の暫定値、なければその Set の初期値 | なし |
-| INCOMPLETE | 取得終了時に本数に達しなかった端数。フィットせずその Set の初期値を使用 | なし |
+| INCOMPLETE | 取得終了時に本数・指定された時間のどちらにも達しなかった端数。フィットせずその Set の初期値を使用 | なし |
+
+`--set-seconds` を使うと、最後の TF の終了が時間上限ちょうどでもフィット対象になります。本数も同時に満たしたときの終了理由は `tracks` です。Hit 同期の最終 TF は実際の取得範囲だけで判定します。旧データで終了時刻の記録がなければ各層の Window 記録を参照し、時間到達を確認できない端数は `INCOMPLETE` とします。既定は時間上限なしです。
 
 初期値にできる STABLE がまだなければ v0 を使います。並列実行中に他の Set が STABLE になっても、既に始めた Set をやり直すことはありません。
 
@@ -125,3 +128,11 @@ bash run.sh --config configs/beam.json --run 123 --live
 - `STABLE` の対象軸は各 Set の `calibration.json` の `fit.axes` で確認できます。Ry、Rz の不確かさが大きい場合は4軸で収束し、理由が `reason` に残ります。
 
 Periodic Trigger の検証では、TF ごとの Trigger ID 対と、全層除外・ID 欠損・境界不変の監査記録を順に突き合わせます。異常を検出した層と全層除外は `builder/audit.jsonl` で確認できます。
+
+## 監視データの再出力
+
+取得が成功しても、Event display などの監視データが欠けたときは終了コードが非ゼロとなり、取得時のログと ROOT を残します。部分出力が可能なら `monitor.partial.html` に不足項目を表示します。原因を解消した後、取得やフィットをやり直さずに、リポジトリ直下から次のコマンドで別名の HTML を再生成できます。`CAPTURE_DIR` は該当する `capture-…` フォルダ、`RUN_DIR` はその中の `runs/run-…` フォルダを指します。出力先は新しいファイル名を指定します。
+
+```bash
+python3 -B -m visualization.mosaix.archive "$RUN_DIR" "$CAPTURE_DIR/monitor.recovered.html"
+```
