@@ -61,7 +61,9 @@ public:
 #ifdef MOSAIX_RUN93_FULL_SEARCH
     const auto manager = GetApplication()->GetJParameterManager();
     m_capture = manager->Exists("mosaix_tracking_audit:output") &&
-                !manager->GetParameterValue<std::string>("mosaix_tracking_audit:output").empty();
+                !manager->GetParameterValue<std::string>("mosaix_tracking_audit:output").empty() &&
+                (!manager->Exists("mosaix_tracking_audit:diagnostics") ||
+                 manager->GetParameterValue<std::string>("mosaix_tracking_audit:diagnostics") != "summary");
 #endif
     m_algo = std::make_unique<AlgoT>(this->GetPrefix());
     m_algo->level(static_cast<algorithms::LogLevel>(logger()->level()));
@@ -75,6 +77,8 @@ public:
                               &m_acts_tracks_output().emplace_back()};
 #ifdef MOSAIX_RUN93_FULL_SEARCH
     auto diagnostics = std::make_unique<MosaixCkfDiagnostics>();
+    // The diagnostics object also enables backward and tile recovery. Keep
+    // passing it in summary mode and suppress only branch inspection.
     diagnostics->capture = m_capture;
     m_algo->process(input, output, m_alignment().empty() ? nullptr : &m_alignment().front()->geometry,
                     diagnostics.get());

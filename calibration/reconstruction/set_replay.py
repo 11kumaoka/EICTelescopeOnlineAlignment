@@ -18,6 +18,7 @@ from geometry.mosaix import Geometry, LAYERS, TILES
 from geometry.mosaix.model import finite_vector
 from geometry.transforms import multiply, rotation_exp, rotation_log, transpose
 from research_common import REPO, digest, write_json
+from visualization.mosaix.attempts import AttemptVerifier
 
 
 def geometry_hash(geometry):
@@ -129,8 +130,10 @@ def _statistics(directory, count, run_number, *, stable_model=None):
     layer_chi2 = [[] for _ in range(LAYERS)]
     decisions = Counter()
     events = {}
-    with (directory / 'tracks.jsonl').open('rb') as rows:
+    track_path = directory / 'tracks.jsonl'
+    with track_path.open('rb') as rows, AttemptVerifier(track_path) as verifier:
         for row in map(json.loads, rows):
+            verifier.check(row)
             key = unsigned(row['tfID']), unsigned(row['eventID'])
             tracks = row['alignmentTracks']
             if key in events or key[0] >= count:
@@ -336,6 +339,11 @@ def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, fir
         '-PMosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask=63',
         '-PMosaixMille:versioned=0',
     ]
+    # Omit the unused branch dump only for ephemeral trials. Final replay
+    # and acquisition retain every attempt. Legacy/debug callers stay inline.
+    if config.get('monitoring', {}).get('compact_diagnostics') and tracking_variant is None:
+        mode = 'sidecar' if final else 'summary'
+        options.append(f'-Pmosaix_tracking_audit:diagnostics={mode}')
     if 'beam_q_over_p' in tracking:
         options.append(f"-PMosaixSplitting:MosaixSeeds:beamQOverP={tracking['beam_q_over_p']}")
     if final and tracking_variant is not None:

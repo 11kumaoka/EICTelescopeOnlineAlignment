@@ -2,6 +2,7 @@
 
 import argparse
 from functools import lru_cache, partial
+import gzip
 import hashlib
 import json
 from itertools import product
@@ -21,6 +22,7 @@ if not __package__:
 from geometry.mosaix import Geometry, LAYERS, TILES, load_config
 from geometry.mosaix.planes import plane_order
 from visualization.mosaix.subtf_monitor import WindowMonitor
+from visualization.mosaix.map_deltas import delta_response
 from visualization.mosaix.intervals import REFRESH_DEFAULTS, refresh_interval
 from visualization.mosaix.set_monitor import SCHEMA as SET_SCHEMA, set_monitor
 from visualization.mosaix.fit_monitor import monitor
@@ -33,6 +35,8 @@ HERE = Path(__file__).resolve().parent
 BUNDLE = HERE.parents[1] / "external/jsroot-7.10.1/jsroot.js"
 SHA256 = "9b249e68171cea7018377f195670ddf559aeb45144e1df190e7059d5e167dda8"
 ASSETS = {
+    "/live_maps.js": (HERE / "live_maps.js", "text/javascript"),
+    "/canvas_maps.js": (HERE / "canvas_maps.js", "text/javascript"),
     "/series.js": (HERE / "series.js", "text/javascript"),
     "/tracking.js": (HERE / "tracking.js", "text/javascript"),
     "/events.js": (HERE / "events.js", "text/javascript"),
@@ -339,6 +343,28 @@ class Handler(BaseHTTPRequestHandler):
             if body:
                 self.wfile.write(payload)
             return
+        if route == "/map-delta":
+            try:
+                data = delta_response(self.directory, self.path)
+            except FileNotFoundError:
+                return self.send_error(404)
+            except (OSError, ValueError, TypeError, OverflowError):
+                return self.send_error(503, "Map updates unavailable")
+            compress = "gzip" in self.headers.get("Accept-Encoding", "") and len(data) > 1024
+            if compress:
+                data = gzip.compress(data, compresslevel=1)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            if compress:
+                self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            if body:
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            return
         if route in FEEDS:
             try:
                 payload, etag = live_feed(self.path, self.directory, self.runs, self.windows)
@@ -359,11 +385,12 @@ class Handler(BaseHTTPRequestHandler):
             return
         if route in ASSETS:
             path, mime = ASSETS[route]
-        elif route == "/latest.json" or re.fullmatch(r"/snapshot_[0-9]{6,20}\.root", route):
+        elif route == "/latest.json" or re.fullmatch(r"/(?:snapshot|live)_[0-9]{6,20}\.root", route):
             path = self.directory / route[1:]
             mime = "application/json" if route == "/latest.json" else "application/octet-stream"
         else:
             return self.send_error(404)
+        state = monitor_state(self.directory.parent) if route == "/latest.json" else None
         try:
             # Open once, so retention or an atomic index replacement cannot change the response.
             flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -372,7 +399,13 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 directory = os.open(self.directory, flags | os.O_DIRECTORY)
                 try:
-                    fd = os.open(path.name, flags, dir_fd=directory)
+                    if self.path == "/latest.json?live=1" and state is None:
+                        try:
+                            fd = os.open("live.json", flags, dir_fd=directory)
+                        except FileNotFoundError:
+                            fd = os.open("latest.json", flags, dir_fd=directory)
+                    else:
+                        fd = os.open(path.name, flags, dir_fd=directory)
                 finally:
                     os.close(directory)
         except FileNotFoundError:
@@ -387,10 +420,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", mime)
             self.send_header("Content-Length", str(info.st_size))
-            if route == "/latest.json":
-                state = monitor_state(self.directory.parent)
-                if state:
-                    self.send_header("X-Mosaix-Run-State", state)
+            if state:
+                self.send_header("X-Mosaix-Run-State", state)
             self.end_headers()
             if body:
                 try:

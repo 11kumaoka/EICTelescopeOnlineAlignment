@@ -9,6 +9,7 @@ import os
 import threading
 
 from geometry.mosaix import LAYERS
+from .attempts import status_counts
 from .fit_monitor import require
 from .journal import JournalCheckpoint
 
@@ -94,8 +95,12 @@ def _record(group, hits, row, seed_count):
     stage = no_track_stage(row, seed_count)
     if stage:
         group['noTrack'][stage] += 1
-        for attempt in row.get('trackingDiagnostics', {}).get('attempts', []):
-            group['attempts'][attempt['status']] += 1
+        diagnostics = row.get('trackingDiagnostics', {})
+        if 'attemptStatusCounts' in diagnostics or 'attemptsRef' in diagnostics:
+            group['attempts'].update(status_counts(diagnostics))
+        else:
+            for attempt in diagnostics.get('attempts', []):
+                group['attempts'][attempt['status']] += 1
         return
     decisions = row.get('alignmentDecisions', [])
     for n, track in enumerate(row['resolvedTracks']):
@@ -136,32 +141,51 @@ class _JournalPair:
         self.checkpoints = [None, None]
         self.waiting = [{}, {}]
         self.versions = {}
+        self.needs_root = False
+        self.source = None
 
-    def consume(self, side, row, seeds):
+    def consume(self, side, row):
         key = row['tfID'], row['eventID']
         require(key not in self.waiting[side])
         if side == 0:
             # Drop raw hits and auxiliary metadata before buffering.
             require(len(row['hits']) == len(row['recHits']))
-            seed_count = seeds.get(row.get('physicsEventNumber')) if seeds is not None else None
             hits = [(h['layer'], r['positionMM']) for h, r in zip(row['hits'], row['recHits'])]
-            row = (row['alignmentVersion'], seed_count, hits)
+            row = (row['alignmentVersion'], row.get('physicsEventNumber'), hits)
+        else:
+            # The old inline format can have thousands of states per event.
+            # Only the status totals matter while waiting for its child row.
+            diagnostics = row.get('trackingDiagnostics', {})
+            if 'attempts' in diagnostics:
+                branches = diagnostics.pop('attempts')
+                if not row['resolvedTracks']:
+                    diagnostics['attemptStatusCounts'] = Counter(branch['status'] for branch in branches)
         partner = self.waiting[1-side].pop(key, None)
         if partner is None:
             self.waiting[side][key] = row
             return
-        (version, seed_count, hits), fitted = (partner, row) if side else (row, partner)
+        (version, number, hits), fitted = (partner, row) if side else (row, partner)
+        seed_count = None
+        if number is not None and 'seedCount' not in fitted.get('trackingDiagnostics', {}):
+            self.needs_root = True
+            seeds = saved_seeds(self.source)
+            if seeds is not None:
+                seed_count = seeds.get(number)
         if version not in self.versions:
             self.versions[version] = _group()
         _record(self.versions[version], hits, fitted, seed_count)
 
-    def update(self, streams, seeds, byte_budget):
+    def update(self, streams, source, byte_budget):
         with self.lock:
             stats = [os.fstat(stream.fileno()) for stream in streams]
             # A restart on either side invalidates the entire joined history.
-            if any(check and check.restarted(stream, info)
-                   for check, stream, info in zip(self.checkpoints, streams, stats)):
+            # Only journals predating CKF seed counts need a second pass when
+            # the verified PODIO file appears. New runs keep their live cursor.
+            if (self.needs_root and self.source != source) or any(
+                    check and check.restarted(stream, info)
+                    for check, stream, info in zip(self.checkpoints, streams, stats)):
                 self.reset()
+            self.source = source
             for stream, offset in zip(streams, self.offsets):
                 stream.seek(offset)
             try:
@@ -180,7 +204,7 @@ class _JournalPair:
                         if not line.endswith(b'\n'):
                             active[i] = False
                             continue
-                        self.consume(i, json.loads(line), seeds)
+                        self.consume(i, json.loads(line))
                         self.offsets[i] += len(line)
                         consumed += len(line)
                 self.checkpoints = [JournalCheckpoint(stream, info, pos)
@@ -209,4 +233,4 @@ def tracking_monitor(root, *, byte_budget=None):
         streams = children, tracks
         ids = tuple((s.st_dev, s.st_ino) for s in (os.fstat(f.fileno()) for f in streams))
         source = seed_source(root)
-        return _pair(root, (ids, source)).update(streams, saved_seeds(source), byte_budget)
+        return _pair(root, ids).update(streams, source, byte_budget)

@@ -62,7 +62,7 @@ async function real(page, directory, name, integrated=false) {
       await page.waitForSelector('#refresh:enabled',{state:'attached'});
       assert.equal(await page.getAttribute('#active','data-view'),tab);
       assert.equal(await page.locator('#active .alignment').count(),0);
-      const plots = page.locator('#active .sheet.'+tab+' .plot svg.root_canvas:visible');
+      const plots = page.locator('#active .sheet.'+tab+' .plot :is(svg.root_canvas,canvas.map-bins):visible');
       if (count) await plots.first().waitFor();
       assert.equal(await plots.count(), count);
       await capture(page, name+'-'+tab);

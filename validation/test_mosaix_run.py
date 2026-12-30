@@ -35,6 +35,26 @@ class RunTest(unittest.TestCase):
                 source=dict(chip_name=f"chip{i}"),
                 acquisition=dict(clock_hz=40_000_000, sync_interval_cycles=cycles))))
 
+    def test_live_snapshots_and_compact_diagnostics(self):
+        self.files()
+        config, _, _ = launcher.prepare(self.args(), self.folder)
+        params = rc._parameters(config, self.folder)
+        self.assertEqual(params["MosaixMonitoring:fullSnapshotEvery"], 10)
+        self.assertEqual(params["mosaix_tracking_audit:diagnostics"], "sidecar")
+        self.cfg["full_snapshot_every"] = 3
+        self.folder = self.root/"debug"
+        self.folder.mkdir()
+        config, _, _ = launcher.prepare(self.args("--debug", "--full-snapshot-every", "1"), self.folder)
+        params = rc._parameters(config, self.folder)
+        self.assertEqual(params["MosaixMonitoring:fullSnapshotEvery"], 1)
+        self.assertNotIn("mosaix_tracking_audit:diagnostics", params)
+        for invalid in (0, True, 1.1, 33):
+            self.cfg["full_snapshot_every"] = invalid
+            self.folder = self.root/f"invalid-{invalid}"
+            self.folder.mkdir()
+            with self.assertRaises(ValueError):
+                launcher.prepare(self.args(), self.folder)
+
     def test_refresh_intervals(self):
         self.files()
         self.cfg["refresh_seconds"] = {"quality": 7, "hits": 2}

@@ -13,6 +13,11 @@
 #include <nlohmann/json.hpp>
 #include <podio/Frame.h>
 #include <fstream>
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+#include "MosaixAttemptLog.h"
+#include <map>
+#include <optional>
+#endif
 #include <mutex>
 
 namespace eicrecon::telescope {
@@ -31,6 +36,11 @@ namespace {
 class MosaixTrackAudit final : public JEventProcessor {
   std::ofstream m_output;
   std::mutex m_mutex;
+  const std::string m_mode;
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+  using AttemptLog = eicrecon::telescope::MosaixAttemptLog;
+  AttemptLog m_attemptLog;
+#endif
 
   static nlohmann::json tracks(const JEvent& event, const std::string& statesTag,
                                const std::string& tracksTag, const Acts::GeometryContext& geometry) {
@@ -111,10 +121,20 @@ class MosaixTrackAudit final : public JEventProcessor {
   }
 
 public:
-  explicit MosaixTrackAudit(const std::string& path) {
+  MosaixTrackAudit(const std::string& path, const std::string& mode) : m_mode(mode) {
     SetLevel(JEventLevel::PhysicsEvent);
     m_output.exceptions(std::ios::badbit | std::ios::failbit);
     m_output.open(path, std::ios::out | std::ios::app);
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+    if (m_mode == "sidecar") m_attemptLog.open(path);
+#endif
+  }
+
+  void Finish() override {
+    m_output.close();
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+    m_attemptLog.close();
+#endif
   }
 
   void Process(const std::shared_ptr<const JEvent>& event) override {
@@ -153,7 +173,9 @@ public:
 #ifdef MOSAIX_RUN93_FULL_SEARCH
     const auto* diagnostics = event->GetSingle<eicrecon::telescope::MosaixCkfDiagnostics>(
         "MosaixCkfDiagnostics");
+    std::optional<AttemptLog::Frame> frameBytes;
     auto attempts = nlohmann::json::array();
+    std::map<std::string, std::size_t> statusCounts;
     const auto addSurface = [](nlohmann::json& item, const auto& visit) {
       item["traversal"] = visit.traversal;
       if (!visit.surfaceId.empty()) item["surfaceId"] = visit.surfaceId;
@@ -161,6 +183,7 @@ public:
       if (visit.insideBounds.has_value()) item["insideBounds"] = *visit.insideBounds;
     };
     for (const auto& a : diagnostics->attempts) {
+      if (m_mode == "sidecar") ++statusCounts[a.status];
       auto states = nlohmann::json::array();
       for (const auto& state : a.states) {
         nlohmann::json item{{"measurement",state.measurement},{"outlier",state.outlier},
@@ -193,9 +216,23 @@ public:
       if (a.tileRetry) branch["tileRetry"] = true;
       attempts.push_back(std::move(branch));
     }
-    record["trackingDiagnostics"] = {{"seedCount",diagnostics->seedCount},
-                                      {"tileRetrySeeds",diagnostics->tileRetrySeeds},
-                                      {"attempts",std::move(attempts)}};
+    auto& details = record["trackingDiagnostics"];
+    details = {{"seedCount", diagnostics->seedCount}, {"tileRetrySeeds", diagnostics->tileRetrySeeds}};
+    if (m_mode == "sidecar") {
+      nlohmann::json payload = {{"tfID", record.at("tfID")}, {"eventID", record.at("eventID")}};
+      payload["attempts"] = std::move(attempts);
+      const auto raw = payload.dump();
+      if (raw.size() <= AttemptLog::maxSize) {
+        frameBytes = AttemptLog::compress(raw);
+        details["attemptStatusCounts"] = statusCounts;
+      } else {
+        // Never truncate diagnostics or abort acquisition on a very large event.
+        details["inlineOverflow"] = true;
+        details["attempts"] = std::move(payload["attempts"]);
+      }
+    } else if (m_mode == "inline") {
+      details["attempts"] = std::move(attempts);
+    }
 #endif
     for (const auto& failure : decisions->derivativeFailures) {
       record["derivativeFailures"].push_back({
@@ -203,8 +240,19 @@ public:
           {"matrix", failure.matrix}, {"row", failure.row}, {"column", failure.column},
           {"kind", failure.kind}});
     }
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+    if (frameBytes) {
+      std::lock_guard lock(m_mutex);
+      const auto offset = m_attemptLog.append(*frameBytes);
+      details["attemptsRef"] = {{"offset", offset}, {"size", frameBytes->bytes.size()},
+                                {"rawSize", frameBytes->rawSize}};
+      m_output << record.dump() << std::endl;
+      return;
+    }
+#endif
+    const auto line = record.dump();
     std::lock_guard lock(m_mutex);
-    m_output << record.dump() << std::endl;
+    m_output << line << std::endl;
   }
 };
 }
@@ -246,5 +294,10 @@ extern "C" void InitPlugin(JApplication* app) {
       {"MosaixAlignmentActsTracks", "MosaixAlignmentActsStates", "MosaixAlignmentDecisions"}, app));
   std::string auditPath;
   app->SetDefaultParameter("mosaix_tracking_audit:output", auditPath, "Optional ACTS tracking audit JSONL");
-  if (!auditPath.empty()) app->Add(new MosaixTrackAudit(auditPath));
+  std::string mode = "inline";
+  app->SetDefaultParameter("mosaix_tracking_audit:diagnostics", mode,
+                           "CKF attempts in tracking journal: inline, sidecar or summary");
+  if (mode != "inline" && mode != "sidecar" && mode != "summary")
+    throw std::invalid_argument("Invalid MOSAIX tracking audit diagnostics mode");
+  if (!auditPath.empty()) app->Add(new MosaixTrackAudit(auditPath, mode));
 }

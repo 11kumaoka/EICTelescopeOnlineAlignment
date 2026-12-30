@@ -135,6 +135,12 @@ def compact(folder, run):
     # No globbing over the source or older runs. Only files made by this launcher.
     for name in ("manifest.json", "verification.json", "termination.json", "boundary.json"):
         shutil.copyfile(run/name, folder/name)
+    details = run/"tracks.jsonl.attempts.zlib"
+    if details.exists():
+        acquisition = folder/"acquisition"
+        acquisition.mkdir()
+        for path in (run/"tracks.jsonl", details):
+            path.rename(acquisition/path.name)
     (run/"set_alignment").rename(folder/"set_alignment")
     for path in (run, folder/"navigation-probe", folder/"derivative-probe",
                  folder/"five-point-probe", folder/"pede-preflight"):

@@ -10,6 +10,8 @@ import json
 import math
 from pathlib import Path
 
+from visualization.mosaix.attempts import AttemptVerifier
+
 
 def _records(path):
     with path.open(encoding="utf-8") as stream:
@@ -25,7 +27,13 @@ def _key(row):
 
 def _joined(run):
     # Parallel workers can flush each journal in a different order.
-    tracks = _records(run/"tracks.jsonl")
+    def detailed():
+        path = run/"tracks.jsonl"
+        with AttemptVerifier(path) as verifier:
+            for row in _records(path):
+                verifier.check(row, restore=True)
+                yield row
+    tracks = detailed()
     pending = {}
     for child in _records(run/"children.jsonl"):
         key = _key(child)

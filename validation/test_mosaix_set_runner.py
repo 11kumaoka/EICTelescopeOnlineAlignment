@@ -313,6 +313,25 @@ class SetTests(unittest.TestCase):
         self.assertNotIn(a["calibration_id"],[d["initial_id"],e["initial_id"]])
         self.assertEqual(coord.latest[1],e["calibration_id"])
 
+    def test_verified_acquisition_end_does_not_cancel_final_replay(self):
+        # Reach EOS while the first fit is still running. Nothing converges.
+        coord = runner.Coordinator(self.source, self.output, tracks=2, jobs=1, iterations=1)
+        def solve(*args, **kwargs):
+            if not runner.source_closed(self.source):
+                write_json(self.source/"verification.json", dict(run_id=self.source.name, passed=True))
+            return self.fit("update", .001)
+
+        with patch.object(runner.set_replay, "replay", self.replay), \
+             patch.object(runner.set_fit, "fit_set", side_effect=solve) as fit:
+            progress = coord.process(finished=lambda: runner.source_closed(self.source))
+        self.assertEqual(progress["state"], "COMPLETED")
+        self.assertEqual(fit.call_count, 2)
+        final = [r for r in self.calls if r.get("final")]
+        self.assertEqual([r["status"] for r in final], ["NOT_CONVERGED"]*2 + ["INCOMPLETE"])
+        self.assertEqual([r["count"] for r in final], [2, 2, 1])
+        self.assertTrue(all(r["initial_id"] == coord.v0 for r in final))
+        self.assertEqual(run93_sets.verify(self.output, self.source)["stable"], 0)
+
     def test_rejection_and_iteration_limit_roll_back(self):
         for outcome in ("rejected","update"):
             with patch.object(runner.set_replay,"replay",self.replay), \
@@ -444,10 +463,14 @@ class SetTests(unittest.TestCase):
         self.assertTrue(self.source.is_dir())
         for name in ("monitor.html", "alignment.html", "summary.json"):
             (self.base/name).write_text("test")
+        for item in ("tracks.jsonl", "tracks.jsonl.attempts.zlib"):
+            (self.source/item).write_text(item)
         sibling = self.source.parent/"run-93-other"
         sibling.mkdir()
         run93_sets.compact(self.base,self.source)
         self.assertTrue(sibling.exists())
+        for item in ("tracks.jsonl", "tracks.jsonl.attempts.zlib"):
+            self.assertEqual((self.base/"acquisition"/item).read_text(), item)
         self.assertEqual(run93_sets.verify(self.base, self.base)["stable"], 5)
         self.assertFalse(self.source.exists())
         self.assertEqual(len(list((self.base/"set_alignment").glob("*/reconstructed.root"))),5)

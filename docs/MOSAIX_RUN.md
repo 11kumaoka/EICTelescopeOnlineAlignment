@@ -36,11 +36,15 @@ bash run.sh --config configs/run93.json
 bash run.sh --config configs/run93.json --refresh hits=3 --refresh tracks=5 --snapshot-interval-seconds 2
 ```
 
-ROOT Snapshot の書き出しは別周期です。`snapshot_interval_seconds` の既定値は 2 秒です。長くすると表示用ピクセルマスクの反映も遅くなります。計測する場合は設定 JSON の最上位で `"snapshot_timing": true` を指定します。ログの `MosaixSnapshotTiming` にロック待ち、保持、ファイル公開の所要時間がそれぞれ `lock_wait_ms`、`lock_held_ms`、`publish_ms` で出ます。
+監視用データの書き出しは別周期です。`snapshot_interval_seconds` の既定値は 2 秒です。長くすると表示用ピクセルマスクの反映も遅くなります。計測する場合は設定 JSON の最上位で `"snapshot_timing": true` を指定します。ログの `MosaixSnapshotTiming` にロック待ち、保持、ファイル公開の所要時間がそれぞれ `lock_wait_ms`、`lock_held_ms`、`publish_ms` で出ます。
+
+通常の起動では、初回と以降10回の更新ごとに全マップを含む ROOT を保存します。初回の後は更新間隔が2秒なら約20秒ごとです。間の更新では変化したビンの値と統計量を記録し、画面に必要なマップの差分を配信します。統計や Tracks の更新周期は変わりません。マスク変更、マップ構成変更、差分が大きい場合、正常終了時にも完全な ROOT を作ります。JSON の `full_snapshot_every` または `--full-snapshot-every` で1〜32を指定でき、1なら毎回全マップを保存します。Hit maps と Correlations の一覧は Canvas で描き、拡大・詳細操作には各図の Expand を使えます。
+
+Track Set を使う通常実行では Acquisition と Final の CKF 試行履歴をイベントごとに圧縮し、`tracks.jsonl` に位置とステータス集計、`tracks.jsonl.attempts.zlib` に詳細を記録します。64 MiB を超える例外的な記録は JSONL 内に保持します。正常終了後の保存先は `acquisition/` と各 `set_alignment/set-*/` です。中間反復では CKF の試行詳細の作成を省きます。`--debug` は中間反復を含めて従来の JSONL 内に詳細を記録します。
 
 - **Event display** では Acquisition と Final の各直近 10 件に詳細を含めます。それより古いイベントも従来の一覧から選べます。別の閲覧者が更新を続けて古い一覧の有効期限が切れた場合は、Resume で一覧を更新してください。保存版 HTML には一覧内の全件の詳細を収録します。
 - **Tracks** の長い TF 時系列は画面幅ごとの最小・最大を時刻順に表示します。拡大ボタンを押すと全点を確認できます。表示の集約は ROOT、Tracking、Alignment の入力には影響しません。
-- **Reset maps** の基準はブラウザ内で圧縮された ROOT のまま保持します。別の Layer や Window へ切り替えても同じ基準との差分を表示します。
+- **Reset maps** の基準はブラウザ内で圧縮された ROOT と必要な差分のまま保持します。別の Layer や Window へ切り替えても同じ基準との差分を表示します。
 
 ## 別の Run を再生する
 
@@ -90,11 +94,24 @@ bash run.sh --config configs/beam.json --run 123 --live
 
 - `monitor.html` で取得と最終結果、`alignment.html` で各 Set の反復を確認できます。後者は反復 Alignment が有効な場合に作成します。
 - 取得側の Geometry は v0 に固定します。各 Set は開始時点で利用できる直前の STABLE を初期値とし、その Set の TF だけで再 Tracking とフィットを繰り返します。χ² を新しい収束条件には使いません。
-- `set_alignment/set-*/` に各 Set の最終 ROOT と `calibration.json` を保存します。未収束の Set は初期 Geometry を保持します。Tracks の residual は検証済み STABLE の最終再構成から集計します。
+- `set_alignment/set-*/` に各 Set の最終 ROOT と `calibration.json` を保存します。各 Set の収束状態は個別に記録されます。Tracks の residual は検証済み STABLE の最終再構成から集計します。
 - 成功時は出力検証と HTML 保存の後に反復用の一時データを削除します。`--debug` で中間結果も残せます。反復しない場合の ROOT は `runs/run-*/reconstructed.root` です。
 - `inputs.json`、`run.json`、`workflow.json`、`geometry.json`、`pixel_mask.json` で実行条件を確認できます。問題があった場合は同じフォルダ内の各プロセスのログを確認してください。
 
 過去の Run 93 との厳密な比較や専用の回帰試験には従来の `bash validation/start_run93_recovery.sh` を使えます。
+
+## 最後の TF の後
+
+通常終了時は、取得側の検証後も未処理・処理中の Set のフィット、最終再構成、検証まで待ちます。Run 93 設定は採用100本に達した TF の末尾で区切り、各 Set 最大12反復です。全 Set が STABLE に達する保証はありません。
+
+| Set の状態 | 最終再構成に使用する Geometry | 後続 Set への更新 |
+|---|---|---|
+| STABLE | 検証済みの収束値 | 開始時に利用可能な後続 Set の初期値 |
+| GEOMETRY_CONVERGED | その Set の収束値 | なし |
+| NOT_CONVERGED | 条件を満たす最良の暫定値、なければその Set の初期値 | なし |
+| INCOMPLETE | 取得終了時に本数に達しなかった端数。フィットせずその Set の初期値を使用 | なし |
+
+初期値にできる STABLE がまだなければ v0 を使います。並列実行中に他の Set が STABLE になっても、既に始めた Set をやり直すことはありません。
 
 ## 途中で停止した場合
 

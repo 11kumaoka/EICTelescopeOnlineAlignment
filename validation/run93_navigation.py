@@ -4,6 +4,8 @@ from pathlib import Path
 import json
 import shutil
 
+from visualization.mosaix.attempts import AttemptVerifier
+
 # The 6 clusters (8 pixels) belonging to the only seed in TF 8813, event 0.
 # Identical in the original Run 93 and in the measured replay online-9gjky3e5.
 PIXELS = [145380423631049, 74977319717065, 76076831344841, 12137653211337,
@@ -74,9 +76,11 @@ def compare(run, profile="navigation"):
     interrupted = None
     details = []
     positive = 0
-    with (run/'tracks.jsonl').open() as f:
+    path = run/'tracks.jsonl'
+    with path.open() as f, AttemptVerifier(path) as verifier:
         for line in f:
             record = json.loads(line)
+            verifier.check(record, restore=True)
             tracks = record['resolvedTracks']
             decisions = record['alignmentDecisions']
             diag = record["trackingDiagnostics"]

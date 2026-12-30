@@ -448,8 +448,9 @@ function decimal(value) {
 
 async function fetchData(path, json = false) {
   try {
-    const {body, headers} = await monitorRead('/' + path, !json);
-    if (path === 'latest.json') {
+    const live = path === 'latest.json' && !window.mosaixArchive && typeof liveMaps !== 'undefined';
+    const {body, headers} = await monitorRead('/' + path + (live ? '?live=1' : ''), !json);
+    if (path === 'latest.json' || path === 'latest.json?full=1') {
       updateRunState(headers?.get?.('X-Mosaix-Run-State'));
     }
     return json ? JSON.parse(body) : body;
@@ -511,12 +512,16 @@ async function load(action, target, generation, retry = true) {
   // A view change is a local operation, including when paused. Manual refresh
   // advances only that tab. An automatic refresh rejoins all tabs.
   const pinned = changingView ? previous : null;
-  const meta = pinned?.meta ?? await fetchData('latest.json', true);
+  const meta = pinned?.meta ?? await fetchData(retry ? 'latest.json' : 'latest.json?full=1', true);
   if (!meta) return null;
   if (!Number.isSafeInteger(meta.snapshot_id) || meta.snapshot_id < 1 ||
-      meta.file !== 'snapshot_' + String(meta.snapshot_id).padStart(6, '0') + '.root' ||
+      meta.file !== (meta.map_base === undefined ? 'snapshot_' : 'live_') + String(meta.snapshot_id).padStart(6, '0') + '.root' ||
       !layers.includes(meta.reference_layer) || !Number.isSafeInteger(meta.timeframes))
     throw new Error('Invalid snapshot index');
+  if (!retry && previous?.meta.run_id === meta.run_id &&
+      previous.meta.monitoring_mask?.session === meta.monitoring_mask?.session &&
+      meta.snapshot_id < previous.meta.snapshot_id)
+    throw new Error('Waiting for the next complete snapshot. Keeping the current display.');
   const mask = meta.active_layer_mask ?? 63;
   if (!Number.isInteger(mask) || mask < 1 || mask > 63 || !(mask & (1 << meta.reference_layer)))
     throw new Error('Invalid active layer mask or inactive reference');
@@ -526,7 +531,9 @@ async function load(action, target, generation, retry = true) {
   const needsFile = rootViews.has(view) || action === 'reset' || action === 'hold';
   let bytes = pinned?.bytes ?? (sameSnapshot(meta, previous?.meta) ? previous.bytes : undefined);
   let file;
-  if (needsFile) {
+  const live = meta.map_base !== undefined;
+  if (live && needsFile) bytes = {...bytes};
+  if (needsFile && !live) {
     try {
       bytes ??= await fetchData(meta.file);
     } catch (error) {
@@ -569,7 +576,7 @@ async function load(action, target, generation, retry = true) {
       + extraPairs + (hasLayerRawHits ? layers.length : 0) + (hasWindows ? 40 : 0) + (adjacent ? (hasWindows ? 40 : 10) : 0);
     if (Object.keys(meta.entries).length !== expected)
       throw new Error('Incomplete histogram set');
-    const sheets = [], retained = [], nextMaps = new Map();
+    const sheets = [], retained = [], paints = [], nextMaps = new Map();
     if (view === 'correlations') {
       const pairs = adjacent ? $('#pairs').value : 'reference';
       const radius = hasWindows ? $('#radius').value : 'overlap';
@@ -582,7 +589,23 @@ async function load(action, target, generation, retry = true) {
     } else if (view === 'hits' || view === 'tracks') {
       sheets.push([view, views[view]()]);
     } else if (view === 'alignment' && !setMode) stage.append(alignmentView(meta, enabled));
-    const startFile = range && ['hits','correlations'].includes(view) ? await JSROOT.openFile(range.bytes) : null;
+    const mapView = ['hits','correlations'].includes(view);
+    if (live && needsFile) {
+      const names = mapView ? sheets[0][1].map(spec => spec.name) : [];
+      const pin = paused || !!target || action === 'hold' || action === 'reset';
+      try {
+        file = await liveMaps.open(meta,bytes,previous,names,pin,fetchData);
+      } catch (error) {
+        // Do not apply a partial chain or replace a newer view with an older checkpoint.
+        if (retry && !(paused && pinned) && (error.expired || error.status === 503)) {
+          dispose(stage);
+          return load(action === 'reset' ? action : undefined, target, generation, false);
+        }
+        throw error;
+      }
+    }
+    const startFile = range && mapView ? (range.meta.map_base === undefined
+      ? await JSROOT.openFile(range.bytes) : await liveMaps.reader(range.meta,range.bytes)) : null;
     let sliceStart = Date.now();
     for (const [view, specs, radius, pairs] of sheets) {
       const sheet = element('section', undefined, 'sheet ' + view);
@@ -679,6 +702,7 @@ async function load(action, target, generation, retry = true) {
           // Show singleton bins alongside hot pixels without clipping the peak.
           let peak = 0;
           for (let i = 0; i < hist.fArray.length; i++) peak = Math.max(peak, hist.fArray[i]);
+          spec.peak = peak;
           if (peak >= 10) {
             hist.fMinimum = 0.5;
             spec.option += ' LOGZ';
@@ -766,8 +790,13 @@ async function load(action, target, generation, retry = true) {
             nextMaps.set(spec.name, old);
             continue;
           }
-          nextMaps.set(spec.name, {plot, hist, zoom:spec.zoom, reverse:spec.reverse, option:spec.option,
+          const raster = typeof prepareCanvasMap === 'function' && prepareCanvasMap(plot,hist,spec,old?.plot);
+          nextMaps.set(spec.name, {plot:raster?.plot ?? plot, hist, zoom:spec.zoom, reverse:spec.reverse, option:spec.option,
             range, run:meta.run_id, mask:meta.monitoring_mask?.revision, session:meta.monitoring_mask?.session});
+          if (raster) {
+            paints.push(raster.commit);
+            continue;
+          }
         }
         let preview = hist;
         if (spec.points) {
@@ -794,6 +823,7 @@ async function load(action, target, generation, retry = true) {
       localSnapshots.clear();
       baseline = range;
     }
+    for (const paint of paints) paint();
     for (const [placeholder, plot] of retained) placeholder.replaceWith(plot);
     displayedMaps = nextMaps;
     if (active) dispose(active);
@@ -826,7 +856,7 @@ async function load(action, target, generation, retry = true) {
 }
 
 function dispose(container) {
-  container.querySelectorAll('.plot').forEach(p => JSROOT.cleanup(p));
+  container.querySelectorAll('.plot').forEach(p => { if (!p.dataset.canvasMap) JSROOT.cleanup(p); });
   container.remove();
 }
 
@@ -1067,7 +1097,8 @@ $('#toggle').onclick = () => {
     clearTimeout(statusTimer);
     statusController?.abort();
     // A user can inspect another view after the writer has retired this file.
-    if (sharedSnapshot && !sharedSnapshot.bytes) refresh('hold');
+    if (sharedSnapshot && (!sharedSnapshot.bytes ||
+        (sharedSnapshot.meta.map_base && !sharedSnapshot.bytes.pinned))) refresh('hold');
   } else refresh();
   announceView();
 };
@@ -1094,7 +1125,7 @@ window.addEventListener('resize', () => {
   clearTimeout(resizeTimer);
   resizeTimer = setTimeout(() => {
     if (document.hidden) return;
-    document.querySelectorAll('#active .plot').forEach(p => JSROOT.resize(p));
+    document.querySelectorAll('#active .plot').forEach(p => { if (!p.dataset.canvasMap) JSROOT.resize(p); });
     if (dialog.open) JSROOT.resize($('#detail'));
   }, 120);
 });

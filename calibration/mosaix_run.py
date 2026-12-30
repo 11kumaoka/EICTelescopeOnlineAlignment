@@ -38,6 +38,8 @@ def arguments(argv=None):
                    help="Per-view monitor interval, repeatable: " + ", ".join(REFRESH_DEFAULTS))
     p.add_argument("--snapshot-interval-seconds", type=float,
                    help="Delay between ROOT snapshots and display-mask checks (default 2 seconds)")
+    p.add_argument("--full-snapshot-every", type=int,
+                   help="Complete ROOT every N publications, 1–32 (default 10, always complete at end)")
     p.add_argument("--debug", action="store_true", help="Keep intermediate files")
     p.add_argument("--check", action="store_true", help="Validate inputs and frozen settings without Docker")
     p.add_argument("--inside", type=Path, help=argparse.SUPPRESS)
@@ -58,7 +60,7 @@ def prepare(args, folder):
     cfg = rc._read(path)
     fields(cfg, "run geometry mask active_layers inputs workers clustering max_raw_hits_per_tf "
            "unfolder tracking sets integration_window_ps sync_mode reference_layer tf_width_us "
-           "skip_reversed_stf snapshot_interval_seconds snapshot_timing refresh_seconds", "run")
+           "skip_reversed_stf snapshot_interval_seconds snapshot_timing refresh_seconds full_snapshot_every", "run")
     intervals = cfg.get("refresh_seconds", {})
     fields(intervals, " ".join(REFRESH_DEFAULTS), "refresh_seconds")
     if any(type(v) is not int or not 1 <= v <= 3600 for v in intervals.values()):
@@ -151,7 +153,10 @@ def prepare(args, folder):
                   geometry=dict(config=str(folder/"geometry.json"), pose="corrected"),
                   pixel_mask_file=str(folder/"pixel_mask.json"), output_directory=str(folder/"runs"),
                   unfolder=unfolder, tracking=tracking, alignment=alignment,
-                  monitoring=dict(reference_layer=ref, snapshots=True, builder_acquisition=True))
+                  monitoring=dict(reference_layer=ref, snapshots=True, builder_acquisition=True,
+                                  compact_diagnostics=not args.debug,
+                                  full_snapshot_every=(args.full_snapshot_every if args.full_snapshot_every is not None
+                                                       else cfg.get("full_snapshot_every", 10))))
     for key in ("snapshot_interval_seconds", "snapshot_timing"):
         if key in cfg:
             config["monitoring"][key] = cfg[key]

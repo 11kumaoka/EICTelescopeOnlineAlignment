@@ -94,6 +94,18 @@ class SetReplayTest(unittest.TestCase):
                                                     tracks=[] if i else [dict(record=0)]) for i in range(2)])
         return rows
 
+    def test_diagnostic_mode_for_each_replay(self):
+        for final, compact, expected in [(False, True, 'summary'), (True, True, 'sidecar'),
+                                         (False, False, None), (True, False, None)]:
+            acquisition = dict(monitoring=dict(compact_diagnostics=compact))
+            with patch.object(sr, 'reconstruct', side_effect=InterruptedError) as cmd, \
+                 self.assertRaises(InterruptedError):
+                sr.replay(self.root/f"run-{final}-{compact}", self.source, self.config, self.mask,
+                          **self.kwargs, final=final, calibration_id='cal-7', acquisition=acquisition)
+            prefix = '-Pmosaix_tracking_audit:diagnostics='
+            options = [s[len(prefix):] for s in cmd.call_args.kwargs['extra'] if s.startswith(prefix)]
+            self.assertEqual(options, [expected] if expected else [])
+
     def test_trial_and_final_use_same_wire_and_configuration(self):
         original = self.source.read_bytes()
 

@@ -119,6 +119,19 @@ auto histogram(Args&&... args) {
   return value;
 }
 
+struct SpatialMap {
+  std::unique_ptr<TH2D> hist;
+  mosaix::monitoring::MapChanges changes;
+  void fill(double x, double y, bool record) {
+    int bin = hist->Fill(x, y);
+    if (!record) return;
+    // ROOT returns -1 for a flow bin excluded from its statistical moments,
+    // even though it incremented that bin.
+    if (bin < 0) bin = hist->FindFixBin(x, y);
+    changes.mark(hist->GetNcells(), bin);
+  }
+};
+
 class MosaixMonitoring final : public JEventProcessor {
 public:
   MosaixMonitoring(Configuration config, std::shared_ptr<mosaix::monitoring::MonitoringState> state)
@@ -132,6 +145,7 @@ public:
       throw std::invalid_argument("Invalid MosaixMonitoring axis, output or reference layer");
     if (cfg.windowsPerTF && !cfg.acquisitionLog.empty())
       throw std::invalid_argument("Choose acquisitionLog or windowsPerTF");
+    recordChanges = cfg.snapshots.enabled && cfg.snapshots.fullEvery > 1;
     ROOT::EnableThreadSafety();
     quality = histogram<TH1D>("timeframes", "Parent Timeslices", 6, 0., 6.);
     const char* labels[] = {"total", "empty", "incomplete", "completeness_unknown", "accepted", "rejected"};
@@ -167,16 +181,16 @@ public:
 
     for (unsigned layer = 0; layer < layers; ++layer) {
       const std::string id = std::to_string(layer);
-      maps[layer] = histogram<TH2D>(("hit_xy_l" + id).c_str(), ("Layer " + id +
+      maps[layer].hist = histogram<TH2D>(("hit_xy_l" + id).c_str(), ("Layer " + id +
           ";Monitoring X [mm];Monitoring Y [mm]").c_str(),
           cfg.xBins, cfg.xMin, cfg.xMax, cfg.yBins, cfg.yMin, cfg.yMax);
     }
     for (unsigned layer = 0; layer < pairs.size(); ++layer) {
       const auto& suffix = pairs[layer].suffix;
-      xx[layer] = histogram<TH2D>(("corr_x" + suffix).c_str(),
+      xx[layer].hist = histogram<TH2D>(("corr_x" + suffix).c_str(),
           "Overlapping windows;Reference X [mm];Layer X [mm]",
           cfg.xBins, cfg.xMin, cfg.xMax, cfg.xBins, cfg.xMin, cfg.xMax);
-      yy[layer] = histogram<TH2D>(("corr_y" + suffix).c_str(),
+      yy[layer].hist = histogram<TH2D>(("corr_y" + suffix).c_str(),
           "Overlapping windows;Reference Y [mm];Layer Y [mm]",
           cfg.yBins, cfg.yMin, cfg.yMax, cfg.yBins, cfg.yMin, cfg.yMax);
     }
@@ -302,6 +316,7 @@ public:
       ++totals.revision;
       ++totals.timeframes;
       ++totals.versions[version ? std::to_string(*version) : "unassigned"];
+      if (!totals.runs.contains(header.getRunNumber())) requireCheckpoint = true;
       ++totals.runs[header.getRunNumber()];
     }
     quality->Fill(0.5);
@@ -347,7 +362,7 @@ public:
           hit.hidden = clusters ? std::ranges::any_of(clusters->members.at(hit.recIndex), hidden)
                                 : hidden(hit.rawIndex);
         }
-        if (!hit.hidden) maps[layer]->Fill(hit.x, hit.y);
+        if (!hit.hidden) maps[layer].fill(hit.x, hit.y, recordChanges);
       }
     }
     // Pair hits directly within this TF, with identical timing cuts for both views.
@@ -390,7 +405,8 @@ public:
       if (h.Write() <= 0) throw std::runtime_error("Cannot write MOSAIX monitoring histogram");
     };
     if (!data->pending.empty()) throw std::runtime_error("Unfinished MOSAIX track parents at EOS");
-    visitHistograms(write);
+    visitOtherHistograms(write);
+    visitMaps([&](SpatialMap& map) { write(*map.hist); });
     auto summary = hotChannels.summary();
     if (displayMask.changed()) summary["monitoring_mask"] = displayMask.status(false);
     if (TObjString(summary.dump().c_str()).Write("hot_channels") <= 0)
@@ -408,28 +424,32 @@ public:
 
 private:
   template <typename Visitor>
-  void visitHistograms(Visitor visit) const {
+  void visitOtherHistograms(Visitor visit) const {
     data->visitTracks(visit);
     visit(*quality);
     visit(*rawHitsPerTF);
     for (const auto& hist : rawHitsByLayer) visit(*hist);
     visit(*layerQuality);
     visit(*maskCounts);
-    for (unsigned layer = 0; layer < layers; ++layer) {
-      visit(*maps[layer]);
-    }
-    for (unsigned layer = 0; layer < pairs.size(); ++layer) {
-      visit(*xx[layer]);
-      visit(*yy[layer]);
-      const auto& plots = windowsByLayer[layer];
-      if (!plots.x[0]) continue;
+    for (const auto& plots : windowsByLayer) {
       if (plots.delta) {
         visit(*plots.delta);
         visit(*plots.trend);
       }
+    }
+  }
+
+  template <typename Visitor>
+  void visitMaps(Visitor visit) {
+    for (auto& map : maps) visit(map);
+    for (unsigned layer = 0; layer < pairs.size(); ++layer) {
+      visit(xx[layer]);
+      visit(yy[layer]);
+      auto& plots = windowsByLayer[layer];
+      if (!plots.x[0].hist) continue;
       for (unsigned radius = 0; radius <= 2; ++radius) {
-        visit(*plots.x[radius]);
-        visit(*plots.y[radius]);
+        visit(plots.x[radius]);
+        visit(plots.y[radius]);
       }
     }
   }
@@ -442,17 +462,8 @@ private:
     const auto locked = std::chrono::steady_clock::now();
     const auto& totals = data->totals;
     if (!finished && displayMask.update(cfg.snapshots.directory, totals.timeframes)) {
-      for (auto& map : maps) map->Reset();
-      for (unsigned i = 0; i < pairs.size(); ++i) {
-        xx[i]->Reset();
-        yy[i]->Reset();
-        auto& plots = windowsByLayer[i];
-        if (!plots.x[0]) continue;
-        for (unsigned radius = 0; radius <= 2; ++radius) {
-          plots.x[radius]->Reset();
-          plots.y[radius]->Reset();
-        }
-      }
+      visitMaps([](SpatialMap& map) { map.hist->Reset(); });
+      requireCheckpoint = true;
       ++data->totals.revision;
     }
     if (totals.revision == previous) return copy;
@@ -466,12 +477,38 @@ private:
     copy.activeLayerMask = totals.activeLayerMask;
     copy.versions = totals.versions;
     copy.runs = totals.runs;
-    visitHistograms([&](const TH1& hist) {
+    // If capture or publication failed, never publish a patch with a gap.
+    bool full = !recordChanges || finished || requireCheckpoint ||
+                previous != lastCapture || sinceFull + 1 >= cfg.snapshots.fullEvery;
+    requireCheckpoint = true;
+    auto cloneHistogram = [&](const TH1& hist) {
       std::unique_ptr<TH1> clone(static_cast<TH1*>(hist.Clone()));
       if (!clone) throw std::runtime_error("Failed to clone MOSAIX histogram");
       clone->SetDirectory(nullptr);
       copy.histograms.push_back(std::move(clone));
-    });
+    };
+    visitOtherHistograms(cloneHistogram);
+    // A paused browser can request the whole chain. Bound the data even
+    // during bursts, leaving room for up to 31 headers in the server limit.
+    if (!full) {
+      visitMaps([&](SpatialMap& map) {
+        if (full) return;
+        copy.patches.push_back(map.changes.take(*map.hist));
+        patchBytes += copy.patches.back().words.size() * sizeof(std::uint32_t);
+        if (patchBytes > 16u * 1024u * 1024u) full = true;
+      });
+    }
+    if (full) {
+      copy.patches.clear();
+      patchBytes = 0;
+      visitMaps([&](SpatialMap& map) {
+        cloneHistogram(*map.hist);
+        map.changes.clear();
+      });
+    }
+    lastCapture = copy.revision;
+    sinceFull = full ? 0 : sinceFull + 1;
+    requireCheckpoint = false;
     copy.lockWait = locked - waiting;
     copy.lockHeld = std::chrono::steady_clock::now() - locked;
     return copy;
@@ -537,7 +574,7 @@ private:
   }
 
   struct WindowPlots {
-    std::array<std::unique_ptr<TH2D>, 3> x, y;
+    std::array<SpatialMap, 3> x, y;
     std::unique_ptr<TH1D> delta;
     std::unique_ptr<TH2D> trend;
   };
@@ -586,7 +623,8 @@ private:
   void correlateWindows(unsigned layer, const std::vector<Hit>& reference,
                         const std::vector<Hit>& other, std::optional<std::uint64_t> offset) {
     auto& plots = windowsByLayer[layer];
-    if (!plots.x[0]) {
+    if (!plots.x[0].hist) {
+      requireCheckpoint = true;
       const auto& suffix = pairs[layer].suffix;
       if (pairs[layer].timing) {
         plots.delta = histogram<TH1D>(("delta_window" + suffix).c_str(),
@@ -597,10 +635,10 @@ private:
       }
       for (unsigned radius = 0; radius <= 2; ++radius) {
         const auto tag = "_w" + std::to_string(radius) + suffix;
-        plots.x[radius] = histogram<TH2D>(("corr_x" + tag).c_str(),
+        plots.x[radius].hist = histogram<TH2D>(("corr_x" + tag).c_str(),
             "Window correlation;Reference X [mm];Layer X [mm]",
             cfg.xBins, cfg.xMin, cfg.xMax, cfg.xBins, cfg.xMin, cfg.xMax);
-        plots.y[radius] = histogram<TH2D>(("corr_y" + tag).c_str(),
+        plots.y[radius].hist = histogram<TH2D>(("corr_y" + tag).c_str(),
             "Window correlation;Reference Y [mm];Layer Y [mm]",
             cfg.yBins, cfg.yMin, cfg.yMax, cfg.yBins, cfg.yMin, cfg.yMax);
       }
@@ -620,8 +658,8 @@ private:
         if (timed && plots.trend) plots.trend->Fill(elapsed, delta);
         if (ref.hidden || target.hidden) continue;
         for (auto radius = distance; radius <= 2; ++radius) {
-          plots.x[radius]->Fill(ref.x, target.x);
-          plots.y[radius]->Fill(ref.y, target.y);
+          plots.x[radius].fill(ref.x, target.x, recordChanges);
+          plots.y[radius].fill(ref.y, target.y, recordChanges);
         }
       }
     }
@@ -643,8 +681,8 @@ private:
       for (const auto& [end, match] : opposite) {
         const Hit& ref = side == 0 ? *hit : *match;
         const Hit& target = side == 0 ? *match : *hit;
-        xx[layer]->Fill(ref.x, target.x);
-        yy[layer]->Fill(ref.y, target.y);
+        xx[layer].fill(ref.x, target.x, recordChanges);
+        yy[layer].fill(ref.y, target.y, recordChanges);
       }
       active[side].emplace(hit->time->end, hit);
     }
@@ -657,8 +695,12 @@ private:
   std::unique_ptr<TH1D> quality, rawHitsPerTF;
   std::array<std::unique_ptr<TH1D>, layers> rawHitsByLayer;
   std::unique_ptr<TH2D> layerQuality, maskCounts;
-  std::array<std::unique_ptr<TH2D>, layers> maps;
-  std::vector<std::unique_ptr<TH2D>> xx, yy;
+  bool recordChanges = false, requireCheckpoint = true;
+  std::uint64_t lastCapture = 0;
+  std::size_t patchBytes = 0;
+  int sinceFull = 0;
+  std::array<SpatialMap, layers> maps;
+  std::vector<SpatialMap> xx, yy;
   // Destroy first, so the capture callback cannot outlive any of its inputs.
   std::shared_ptr<mosaix::monitoring::RunStatistics> statistics;
   std::jthread writer, sampler;
@@ -711,6 +753,8 @@ extern "C" void InitPlugin(JApplication* app) {
   app->SetDefaultParameter("MosaixMonitoring:yMin", cfg.yMin, "Lower transverse Y bound in mm");
   app->SetDefaultParameter("MosaixMonitoring:yMax", cfg.yMax, "Upper transverse Y bound in mm");
   app->SetDefaultParameter("MosaixMonitoring:snapshotEnabled", cfg.snapshots.enabled, "Publish ROOT snapshots");
+  app->SetDefaultParameter("MosaixMonitoring:fullSnapshotEvery", cfg.snapshots.fullEvery,
+                           "Complete ROOT every N publications (1..32), including first and final");
   app->SetDefaultParameter("MosaixMonitoring:snapshotTiming", cfg.snapshots.timing,
                            "Log event-lock wait, hold and snapshot publication times");
   app->SetDefaultParameter("MosaixMonitoring:snapshotIntervalSeconds", cfg.snapshots.intervalSeconds,

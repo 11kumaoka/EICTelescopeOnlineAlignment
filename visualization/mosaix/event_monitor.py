@@ -1,8 +1,11 @@
 """Live child events and Run 93 examples in both global X–Z and X–Y."""
 from collections import deque
-from functools import lru_cache
+from contextlib import nullcontext
+from dataclasses import dataclass
+from functools import lru_cache, partial
 from hashlib import sha256
 from itertools import product
+from pathlib import Path
 import json
 import os
 import re
@@ -10,6 +13,7 @@ import secrets
 import threading
 
 from geometry.mosaix import Geometry, LAYERS, TILES, decode, load_config
+from .attempts import attempts_path, with_attempts
 from .fit_monitor import read, require
 from .geometry_monitor import layer_pose
 from .journal import JournalCheckpoint
@@ -22,6 +26,39 @@ EXAMPLES = {(6371, 0), (8813, 0), (10631, 0), (50320, 0), (51286, 0),
             (99985, 0), (99906, 0), (99961, 0), (4581, 1), (99805, 0)}
 _TF = re.compile(rb'"tfID"\s*:\s*(?:' + b'|'.join(str(k).encode() for k, _ in EXAMPLES) + rb')\b')
 _LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class _Span:
+    """Only server-generated offsets are seekable. A replay may replace a journal."""
+    path: Path
+    offset: int
+    size: int
+    checksum: bytes
+
+    def read(self):
+        require(not self.path.is_symlink() and self.path.is_file())
+        with self.path.open('rb') as stream:
+            return self.from_stream(stream)
+
+    def from_stream(self, stream):
+        stream.seek(self.offset)
+        raw = stream.read(self.size)
+        require(sha256(raw).digest() == self.checksum)
+        return raw
+
+
+def _span(path, offset, raw):
+    return _Span(path, offset, len(raw), sha256(raw).digest())
+
+
+def _entry(path, offset, line, row):
+    entry = dict(source=_span(path, offset, line))
+    if path.name == 'children.jsonl':
+        entry.update(run=row['run'], version=row['alignmentVersion'], identity=identity(row))
+    else:
+        entry.update(trackCount=len(row['resolvedTracks']))
+    return entry
 
 
 @lru_cache(maxsize=8)
@@ -55,26 +92,46 @@ def examples(path):
                 row = json.loads(line)
                 key = row['tfID'], row['eventID']
                 if key in EXAMPLES:
-                    rows[key] = row
+                    rows[key] = _entry(path, offset, line, row)
             offset += len(line)
         state.update(rows=rows, checkpoint=JournalCheckpoint(stream, stat, offset))
         return rows.copy()
 
 
 def recent(path):
-    # Workers may finish out of order. Ignore the in-progress final line and
-    # read extra entries on both sides of the join without scanning the run.
+    # Tail the two independently ordered streams without retaining their records.
+    # Keep complete lines only, even when a writer appends during this read.
+    rows = {}
     with path.open('rb') as stream:
         end = stream.seek(0, 2)
-        start = max(0, end - 8 * 1024 * 1024)
+        floor = max(0, end - 8 * 1024 * 1024)
+        # With compact diagnostics the newest 400 entries are normally <1 MiB.
+        # Avoid scanning all 8 MiB on every refresh to find the oldest boundary.
+        start, remaining = end, 2 * LIMIT + 1
+        while start > floor and remaining:
+            count = min(256 * 1024, start - floor)
+            start -= count
+            block = os.pread(stream.fileno(), count, start)
+            n = block.count(b'\n')
+            if n < remaining:
+                remaining -= n
+            else:
+                index = len(block)
+                for _ in range(remaining):
+                    index = block.rfind(b'\n', 0, index)
+                start += index + 1
+                remaining = 0
         stream.seek(start)
-        lines = stream.read(end - start).split(b'\n')[int(start > 0):-1]
-    rows = {}
-    for line in lines[-2 * LIMIT:]:
-        row = json.loads(line)
-        key = row['tfID'], row['eventID']
-        require(all(type(i) is int and i >= 0 for i in key) and key not in rows)
-        rows[key] = row
+        if remaining and start:
+            stream.readline(end - start)
+        while (offset := stream.tell()) < end:
+            line = stream.readline(end - offset)
+            if not line.endswith(b'\n'):
+                break
+            row = json.loads(line)
+            key = row['tfID'], row['eventID']
+            require(all(type(i) is int and i >= 0 for i in key) and key not in rows)
+            rows[key] = _entry(path, offset, line, row)
     return rows
 
 
@@ -190,14 +247,24 @@ def event_monitor(root, *, compact=False):
     directory = root / 'mille'
     require(not directory.is_symlink())
     paths.append(directory if directory.is_dir() else root)
-    stamps = tuple((s.st_ino, s.st_size, s.st_mtime_ns) for s in map(lambda p: p.stat(), paths))
+    sidecar = attempts_path(paths[1])
+    if sidecar.exists():
+        require(not sidecar.is_symlink())
+        paths.append(sidecar)
+    stamps = tuple((s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                   for s in (p.stat() for p in paths))
     live = _events(root, stamps, seed_source(root))
     final = _sidecar(root)
     if compact:
         return _event_index(root, live, final)
-    if final is None:
-        return live
-    return dict(live, final=match_events(live, final) if 'events' in final else final)
+    # The complete legacy feed and offline export deliberately expand all rows.
+    result = dict(live, events=[_load(e) for e in live['events']])
+    if final is not None:
+        if 'events' in final:
+            final = match_events(live, final)
+            final['events'] = [_load(e) for e in final['events']]
+        result['final'] = final
+    return result
 
 
 def _sidecar(root):
@@ -210,17 +277,42 @@ def _sidecar(root):
             progress = read(folder / 'progress.json')
             return {'status': 'pending' if progress['state'] == 'RUNNING' else 'unavailable'}
         stat = path.lstat()
-        return _final(path, (stat.st_ino, stat.st_size, stat.st_mtime_ns), read(root/'manifest.json')['run_id'])
+        stamp = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        return _final(path, stamp, read(root/'manifest.json')['run_id'])
     except (OSError, ValueError, KeyError, TypeError, IndexError, AttributeError):
         # A bad or stale sidecar must never prevent displaying the acquisition.
         return {'status': 'unavailable'}
 
 
-# Share references to the existing two immutable journal snapshots. Never accept
-# a file name or a byte offset from the browser. Late requests cannot end up
-# reading a different event at the same index after a new snapshot is published.
+def _acquisition(child_ref, fit_ref, geometry, tiles, seed_token, checkpoint, details):
+    child = json.loads(child_ref.read())
+    fit = json.loads(fit_ref.read())
+    if details:
+        fit = with_attempts(fit_ref.path, fit, checkpoint)
+    seeds = saved_seeds(seed_token) if 'seedCount' not in fit.get('trackingDiagnostics', {}) else None
+    return project(child, fit, geometry, tiles, seeds)
+
+
+def _load(row, details=True):
+    if '_project' in row:
+        return row['_project'](details)
+    if '_span' in row:
+        event = json.loads(row['_span'].read())
+        if 'acquisitionEvent' in row:
+            event['acquisitionEvent'] = row['acquisitionEvent']
+        return event
+    return row  # An already materialized event in a standalone export.
+
+
+# Only the latest list holds full recent events. Keep two generations of cheap
+# locators so a request in flight can still complete after a new publication.
 _INDEX_LOCK = threading.Lock()
 _INDEXES = deque(maxlen=2)
+_CURRENT = None
+
+
+def _count(row):
+    return row['trackCount'] if 'trackCount' in row else len(row['tracks'])
 
 
 def split_events(live, final, token):
@@ -229,22 +321,20 @@ def split_events(live, final, token):
 
     def compact(data):
         events = data['events']
-        last_track = next((e for e in reversed(events) if e['tracks']), None)
+        last_track = next((e for e in reversed(events) if _count(e)), None)
         rows = []
         for i, event in enumerate(events):
             if i >= len(events) - RECENT:
-                # Keep these complete, including CKF diagnostics, even offline.
-                rows.append(event)
+                rows.append(_load(event))
                 continue
             ref = f'{token}-{len(details)}'
             details[ref] = event
             if event.get('example') or event is last_track:
-                # Allow immediate display, fetch the large CKF attempts on selection.
-                row = {k: v for k, v in event.items() if k != 'attempts'}
+                row = {k: v for k, v in _load(event, False).items() if k != 'attempts'}
             else:
                 row = {k: event[k] for k in ('run', 'tf', 'event', 'version', 'acquisitionEvent')
                        if k in event}
-                row['trackCount'] = len(event['tracks'])
+                row['trackCount'] = _count(event)
             rows.append(dict(row, detail=ref))
         return dict(data, events=rows)
 
@@ -255,14 +345,17 @@ def split_events(live, final, token):
 
 
 def _event_index(root, live, final):
+    global _CURRENT
     with _INDEX_LOCK:
-        for path, before, after, summary, _ in _INDEXES:
+        if _CURRENT:
+            path, before, after, summary = _CURRENT
             if path == root and live is before and (final is after or
                     (final and 'events' not in final and final == after)):
                 return summary
         matched = match_events(live, final) if final is not None and 'events' in final else final
         summary, details = split_events(live, matched, secrets.token_hex(12))
-        _INDEXES.append((root, live, final, summary, details))
+        _INDEXES.append((root, details))
+        _CURRENT = root, live, final, summary
         return summary
 
 
@@ -275,23 +368,60 @@ def event_feed(root, query):
         raise ValueError('Invalid event query')
     key = match.group(1)
     with _INDEX_LOCK:
-        for path, _, _, _, details in _INDEXES:
-            if path == root and key in details:
-                return dict(detail=key, event=details[key])
-    return None  # Expired snapshot. Never substitute a similarly numbered event.
+        row = next((details[key] for path, details in _INDEXES if path == root and key in details), None)
+    if row is not None:
+        try:
+            return dict(detail=key, event=_load(row))
+        except (OSError, ValueError):
+            pass  # A replaced journal/sidecar is no longer this generation.
+    return None
 
 
-@lru_cache(maxsize=2)
+def _final_entry(event, span):
+    return dict(run=event['run'], tf=event['tf'], event=event['event'], set=event['set'],
+                version=event['version'], example=event.get('example', False),
+                identity=event.get('identity'), trackCount=len(event['tracks']), _span=span)
+
+
+@lru_cache(maxsize=1)
 def _final(path, stamp, run_id):
-    data = read(path)
-    require(data['run_id'] == run_id)
-    require(isinstance(data['events'], list))
-    for event in data['events']:
-        require(str(event['set']) in data['planes'] and event['version'] == event['set'])
+    """Index both compact and pretty-printed legacy documents, one event at a time."""
+    # The original file remains a valid standalone JSON document. Only its
+    # byte ranges are retained; Python objects for prior events are discarded.
+    require(not path.is_symlink())
+    text = path.read_bytes().decode('utf-8')
+    match = re.search(r'"events"\s*:\s*\[', text)
+    require(match is not None)
+    pos = match.end()
+    offset = len(text[:pos].encode())
+    decoder = json.JSONDecoder()
+    rows = []
+    while True:
+        while text[pos].isspace():
+            pos += 1
+            offset += 1
+        if text[pos] == ']':
+            break
+        if rows:
+            require(text[pos] == ',')
+            pos += 1
+            offset += 1
+            while text[pos].isspace():
+                pos += 1
+                offset += 1
+        event, end = decoder.raw_decode(text, pos)
+        require(isinstance(event, dict) and event['version'] == event['set'])
         require(all(type(event[k]) is int for k in ('run', 'tf', 'event')) and
                 isinstance(event['tracks'], list) and
                 (event.get('identity') is None or isinstance(event['identity'], str)))
-    return data
+        raw = text[pos:end].encode()
+        rows.append(_final_entry(event, _span(path, offset, raw)))
+        pos = end
+        offset += len(raw)
+    data = json.loads(text[:match.end()] + text[pos:])
+    require(data['run_id'] == run_id and data['events'] == [])
+    require(all(str(e['set']) in data['planes'] for e in rows))
+    return dict(data, events=rows)
 
 
 def match_events(live, final):
@@ -311,7 +441,7 @@ def match_events(live, final):
     return dict(final, events=rows, status='ready' if rows else 'pending')
 
 
-def verified_display(directory, geometry, spec):
+def verified_display(directory, geometry, spec, *, compact=False):
     """Use the identical child/track rows just checked against the final PODIO frames."""
     model = Geometry(geometry, pose='corrected')
     tiles = [[model.tile_pose(i, t) for t in range(TILES)] for i in range(LAYERS)]
@@ -325,9 +455,15 @@ def verified_display(directory, geometry, spec):
                                                        'appliedCalibrationID', 'alignmentStatus')))
             require((child['tfID'], child['eventID']) == (fit['tfID'], fit['eventID']))
             require(child['originalTFID'] == spec['firstTF'] + child['tfID'])
+            fit = with_attempts(directory/'tracks.jsonl', fit)
             event = project(dict(child, tfID=child['originalTFID']), fit, model, tiles)
             event.update(version=spec['trackSetID'], set=spec['trackSetID'],
                          calibration=spec['appliedCalibrationID'], setStatus=spec['alignmentStatus'])
+            # The scratch directory is reclaimed before the set is published.
+            # Keep just the encoded bytes while waiting for the publication lock.
+            if compact:
+                raw = json.dumps(event, allow_nan=False, separators=(',', ':')).encode()
+                event = _final_entry(event, raw)
             rows.append(event)
     return dict(run_id=spec['sourceRunID'], cutoff=spec['ckfChi2Cut'], events=rows,
                 planes={str(spec['trackSetID']): plane_bounds(model, tiles)})
@@ -343,11 +479,45 @@ def merge_display(previous, incoming):
     return dict(incoming, events=kept, planes={str(e['set']): planes[str(e['set'])] for e in kept})
 
 
-@lru_cache(maxsize=2)
+def publish_display(path, previous, incoming):
+    """Atomically merge verified sets without retaining their projected details."""
+    merged = merge_display(previous, incoming)
+    tmp = path.with_suffix('.tmp')
+    header = {k: v for k, v in merged.items() if k != 'events'}
+    rows = []
+    require(not path.is_symlink())
+    old = path.open('rb') if previous['events'] else nullcontext()
+    with old as source, tmp.open('xb') as stream:
+        stream.write(json.dumps(header, allow_nan=False, separators=(',', ':')).encode()[:-1])
+        stream.write(b',"events":[')
+        for event in merged['events']:
+            if rows:
+                stream.write(b',')
+            if '_span' in event:
+                value = event['_span']
+                raw = value if isinstance(value, bytes) else value.from_stream(source)
+                summary = dict(event, _span=_span(path, stream.tell(), raw))
+            else:
+                raw = json.dumps(event, allow_nan=False, separators=(',', ':')).encode()
+                summary = _final_entry(event, _span(path, stream.tell(), raw))
+            stream.write(raw)
+            rows.append(summary)
+        stream.write(b']}')
+    tmp.replace(path)
+    return dict(header, events=rows)
+
+
+@lru_cache(maxsize=1)
 def _events(root, stamps, seed_token):
-    seeds = saved_seeds(seed_token)
     children = recent(root / 'children.jsonl')
     tracks = recent(root / 'tracks.jsonl')
+    sidecar = attempts_path(root / 'tracks.jsonl')
+    checkpoint = None
+    if sidecar.exists():
+        require(not sidecar.is_symlink() and sidecar.is_file())
+        with sidecar.open('rb') as stream:
+            info = os.fstat(stream.fileno())
+            checkpoint = JournalCheckpoint(stream, info, info.st_size)
     keys = set(sorted(children.keys() & tracks.keys())[-LIMIT:])
     if any(child.get('run') == 93 for child in children.values()):
         children.update(examples(root / 'children.jsonl'))
@@ -358,7 +528,7 @@ def _events(root, stamps, seed_token):
     missing = set()
     for key in sorted(keys):
         child = children[key]
-        version = child['alignmentVersion']
+        version = child['version']
         require(type(version) is int and version >= 0)
         if version in missing:
             continue
@@ -368,7 +538,11 @@ def _events(root, stamps, seed_token):
                 missing.add(version)
                 continue
             transforms[version], planes[version] = data
-        events.append(project(child, tracks[key], geometry, transforms[version], seeds))
+        events.append(dict(run=child['run'], tf=key[0], event=key[1], version=version,
+                           identity=child['identity'], trackCount=tracks[key]['trackCount'],
+                           example=child['run'] == 93 and key in EXAMPLES,
+                           _project=partial(_acquisition, child['source'], tracks[key]['source'],
+                                            geometry, transforms[version], seed_token, checkpoint)))
     cutoff = None
     manifest = root / 'manifest.json'
     if manifest.is_file() and not manifest.is_symlink():

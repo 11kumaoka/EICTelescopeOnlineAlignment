@@ -4,6 +4,8 @@ from collections import defaultdict
 import json
 import sqlite3
 
+from visualization.mosaix.attempts import AttemptVerifier
+
 
 def unsigned(value):
     if type(value) is not int or not 0 <= value < 2**64:
@@ -158,13 +160,15 @@ class Audit:
         self.events, last = self.db.execute("SELECT count(*), max(event) FROM physics").fetchone()
         if self.events and last != self.events - 1:
             raise ValueError("Gap in physicsEventNumber")
-        with (run / "tracks.jsonl").open("rb") as lines:
+        track_path = run / "tracks.jsonl"
+        with track_path.open("rb") as lines, AttemptVerifier(track_path) as verifier:
             while True:
                 pos = lines.tell()
                 line = lines.readline()
                 if not line:
                     break
                 row = json.loads(line)
+                verifier.check(row)
                 selected = [track for track, decision in zip(row["resolvedTracks"],
                             row["alignmentDecisions"], strict=True) if decision == "accepted"]
                 if selected != row["alignmentTracks"]:

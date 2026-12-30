@@ -64,11 +64,12 @@ using Seconds = std::chrono::duration<double>;
 using Json = nlohmann::json;
 
 struct TemporaryFiles {
-  fs::path root, index;
+  fs::path root, index, bins;
   ~TemporaryFiles() {
     std::error_code ignored;
     fs::remove(root, ignored);
     fs::remove(index, ignored);
+    fs::remove(bins, ignored);
   }
 };
 
@@ -88,8 +89,31 @@ void writeRoot(const fs::path& path, const Snapshot& data, const std::string& me
     throw std::runtime_error("failed closing " + path.string());
 }
 
+// Every intermediate frame contains absolute values only for bins changed
+// since the preceding publication. The browser can request any subset by name.
+void writePatches(const fs::path& path, const Snapshot& data, const Json& metadata) {
+  Json header{{"snapshot_id", metadata.at("snapshot_id")}, {"run_id", metadata.at("run_id")},
+              {"map_base", metadata.at("map_base")}};
+  std::uint64_t offset = 0;
+  for (const auto& patch : data.patches) {
+    header["maps"][patch.name] = {offset, patch.words.size()/3, patch.entries, patch.stats};
+    offset += patch.words.size() * sizeof(std::uint32_t);
+  }
+  std::ofstream out;
+  out.exceptions(std::ios::failbit | std::ios::badbit);
+  out.open(path, std::ios::binary);
+  out << header.dump() << '\n';
+  for (const auto& patch : data.patches) {
+    if (!patch.words.empty())
+      out.write(reinterpret_cast<const char*>(patch.words.data()),
+                static_cast<std::streamsize>(patch.words.size() * sizeof(std::uint32_t)));
+  }
+  out.close();
+}
+
 void publish(const fs::path& directory, const fs::path& target, const Snapshot& data,
-             const SnapshotConfig& cfg, unsigned reference, std::uint64_t id, TimeframeTracks::Cache& cache) {
+             const SnapshotConfig& cfg, unsigned reference, std::uint64_t id,
+             std::uint64_t base, TimeframeTracks::Cache& cache) {
   const auto millis = std::chrono::duration_cast<std::chrono::milliseconds>(
       data.captured.time_since_epoch()).count();
   Json metadata{{"snapshot_id", id}, {"file", target.filename().string()},
@@ -111,11 +135,19 @@ void publish(const fs::path& directory, const fs::path& target, const Snapshot& 
   for (const auto& h : data.histograms)
     metadata["entries"][h->GetName()] = h->GetEntries();
 
+  const bool live = !data.patches.empty();
+  if (live) {
+    if (!base || id <= base || id - base >= 32) throw std::runtime_error("Broken map chain");
+    metadata["map_base"] = base;
+    for (const auto& patch : data.patches) metadata["entries"][patch.name] = patch.entries;
+  }
   fs::create_directories(directory);
   const std::string prefix = std::string(".snapshot-") + TUUID().AsString();
-  TemporaryFiles temp{directory / (prefix + ".tmp"), directory / (prefix + ".json.tmp")};
+  TemporaryFiles temp{directory / (prefix + ".tmp"), directory / (prefix + ".json.tmp"),
+                      directory / (prefix + ".bins.tmp")};
   const auto encoded = metadata.dump();
   writeRoot(temp.root, data, encoded, cache);
+  if (live) writePatches(temp.bins, data, metadata);
   std::ofstream index;
   index.exceptions(std::ios::failbit | std::ios::badbit);
   index.open(temp.index);
@@ -123,11 +155,24 @@ void publish(const fs::path& directory, const fs::path& target, const Snapshot& 
   index.close();
 
   // Same-directory link is atomic and, unlike rename, never replaces a snapshot.
+  auto bins = target;
+  bins.replace_extension(".bins");
+  bool linked = false;
   fs::create_hard_link(temp.root, target);
   try {
-    fs::rename(temp.index, directory / "latest.json");
+    if (live) {
+      fs::create_hard_link(temp.bins, bins);
+      linked = true;
+    }
+    // latest.json remains a standard, complete, independently readable ROOT.
+    fs::rename(temp.index, directory / (live ? "live.json" : "latest.json"));
+    if (!live) {
+      std::error_code ignored;
+      fs::remove(directory / "live.json", ignored);
+    }
   } catch (...) {
     std::error_code ignored;
+    if (linked) fs::remove(bins, ignored);
     fs::remove(target, ignored);
     throw;
   }
@@ -140,8 +185,10 @@ std::uint64_t highestId(const fs::path& directory) {
   for (const auto& entry : fs::directory_iterator(directory)) {
     const auto filename = entry.path().filename().string();
     std::string_view digits(filename);
-    if (!digits.starts_with("snapshot_") || !digits.ends_with(".root")) continue;
-    digits.remove_prefix(9);
+    if (digits.starts_with("snapshot_") && digits.ends_with(".root")) digits.remove_prefix(9);
+    else if (digits.starts_with("live_") && (digits.ends_with(".root") || digits.ends_with(".bins")))
+      digits.remove_prefix(5);
+    else continue;
     digits.remove_suffix(5);
     std::uint64_t value;
     const auto end = digits.data() + digits.size();
@@ -158,7 +205,8 @@ void run(std::stop_token stop, SnapshotConfig cfg, unsigned reference, Capture c
   std::unique_lock waitLock(waitMutex);
   std::uint64_t lastRevision = 0;
   std::uint64_t id = 0;
-  fs::path current;
+  std::uint64_t base = 0;
+  std::vector<fs::path> current;
   TimeframeTracks::Cache cache;
   std::deque<std::pair<Clock::time_point, fs::path>> retired;
   for (;;) {
@@ -171,10 +219,11 @@ void run(std::stop_token stop, SnapshotConfig cfg, unsigned reference, Capture c
         if (id == std::numeric_limits<std::uint64_t>::max())
           throw std::overflow_error("snapshot ID exhausted");
         std::ostringstream name;
-        name << "snapshot_" << std::setfill('0') << std::setw(6) << ++id << ".root";
+        const bool full = data.patches.empty();
+        name << (full ? "snapshot_" : "live_") << std::setfill('0') << std::setw(6) << ++id << ".root";
         auto target = directory / name.str();
         const auto start = Clock::now();
-        publish(directory, target, data, cfg, reference, id, cache);
+        publish(directory, target, data, cfg, reference, id, base, cache);
         lastRevision = data.revision;
         if (cfg.timing) {
           using Millis = std::chrono::duration<double, std::milli>;
@@ -183,8 +232,16 @@ void run(std::stop_token stop, SnapshotConfig cfg, unsigned reference, Capture c
               << " lock_held_ms=" << Millis(data.lockHeld).count()
               << " publish_ms=" << Millis(Clock::now() - start).count() << std::endl;
         }
-        if (!current.empty()) retired.emplace_back(Clock::now(), std::move(current));
-        current = std::move(target);
+        // Retire a whole chain together. Its first file must outlive its last patch.
+        if (full) {
+          base = id;
+          for (const auto& path : current) retired.emplace_back(Clock::now(), path);
+          current.clear();
+        } else {
+          auto bins = target;
+          current.push_back(bins.replace_extension(".bins"));
+        }
+        current.push_back(std::move(target));
       }
       // Only files superseded by this writer are eligible. Start the reader
       // grace period when latest.json changes, even after a long idle run.
@@ -203,7 +260,7 @@ void run(std::stop_token stop, SnapshotConfig cfg, unsigned reference, Capture c
 } // namespace
 
 std::jthread startWriter(SnapshotConfig config, unsigned reference, Capture capture) {
-  if (!std::isfinite(config.intervalSeconds) || config.intervalSeconds < 0.001 ||
+  if (config.fullEvery < 1 || config.fullEvery > 32 || !std::isfinite(config.intervalSeconds) || config.intervalSeconds < 0.001 ||
       config.intervalSeconds > 86400 || !std::isfinite(config.retentionSeconds) ||
       config.retentionSeconds <= 0 || config.directory.empty())
     throw std::invalid_argument("Invalid MosaixMonitoring snapshot interval, retention or directory");

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "MapChanges.h"
 #include "TrackStatistics.h"
 #include "TimeframeTracks.h"
 #include <TH1.h>
@@ -22,9 +23,11 @@ struct SnapshotConfig {
   std::string directory = "monitoring";
   std::string runId;
   bool timing = false;
+  int fullEvery = 1;
 };
 
 struct Snapshot {
+  std::vector<MapPatch> patches;
   TimeframeTracks timeframeTracks;
   nlohmann::json hotChannels, monitoringMask;
   std::uint64_t revision = 0;

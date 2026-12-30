@@ -278,6 +278,7 @@ to enable snapshots. The same parameters work with ETFB and MXTF.
 | `snapshotEnabled` | false | Start one dedicated writer per processor |
 | `snapshotIntervalSeconds` | 2 | Wait between writes, from 0.001 to 86400 seconds |
 | `snapshotDirectory` | `monitoring` | Directory for one active writer, relative to EICrecon's working directory or absolute |
+| `fullSnapshotEvery` | 1 (10 via run.sh) | Write a complete ROOT every N publications (1–32) |
 | `snapshotRetentionSeconds` | 60 | Positive grace period after a snapshot is superseded |
 
 Use a directory on a filesystem supporting hard links and atomic rename.
@@ -498,12 +499,19 @@ restores the full view. A change of run, active mask or reference layer
 also clears the starting point. Run totals, other views, ROOT files,
 reconstruction, alignment and other browser tabs are unaffected.
 
-The browser fetches an uncached index. Views that need ROOT fetch the
-compressed file in one GET to avoid a race with retention. JSROOT verifies
-the embedded metadata and reads the selected histograms. Reset keeps one
-compressed baseline for all map and correlation selections. A view only
-replaces its last successful plots after validation. Identical maps reuse
-their existing plots. A missing file triggers one immediate index retry.
+The browser requests `/latest.json?live=1`. The unqualified `latest.json`
+always identifies a complete ROOT. Between complete files, the writer copies
+the non-spatial plots and records only changed TH2D bins, including flow bins.
+A live index identifies the full base and the current non-spatial ROOT.
+`/map-delta` selects the requested maps from successive binary frames.
+Each frame contains a JSON header and a newline, then sorted (uint32 bin,
+float64 cumulative content) pairs in little-endian order for each map.
+The server retains the whole chain together. The browser checks the run,
+mask, frame sequence and entry counts before replacing the last good view.
+Pause and Reset preserve all map selections. Canvas renders overview maps
+and Expand opens JSROOT. The first and final publications are complete,
+as are changes of run, mask or map layout. More than 16 MiB of accumulated
+binary updates causes an early full publication.
 Background pages stop polling. Event, tracking and set diagnostics use
 conditional requests. The original full JSON feeds remain available.
 

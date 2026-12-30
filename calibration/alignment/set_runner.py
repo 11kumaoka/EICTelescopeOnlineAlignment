@@ -17,7 +17,7 @@ from calibration.reconstruction import set_replay
 from calibration.reconstruction.set_residuals import valid_residuals
 from geometry.mosaix import Geometry
 from research_common import REPO, digest
-from visualization.mosaix.event_monitor import merge_display, verified_display
+from visualization.mosaix.event_monitor import publish_display, verified_display
 
 MIN_SEARCH_CUT = 15.
 DEFAULT_SEARCH_CUT = 10000.
@@ -122,6 +122,8 @@ class Coordinator:
             seed_mm = unfolder.get("max_residual", 1.)
         preferred_mm = unfolder.get("preferred_seed_residual_mm", 0.)
         self.acquisition = config
+        if debug and config.get("monitoring", {}).get("compact_diagnostics"):
+            self.acquisition = dict(config, monitoring=dict(config["monitoring"], compact_diagnostics=False))
         self.mask = self.run/"pixel_mask.json"
         for name in ("geometry.json", "pixel_mask.json"):
             if digest(self.run/name) != manifest["sha256"][name]:
@@ -254,7 +256,7 @@ class Coordinator:
                 _compare(selected, stats)
             display = None
             if (final/'display-offsets.json').is_file():
-                display = verified_display(final, geometry, read(final/'set.json'))
+                display = verified_display(final, geometry, read(final/'set.json'), compact=True)
             root = final/"reconstructed.root"
             if not root.stat().st_size or digest(stream) != row["wire_sha256"]:
                 raise ValueError("Missing ROOT output or changed input")
@@ -270,6 +272,11 @@ class Coordinator:
             ready = temp/"ready"
             ready.mkdir()
             root.rename(ready/root.name)
+            # Keep full CKF history addressable even when the trial directory is removed.
+            details = final/"tracks.jsonl.attempts.zlib"
+            if details.exists():
+                for path in (final/"tracks.jsonl", details):
+                    path.rename(ready/path.name)
             receipt = dict(record, run_id=self.rid, run_number=self.number, geometry=geometry,
                            geometry_hash=gh, mask_sha256=digest(self.mask), final=stats,
                            root_sha256=digest(ready/root.name), fit=fit)
@@ -284,8 +291,7 @@ class Coordinator:
                     self.latest = (row["last_tf"], cid, geometry)
                 self.report(row, **record)
                 if display is not None:
-                    self.display = merge_display(self.display, display)
-                    _write(self.root/'events.json', self.display)
+                    self.display = publish_display(self.root/'events.json', self.display, display)
             print(name, status, reason, flush=True)
         except Exception as error:
             self.report(row, status="FAILED", reason=str(error))

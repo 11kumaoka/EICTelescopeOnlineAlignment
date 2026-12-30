@@ -201,10 +201,13 @@ def _validate(c):
         # Small samples can still be fitted. Independent validation retains
         # its own minimum number of distinct full-layer parent TFs.
     monitoring = c["monitoring"]
-    optional = ("builder_acquisition", "snapshot_interval_seconds", "snapshot_timing")
+    optional = ("builder_acquisition", "snapshot_interval_seconds", "snapshot_timing",
+                "compact_diagnostics", "full_snapshot_every")
     _fields(monitoring, "reference_layer snapshots" +
             "".join(" " + key for key in optional if isinstance(monitoring, dict) and key in monitoring))
-    for key in ("builder_acquisition", "snapshot_timing"):
+    if "full_snapshot_every" in monitoring:
+        _integer(monitoring["full_snapshot_every"], 1, 32)
+    for key in ("builder_acquisition", "snapshot_timing", "compact_diagnostics"):
         if key in monitoring and type(monitoring[key]) is not bool:
             raise ValueError(f"Expected boolean {key}")
     if "snapshot_interval_seconds" in monitoring:
@@ -270,6 +273,10 @@ def _parameters(c, run):
     # publishes the discarded acquisition origins before sending each TF.
     if c["monitoring"].get("builder_acquisition"):
         selection["MosaixMonitoring:acquisitionLog"] = str(run / "builder/acquisition.jsonl")
+    if c["monitoring"].get("compact_diagnostics"):
+        selection["mosaix_tracking_audit:diagnostics"] = "sidecar"
+    if "full_snapshot_every" in c["monitoring"]:
+        selection["MosaixMonitoring:fullSnapshotEvery"] = c["monitoring"]["full_snapshot_every"]
     if "snapshot_interval_seconds" in c["monitoring"]:
         selection["MosaixMonitoring:snapshotIntervalSeconds"] = c["monitoring"]["snapshot_interval_seconds"]
     if "snapshot_timing" in c["monitoring"]:
