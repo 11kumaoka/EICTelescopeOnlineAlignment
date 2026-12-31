@@ -114,9 +114,68 @@ function setAlignmentView(panel, standalone) {
   const scaled = v => Number.isFinite(v) ? decimal(1000 * v) : missing;
   const bytes = v => {
     if (!Number.isFinite(v)) return missing;
-    const n = Math.min(3, Math.floor(Math.log2(Math.max(1, v)) / 10));
-    return decimal(v / 1024 ** n) + [' B', ' KiB', ' MiB', ' GiB'][n];
+    const n = Math.min(4, Math.floor(Math.log2(Math.max(1, v)) / 10));
+    return decimal(v / 1024 ** n) + [' B', ' KiB', ' MiB', ' GiB', ' TiB'][n];
   };
+  function duration(value) {
+    if (!Number.isFinite(value)) return missing;
+    const seconds = Math.round(value);
+    if (seconds < 60) return seconds + ' s';
+    if (seconds < 3600) return Math.floor(seconds / 60) + ' min ' + seconds % 60 + ' s';
+    return Math.floor(seconds / 3600) + ' h ' + Math.floor(seconds / 60) % 60 + ' min';
+  }
+
+  // Refresh this small region independently of the selected set and its fit plots.
+  const backlog = node('section', null, 'set-backlog');
+  backlog.setAttribute('aria-label', 'Alignment backlog');
+  let sampling = false, samples = [];
+  function showBacklog(data) {
+    backlog.hidden = !data;
+    backlog.replaceChildren();
+    if (!data) return;
+    const head = node('div', null, 'set-line');
+    const grid = node('div', null, 'backlog-grid');
+    const history = (data.history || []).filter(p => Number.isFinite(p.elapsed_s));
+    const first = history[0]?.elapsed_s, span = history.at(-1)?.elapsed_s - first;
+    head.append(node('h2', 'Alignment backlog'),
+      node('small', data.retention === 'segmented' ? 'Segmented MXTF input' : 'MXTF input retained'));
+    if (span > 0) head.append(node('small', 'Last ' + duration(span) + ' · Wall time · Independent scales'));
+    function metric(field, label, value, note) {
+      const tile = node('div');
+      tile.dataset.metric = field;
+      tile.append(node('small', label), node('strong', value), node('small', note));
+      if (span > 0 && history.every(p => Number.isFinite(p[field]))) {
+        const peak = Math.max(...history.map(p => p[field]));
+        const top = field === 'buffered_bytes' ? bytes(peak) : count(peak);
+        const title = label + ' · Last ' + duration(span) + ' · Peak ' + top;
+        const chart = svg('svg', {viewBox:'0 0 260 30', preserveAspectRatio:'none', role:'img', 'aria-label':title});
+        // One stepped path per counter, even for long captures. Preserve timing across missed samples.
+        const y = p => (28 - 25 * p[field] / Math.max(1, peak)).toFixed(1);
+        let path = 'M0 ' + y(history[0]);
+        for (const p of history.slice(1))
+          path += 'H' + (260 * (p.elapsed_s - first) / span).toFixed(1) + 'V' + y(p);
+        chart.append(svg('title', {}, title), svg('path', {d:path, 'vector-effect':'non-scaling-stroke'}));
+        tile.append(chart);
+      }
+      grid.append(tile);
+    }
+    metric('queued_sets', 'Queued sets', count(data.queued_sets),
+      'Oldest wait ' + duration(data.oldest_wait_s) + ' · Peak ' + count(data.peak_queued_sets));
+    metric('active_sets', 'Active sets', count(data.active_sets) + (data.jobs ? ' / ' + count(data.jobs) : ''),
+      count(data.completed_sets) + ' completed · Oldest unfinished ' + duration(data.oldest_unfinished_s));
+    metric('pending_tf', 'Pending TF', count(data.pending_tf),
+      count(data.acquired_tf) + ' joined · ' + count(data.finalized_tf) + ' finalized');
+    metric('buffered_bytes', 'MXTF on disk', bytes(data.buffered_bytes),
+      'Peak ' + bytes(data.peak_buffered_bytes) + ' · ' + bytes(data.released_bytes) + ' released');
+    const foot = node('div', null, 'set-line');
+    foot.append(node('small', 'Forming set · ' + count(data.forming_tracks) + ' / ' + count(data.target_tracks) + ' tracks'),
+      node('small', 'Pending TF includes forming, queued and active sets.'));
+    if (Number.isFinite(data.contiguous_tf) && data.contiguous_tf < data.finalized_tf) {
+      foot.append(node('small', 'Finalized from start · ' + count(data.contiguous_tf) + ' TF'));
+    }
+    foot.append(node('small', 'Disk free · ' + bytes(data.free_bytes)));
+    backlog.append(head, grid, foot);
+  }
   // A converged fit is provisional until the set's final replay is verified.
   const fitStatus = (set, step) => step.status === 'stable' && set.status !== 'STABLE'
     ? 'geometry_converged' : step.status;
@@ -407,7 +466,15 @@ function setAlignmentView(panel, standalone) {
         summary.append(node('small', 'Alignment χ² is diagnostic only · CKF cut unchanged'));
       }
       if (sets.length) summary.append(button('Follow latest', () => selectSet(undefined), pinned == null));
-      const parts = [title, summary, node('small',
+      if (feed.live_backlog && !sampling && !standalone) {
+        sampling = true;
+        pollAlignment('/set_alignment.json?backlog=1', backlog, 'Alignment backlog', data => {
+          samples = data.runs;
+          showBacklog(samples.find(row => row.run_id === selectedRun));
+        });
+      }
+      showBacklog(run.backlog ?? samples.find(row => row.run_id === selectedRun));
+      const parts = [title, summary, backlog, node('small',
         'Acquisition uses fixed geometry. Each set starts at its own v0, using the nominal geometry or a previous stable set.')];
       if (run.reason) parts.push(node('p', run.reason, 'set-reason'));
       if (active) {

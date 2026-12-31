@@ -1,6 +1,5 @@
 """Online alignment by immutable acquisition interval, with independent ACTS replays."""
 import argparse
-from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import errno
 import json
 import math
@@ -12,6 +11,7 @@ import threading
 import time
 
 from calibration.alignment import set_fit
+from calibration.alignment.set_backlog import Backlog
 from calibration.alignment.set_intervals import extract, intervals, read
 from calibration.reconstruction import set_replay
 from calibration.reconstruction.set_residuals import valid_residuals
@@ -187,39 +187,41 @@ class Coordinator:
                 self.report(cleanup_warning=str(error))
             print(f"Warning: scratch cleanup deferred for {path}: {error}", file=sys.stderr, flush=True)
 
-    def process(self, *, finished=lambda: True, first_only=False):
-        pending = set()
+    def write_backlog(self, snapshot):
+        # Do not rescan scratch or rewrite the full iteration history on every heartbeat.
+        _write(self.root/"backlog.json", snapshot)
 
-        def check_source():
-            for task in pending:
-                if task.done():
-                    task.result()
-            return finished()
+    def check_published(self, row):
+        """The final replay has verified PODIO. Check the published files before unlink."""
+        folder = self.root/f"set-{row['set_id']:06d}"
+        receipt = read(folder/"calibration.json")
+        if (receipt["run_id"] != self.rid or receipt["run_number"] != self.number
+                or any(receipt[k] != row[k] for k in (
+                    "set_id", "first_tf", "last_tf", "byte_start", "byte_end", "wire_sha256",
+                    "calibration_id", "status", "accepted_digest", "tracks", "events", "resolved"))
+                or receipt["geometry_hash"] != set_replay.geometry_hash(receipt["geometry"])
+                or receipt["mask_sha256"] != digest(self.mask)
+                or receipt["root_sha256"] != digest(folder/"reconstructed.root")):
+            raise ValueError(f"Unverified set output, keeping MXTF for {folder.name}")
 
+    def process(self, *, finished=lambda: True, first_only=False, release_wire=False):
+        if release_wire and (self.debug or first_only or self.root.parent != self.run
+                             or not self.acquisition.get("wire_segment_tfs")):
+            raise ValueError("MXTF reclamation requires a fresh complete in-place capture")
+        backlog = Backlog(self, reclaim=release_wire)
         try:
-            with ThreadPoolExecutor(max_workers=self.jobs) as pool:
-                for item in intervals(self.run, self.settings["tracks"], self.settings["seconds"],
-                                      finished=check_source):
-                    if len(pending) >= self.jobs:
-                        done, pending = wait(pending, return_when=FIRST_COMPLETED)
-                        for task in done:
-                            task.result()
-                    row = dict(item, history=[], status="QUEUED", tracks=item["selected"])
-                    with self.lock:
-                        self.progress["sets"].append(row)
-                        self.report()
-                    pending.add(pool.submit(self.worker, row))
-                    if first_only:
-                        break
-                for task in pending:
-                    task.result()
-            if not self.progress["sets"]:
-                raise ValueError("No admitted TFs")
+            backlog.run(intervals, finished, first_only)
             self._cleanup(self.scratch)
+            backlog.publish("COMPLETED")
             self.report(state="COMPLETED")
             return self.progress
         except Exception as error:
             self.report(state="FAILED", reason=str(error))
+            try:
+                backlog.running.clear()  # pool shutdown has joined every in-flight job
+                backlog.publish("FAILED")
+            except Exception as secondary:
+                print("Could not save failed backlog:", secondary, file=sys.stderr)
             raise
 
     def worker(self, row):
@@ -380,6 +382,7 @@ def main():
     parser.add_argument("run", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--follow", action="store_true")
+    parser.add_argument("--release-wire", action="store_true", help="Reclaim verified live MXTF segments")
     parser.add_argument("--first-set", action="store_true")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--tracks", type=int)
@@ -393,11 +396,15 @@ def main():
     opts = vars(parser.parse_args())
     follow, first = opts.pop("follow"), opts.pop("first_set")
     run = opts["run"]
+    release = opts.pop("release_wire")
+    if release and not follow:
+        parser.error("--release-wire requires --follow")
     if opts["policy"]:
         opts["policy"] = read(opts["policy"])
     if not follow and read(run/"termination.json")["exit_code"] != 0:
         raise ValueError("Source run did not terminate cleanly")
-    Coordinator(**opts).process(finished=lambda: not follow or source_closed(run), first_only=first)
+    Coordinator(**opts).process(finished=lambda: not follow or source_closed(run), first_only=first,
+                                release_wire=release)
 
 
 if __name__ == "__main__":

@@ -29,7 +29,7 @@ if [[ -f $repo/.git ]]; then
 fi
 # The MOSAIX launcher passes one read-only mount per input, or loopback-only live ports.
 index=0
-while [[ $1 == --mxcr-input || $1 == --mxcr-port ]]; do
+while [[ $1 == --mxcr-input || $1 == --mxcr-port || $1 == --mxtf-port ]]; do
   if [[ $1 == --mxcr-input ]]; then
     [[ $2 == /* && -f "$2" && $2 != *,* ]] || exit 2
     docker_args+=(--mount "type=bind,source=$2,target=/mxcr/$index.mxcr,readonly")

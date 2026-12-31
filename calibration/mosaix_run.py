@@ -1,4 +1,4 @@
-"""Run one MOSAIX acquisition from files or live MXCR, optionally aligning independent track sets."""
+"""Run MOSAIX from file/live MXCR or external MXTF, optionally aligning independent track sets."""
 import argparse
 import json
 import os
@@ -32,6 +32,8 @@ def arguments(argv=None):
     p.add_argument("--iterations", type=int, help="Maximum iterations per set")
     p.add_argument("--jobs", type=int, help="Concurrent sets")
     p.add_argument("--no-sets", action="store_true", help="Only acquisition, reconstruction and monitoring")
+    p.add_argument("--direct-mxtf", action="store_true",
+                   help="Accept external ack-v3 MXTF on host loopback port 5556, bypass the MXCR Builder")
     p.add_argument("--live", action="store_true", help="Receive native MXCR streams on host loopback")
     p.add_argument("--no-monitor", action="store_true", help="Only save the final monitoring archive")
     p.add_argument("--refresh", action="append", type=refresh_interval, default=[], metavar="VIEW=SECONDS",
@@ -40,6 +42,8 @@ def arguments(argv=None):
                    help="Delay between ROOT snapshots and display-mask checks (default 2 seconds)")
     p.add_argument("--full-snapshot-every", type=int,
                    help="Complete ROOT every N publications, 1–32 (default 10, always complete at end)")
+    p.add_argument("--wire-segment-tfs", type=int,
+                   help="TFs per reclaimable MXTF file (default 1024, 0 keeps the full journal)")
     p.add_argument("--debug", action="store_true", help="Keep intermediate files")
     p.add_argument("--check", action="store_true", help="Validate inputs and frozen settings without Docker")
     p.add_argument("--inside", type=Path, help=argparse.SUPPRESS)
@@ -78,7 +82,7 @@ def prepare(args, folder):
     cfg, base = load_profile(path)
     fields(cfg, "run geometry mask monitoring active_layers inputs workers clustering max_raw_hits_per_tf "
            "unfolder tracking sets integration_window_ps sync_mode reference_layer tf_width_us "
-           "skip_reversed_stf snapshot_interval_seconds snapshot_timing refresh_seconds full_snapshot_every", "run")
+           "skip_reversed_stf wire_segment_tfs snapshot_interval_seconds snapshot_timing refresh_seconds full_snapshot_every", "run")
     monitoring = cfg.get("monitoring", {})
     fields(monitoring, "example_events", "monitoring")
     intervals = cfg.get("refresh_seconds", {})
@@ -96,6 +100,9 @@ def prepare(args, folder):
         raise ValueError("Use a geometry with a single starting pose")
     if not geometry.get("updates"):
         geometry["updates"] = [{}]
+    direct = args.direct_mxtf
+    if direct and (args.live or args.input is not None):
+        raise ValueError("Choose one input: --direct-mxtf, --live or --input")
     inputs = cfg.get("inputs", {})
     if not isinstance(inputs, dict):
         raise ValueError("Expected an inputs object")
@@ -104,9 +111,15 @@ def prepare(args, folder):
             raise ValueError("Choose --input or --live")
         inputs["files"] = str(Path(args.input).expanduser().absolute())
     width = cfg.get("integration_window_ps", 50_000_000)
-    planes = resolve_inputs(inputs, base, geometry, number, live=args.live,
-                            active_layers=cfg.get("active_layers"), integration_window_ps=width)
+    if direct:
+        planes = dict(active_layers=cfg.get("active_layers", list(range(len(geometry["layer_x_mm"])))),
+                      layers=[], input_mode="direct-mxtf")
+    else:
+        planes = resolve_inputs(inputs, base, geometry, number, live=args.live,
+                                active_layers=cfg.get("active_layers"), integration_window_ps=width)
     layers = planes["active_layers"]
+    if not layers:
+        raise ValueError("No active MOSAIX layers")
     ref = cfg.get("reference_layer", layers[0])
     mode = cfg.get("sync_mode", "periodic-trigger")
     if mode not in ("periodic-trigger", "hit-correlation"):
@@ -161,6 +174,8 @@ def prepare(args, folder):
         rc._integer(sets["jobs"], 1, 32)
         rc._integer(sets["iterations"], 1, 1000)
         if sets["seconds"] is not None:
+            if direct:
+                raise ValueError("Direct MXTF has no acquisition offsets. Use tracks without --set-seconds.")
             set_windows(sets["seconds"], width)
         minimum = options.get("min_layers", max(4, count - 1))
         rc._integer(minimum, 4, count)
@@ -204,15 +219,23 @@ def prepare(args, folder):
             config["monitoring"][key] = cfg[key]
     if args.snapshot_interval_seconds is not None:
         config["monitoring"]["snapshot_interval_seconds"] = args.snapshot_interval_seconds
+    segment = args.wire_segment_tfs if args.wire_segment_tfs is not None else cfg.get("wire_segment_tfs", 1024)
+    rc._integer(segment, 0)
+    if selected:
+        config["wire_segment_tfs"] = 0 if args.debug else segment
+    if direct:
+        config.update(input_mode="direct-mxtf", endpoint="tcp://0.0.0.0:5556")
+        config["monitoring"]["builder_acquisition"] = False
     rc._validate(config)
     write_json(folder/"run.json", config)
-    workflow = dict(live=args.live, sync_mode=mode, skip_reversed_stf=skip, tf_width_us=tf_width,
+    workflow = dict(live=args.live or direct, sync_mode="direct-mxtf" if direct else mode,
+                    skip_reversed_stf=False if direct else skip, tf_width_us=None if direct else tf_width,
                     sets=sets, refresh_seconds={**intervals, **dict(args.refresh)})
     write_json(folder/"workflow.json", workflow)
     write_json(folder/"inputs.json", planes)
     # The replayer connects to the builder inside the container. In live mode
     # only Docker's host loopback publishes the individual receiver ports.
-    docker = []
+    docker = ["--mxtf-port", "5556"] if direct else []
     for row in planes["layers"]:
         addr, port = row["endpoint"].rsplit(":", 1)
         if addr != "tcp://127.0.0.1" or port == "5556":
@@ -252,8 +275,12 @@ def preflight(args):
                   "· max outliers", a["max_outliers"], "· fixed", a["fixed_layers"])
             print("Set duration", "unlimited" if sets["seconds"] is None else f'{sets["seconds"]} s',
                   "· iterations", sets["iterations"], "· concurrent sets", sets["jobs"])
+            size = config["wire_segment_tfs"]
+            print("MXTF buffer", f"{size} TF/file · release after verification" if size else "retain until end")
         print("Masked pixels", len(read(folder/"pixel_mask.json")),
               "· example events", len(config["monitoring"].get("example_events", [])))
+        if args.direct_mxtf:
+            print("External MXTF · ack-v3 · tcp://127.0.0.1:5556 · no MXCR builder")
         planes = read(folder/"inputs.json")
         for layer, row in zip(config["active_layers"], planes.get("sources", planes["layers"])):
             print(f"L{layer} · P{row.get('plane', layer):02d} ·", row.get("file", row["endpoint"]))
@@ -343,9 +370,10 @@ def host(args):
     try:
         while proc.poll() is None:
             if not args.no_monitor and server is None:
-                ready = list((folder/"runs").glob("run-*/builder/ready.json"))
+                receipt = "ready.json" if args.direct_mxtf else "builder/ready.json"
+                ready = [run for run in (folder/"runs").glob("run-*") if (run/receipt).is_file()]
                 if len(ready) == 1:
-                    server = monitor(folder, ready[0].parents[1], workflow["refresh_seconds"])
+                    server = monitor(folder, ready[0], workflow["refresh_seconds"])
             time.sleep(1)
         if proc.returncode:
             failed_capture(folder, proc.returncode)

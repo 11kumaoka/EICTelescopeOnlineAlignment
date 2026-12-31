@@ -139,6 +139,16 @@ const updateSubTF = (() => {
       panel.replaceChildren();
     }
     if (!meta) return;
+    if (window.mosaixDirectMxtf) {
+      if (!panel.childElementCount) {
+        const head = dom('div', '');
+        head.className = 'subtf-head';
+        head.append(dom('h2', 'Direct MXTF input'),
+          dom('span', 'Relative windows are available for correlations. The input does not include TF Builder spans or acquisition timestamps.'));
+        panel.replaceChildren(head);
+      }
+      return status(null, false);
+    }
     try {
       if (last !== undefined && (window.mosaixArchive || paused)) return;
       const {body, headers, unchanged} = await monitorRead('/subtf.json', false, 5000, etag);

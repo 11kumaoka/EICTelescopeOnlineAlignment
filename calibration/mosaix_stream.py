@@ -115,6 +115,13 @@ def build_plugins(folder, search):
 
 def commands(folder, run, config, workflow, *, nominal=None, policy=None):
     """Use the same transport and set worker for normal runs and regression fixtures."""
+    sets = workflow.get("sets")
+    worker = set_outputs.command(sets, run, run, nominal=nominal, policy=policy) if sets else None
+    if (config.get("wire_segment_tfs") and sets and not sets["debug"] and "archive" not in sets
+            and not sets.get("compare_tracking") and not sets.get("first_set")):
+        worker.append("--release-wire")
+    if config.get("input_mode") == "direct-mxtf":
+        return dict(builder_args=None, replay_args=None, worker_args=worker)
     planes = str(folder/"planes.json")
     periodic = workflow.get("sync_mode", "periodic-trigger") == "periodic-trigger"
     builder = PYTHON + [
@@ -122,14 +129,14 @@ def commands(folder, run, config, workflow, *, nominal=None, policy=None):
         "--output-dir", str(run/"builder"), "--sync-mode", workflow.get("sync_mode", "periodic-trigger"),
         "--mxtf-sender", "build/step1/streaming_zeromq/MosaixMxtfSender",
         "--mxtf-ready", str(run/"ready.json"), "--run-number", str(config["run_number"]),
-        "--output-endpoint", config["endpoint"], "--idle-ms", "300000", "--timeout-ms", "5000",
-        "--profile-stream"]
+        "--output-endpoint", config["endpoint"], "--idle-ms", "300000", "--timeout-ms", "5000"]
+    if "wire_segment_tfs" not in config:
+        builder.append("--profile-stream")  # legacy tools that consume the Builder journal
     if periodic:
         builder.append("--skip-reversed-stf" if workflow.get("skip_reversed_stf", True) else "--no-skip-reversed-stf")
     else:
         builder += ["--tf-width-us", str(workflow["tf_width_us"]),
                     "--reference-layer", str(config["monitoring"]["reference_layer"])]
-    sets = workflow.get("sets")
     if sets and not sets["debug"]:
         builder.append("--compact-stream")
     replay = None
@@ -140,7 +147,6 @@ def commands(folder, run, config, workflow, *, nominal=None, policy=None):
             "--builder-summary", str(run/"builder/summary.json")]
         if periodic:
             replay.append("--trigger-synchronized")
-    worker = set_outputs.command(sets, run, run, nominal=nominal, policy=policy) if sets else None
     return dict(builder_args=builder, replay_args=replay, worker_args=worker)
 
 
@@ -173,12 +179,17 @@ def capture(folder, run, config, *, builder_args, replay_args, worker_args):
         control = start("control", CONTROL+["start",out,rid])
         try:
             wait_for(run/"ready.json", control)
-            builder = start("builder", builder_args)
-            wait_for(run/"builder/ready.json", builder)
-            if replay_args:
-                start("replay", replay_args)
+            if builder_args is None:
+                check(config.get("input_mode") == "direct-mxtf" and not replay_args,
+                      "Missing MXCR builder for this input")
+                print("Ready for external MXTF", read(run/"ready.json"), flush=True)
             else:
-                print("Ready for live MXCR input", read(run/"builder/ready.json"), flush=True)
+                builder = start("builder", builder_args)
+                wait_for(run/"builder/ready.json", builder)
+                if replay_args:
+                    start("replay", replay_args)
+                else:
+                    print("Ready for live MXCR input", read(run/"builder/ready.json"), flush=True)
             if worker_args:
                 start("set-worker", worker_args)
             print(f"Run {number} · {size} accepted tracks per set · {len(config['active_layers'])} layers",
@@ -192,6 +203,12 @@ def capture(folder, run, config, *, builder_args, replay_args, worker_args):
                         progress = read(run/"set_alignment/progress.json")
                         print("Track sets:", [(x["set_id"], x["status"], len(x["history"]))
                                              for x in progress["sets"][-4:]], flush=True)
+                    backlog = run/"set_alignment/backlog.json"
+                    if worker_args and backlog.is_file():
+                        q = read(backlog)
+                        print(f"Alignment · {q['queued_sets']} queued · {q['active_sets']} active · "
+                              f"{q['pending_tf']} TF pending · MXTF {q['buffered_bytes'] / 2**20:.1f} MiB "
+                              f"held / {q['released_bytes'] / 2**20:.1f} MiB released", flush=True)
                     path = run/"online_alignment.json"
                     if path.is_file():
                         data = read(path)
@@ -201,7 +218,18 @@ def capture(folder, run, config, *, builder_args, replay_args, worker_args):
                 time.sleep(1)
             healthy()
             report = read(run/"verification.json")
-            transport = read(run/"builder/summary.json")
+            if builder_args is None:
+                # Direct streams have no sender-side logs. Cross-check the receiver
+                # stop boundary, ACK audit and configured integration window instead.
+                boundary = read(run/"boundary.json")
+                ready = read(run/"ready.json")
+                check(boundary["run_id"] == ready["run_id"] == rid and report["ack_identity_verified"]
+                      and report["accepted_tf_complete"] and boundary["external_eos_received"],
+                      "Incomplete direct MXTF capture")
+                transport = dict(frames=boundary["accepted"], integration_window_ps=ready["integration_window_ps"],
+                                 clean_input=report["external_stream_complete"])
+            else:
+                transport = read(run/"builder/summary.json")
             elapsed = time.monotonic() - started
             check(read(run/"state.json")["state"] == "completed" and report["passed"]
                   and report["alignment_verified"] and transport["clean_input"]

@@ -7,6 +7,7 @@
 #include "MosaixTimeframeConversion.h"
 #include "MosaixZmqTransport.h"
 #include "MosaixQueueCommit.h"
+#include "MosaixReplayJournal.h"
 #include "TelescopeTimeframeSerialization.h"
 #include "TelescopeZmqTransport.h"
 
@@ -380,7 +381,8 @@ public:
 
   ReceiverWorker(std::string endpoint,
                  eic::telescope::streaming::transport::TransportOptions options, bool mxtf, Journal* journal,
-                 const std::string& control)
+                 const std::string& control, const std::string& replayDirectory,
+                 std::uint32_t wireSegmentTFs)
       : m_control(control), m_journal(journal), m_endpoint(std::move(endpoint)), m_options(std::move(options)),
         m_capacity(m_options.highWaterMark > 0
                        ? static_cast<std::size_t>(m_options.highWaterMark)
@@ -389,6 +391,10 @@ public:
       if (!mxtf || !m_journal) throw JException("Operator Stop requires audited MXTF");
       m_gate.reset(std::fopen((m_control / "admission.lock").c_str(), "r+"));
       if (!m_gate) throw JException("Cannot open MXTF admission lock");
+    }
+    if (!replayDirectory.empty()) {
+      if (!m_gate) throw JException("MXTF replay requires audited admission control");
+      m_replay.emplace(replayDirectory, wireSegmentTFs);
     }
     m_thread = std::thread(&ReceiverWorker::run, this, mxtf);
 
@@ -458,6 +464,9 @@ private:
     {
       AdmissionLock guard(m_gate.get());
       if (requested()) return false;
+      // No spool for rejected DATA or transport re-ACKs. A write failure
+      // exits commitMosaixData before FIFO publication and acknowledgement.
+      if (m_replay) m_replay->append(item.timeframe.value());
       m_stream = item.message.streamId;
       m_queue.push_back(std::move(item));
       ++m_accepted;
@@ -476,6 +485,7 @@ private:
     if (external) m_stream = terminal.message.streamId;
     const bool stopped = requested();
     if (!external && !stopped) throw JException("Unrequested MXTF closure");
+    if (!external && m_replay) m_replay->finish();
     writeNewJson(m_control / "boundary.json",
       {{"pid", ::getpid()}, {"run_id", m_control.filename().string()},
        {"reason", stopped ? "operator_stop" : "external_eos"},
@@ -595,6 +605,7 @@ private:
 #ifdef MOSAIX_STOP_TEST_ONLY
           stopTestBarrier("received_eos", 0);
 #endif
+          if (m_replay) m_replay->finish();
           receiver->acknowledgeLast();
           if (m_gate) {
             seal(std::move(item));
@@ -634,6 +645,7 @@ private:
 
   std::filesystem::path m_control;
   std::unique_ptr<FILE, decltype(&std::fclose)> m_gate{nullptr, &std::fclose};
+  std::optional<eic::telescope::streaming::MosaixReplayJournal> m_replay;
   uint64_t m_accepted{};
   nlohmann::json m_stream = nullptr;
   Journal* m_journal;
@@ -990,7 +1002,8 @@ void TelescopeZmqEventSource::Open() {
       eic::telescope::streaming::validateMosaixConversionOptions({*m_runNumber, *m_windowPs});
     if (m_mxtf && !(*m_auditFile).empty())
       m_journal = std::make_unique<Journal>(*m_auditFile);
-    m_receiver = std::make_unique<ReceiverWorker>(m_endpoint, options, m_mxtf, m_journal.get(), *m_controlDir);
+    m_receiver = std::make_unique<ReceiverWorker>(m_endpoint, options, m_mxtf, m_journal.get(),
+                                                  *m_controlDir, *m_replayDirectory, *m_wireSegmentTFs);
   } catch (const std::exception &error) {
     throw JException("ZeroMQ受信threadの開始に失敗しました: " +
                      std::string(error.what()));

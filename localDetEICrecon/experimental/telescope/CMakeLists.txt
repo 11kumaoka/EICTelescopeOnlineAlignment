@@ -30,6 +30,11 @@ target_link_libraries(TelescopeTracking PRIVATE EICrecon::algorithms_tracking_li
 
 include(CTest)
 if(BUILD_TESTING)
+  add_executable(MosaixReplayJournalTest tools/MosaixReplayJournalTest.cc)
+  target_include_directories(MosaixReplayJournalTest PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/serialization/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/../../../streaming/zeromq/include)
+  add_test(NAME MosaixReplayJournalTest COMMAND MosaixReplayJournalTest)
   add_executable(MosaixTrackSetTest tools/MosaixTrackSetTest.cc)
   target_link_libraries(MosaixTrackSetTest PRIVATE nlohmann_json::nlohmann_json)
   add_test(NAME MosaixTrackSetTest COMMAND MosaixTrackSetTest)

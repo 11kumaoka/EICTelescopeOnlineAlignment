@@ -160,6 +160,37 @@ bash run.sh --config configs/beam.json --run 123 --live
 
 `--live` はファイル再生を省き、ローカル PC の 127.0.0.1 だけに受信ポートを公開します。`inputs.first_port` の既定は 5600、各ポートは先頭番号＋論理層番号です。`inputs.endpoint` で変更できます。5556 はコンテナ内の MXTF 用です。送信先には事前チェックで表示したアドレスを使います。受信準備完了後に各層から ZeroMQ PUSH でヘッダーを含む MXCR を送信し、最後に各層で長さ 0 のメッセージを送ります。`inputs.chips` がある場合は受信したヘッダーと照合します。ヒット同期では実際の読み出しに合わせて `inputs.active_gta` と `inputs.zero_suppression` も確認してください。
 
+## NestDAQ などの外部 MXTF から直接取得する
+
+既存の `--live` は各層の MXCR 入力用です。上流で既に TF を構築した場合は `--direct-mxtf` を選びます。下の例は既存の KEK 6 層設定と例示の Run 番号 123 を使います。最初のコマンドは設定確認だけを行い、次のコマンドで受信を開始します。
+
+```bash
+bash run.sh --config configs/kek_december.json --run 123 --direct-mxtf --check
+bash run.sh --config configs/kek_december.json --run 123 --direct-mxtf
+```
+
+- ホストにはループバックの `tcp://127.0.0.1:5556` のみを公開します。コンテナ内は `tcp://0.0.0.0:5556` で bind します。別ホストへの公開は行いません。
+- `Ready for external MXTF` の表示後、送信側は [MosaixZmqSender](../streaming/zeromq/src/MosaixZmqTransport.cc) と同じ ETZ1 v3、ZeroMQ REQ/REP、[MXTF FlatBuffers](../streaming/serialization/schema/MosaixTimeframe.fbs) を使います。単一 Stream、0 始まりの連続 Sequence と同一の TF ID、Geometry に合う論理層・active mask、TF 内相対 Window が必要です。Hit のない TF も送信し、各 DATA と最後の EOS で ACK を待ちます。任意の PUSH 送信を受けるモードではありません。
+- 上流に JSONL 保存・Set 管理・再送用データの長期保持は不要です。ACK タイムアウト時の通信再試行には直前の同一メッセージを使います。EICrecon が受信した TF のうち、受け入れるものをディスクへ書き出してからキュー登録・ACK を行います。ACK は Tracking 完了や停電時の永続性を保証しません。
+- MXTF に TF の開始 Window と実効長は含まれません。直接入力では Track 本数で Set を閉じ、`--set-seconds` は起動前に拒否します。取得開始・終了 Window は null です。Builder 固有のトリガー履歴や取得時刻を使う図は表示対象外です。MXCR 入力では従来の時刻記録を使用します。
+
+## Alignment backlog と MXTF の解放
+
+Track Set 有効時の保存元は取得用 EICrecon です。両入力方式とも、Run ディレクトリ内の `received/wire/` に既定で 1,024 TF ごとのファイルを作ります。内容はデコード済みの TF ID、Hit 列と必要に応じて active mask です。元の MXCR や転送ヘッダーは含みません。Python Coordinator が Set の範囲だけを切り出し、反復用のローカル Sender と別の EICrecon に渡します。従来の保存済み Run は引き続き `builder/wire.jsonl` を読みます。
+
+Alignment タブの **Alignment backlog** は `set_alignment/backlog.json` を読みます。Coordinator は約 1 秒ごとに集計し、直近 180 点と最大値を記録します。ブラウザーの更新周期はタブ設定に従います。
+
+| 表示 | 意味 |
+|---|---|
+| Queued sets | 区間確定後、Worker を待つ Set 数。Oldest wait は待機開始からの実時間 |
+| Active sets | 実行中の Set 数と上限。Completed は最終出力ができた Set 数で、STABLE 数とは異なります |
+| Pending TF | 取得側の親・子を照合した TF 数から最終出力済み TF 数を引いた値。収集中・待機中・処理中を含みます |
+| MXTF on disk | 再処理用 MXTF 本体の残存量。ROOT、監視用ログ、作業領域は別です。Disk free は実行領域の空き容量です |
+
+最終 PODIO の検証と公開を終え、出力 ROOT のハッシュと補正記録を照合した後、先頭から連続して確定した範囲に完全に含まれる書き込み済みファイルだけを解放します。後続 Set が先に完了しても、未完了 Set と共有するファイルや書き込み中のファイルは残ります。EOS 後も残りの Set を処理し、端数は INCOMPLETE として最終再構成します。
+
+`--wire-segment-tfs N` または装置設定の最上位 `wire_segment_tfs` で分割幅を指定できます。0 は Run 終了まで `received/wire.jsonl` を保持します。`--debug` は正常終了後もそのファイルと中間結果を残します。通常運転で既に解放した TF の再解析には上流の原データが必要です。未処理区間が増え続けるとディスクを使い切る可能性があり、自動上書きや Alignment の遅れに応じた送信制限はありません。
+
 ## 出力と確認
 
 実行ごとに `result/runNNNNNN/capture-…/` を新規作成します。入力は読み取り専用です。`--no-monitor` でブラウザを開かずに完走できます。
@@ -168,7 +199,7 @@ bash run.sh --config configs/beam.json --run 123 --live
 - 取得側の Geometry は v0 に固定します。各 Set は開始時点で利用できる直前の STABLE を初期値とし、その Set の TF だけで再 Tracking とフィットを繰り返します。χ² を新しい収束条件には使いません。
 - `set_alignment/set-*/` に各 Set の最終 ROOT と `calibration.json` を保存します。各 Set の収束状態は個別に記録されます。Tracks の residual は検証済み STABLE の最終再構成から集計します。
 - `INCOMPLETE` を含む全 Set で最終再構成の Track 数などを検証します。EIC 環境では ROOT ファイルの `MosaixTrackSet` とも照合します。
-- 監視データの保存内容、Run ID、TF 数、保存した HTML のハッシュを確認してから、取得用の一時データを削除します。`--debug` で中間結果も残せます。反復しない場合の ROOT は `runs/run-*/reconstructed.root` です。
+- 監視データの保存内容、Run ID、TF 数、保存した HTML のハッシュを確認してから、残りの取得用一時データを削除します。MXTF 本体は上記の手順で順次解放します。`--debug` で中間結果も残せます。反復しない場合の ROOT は `runs/run-*/reconstructed.root` です。
 - `inputs.json`、`run.json`、`workflow.json`、`geometry.json`、`pixel_mask.json` で実行条件を確認できます。問題があった場合は同じフォルダ内の各プロセスのログを確認してください。
 
 過去の Run 93 との厳密な比較や専用の回帰試験には従来の `bash validation/start_run93_recovery.sh` を使えます。

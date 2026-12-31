@@ -1,11 +1,13 @@
 """Join the acquisition journals without ever splitting a parent timeframe."""
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from decimal import Decimal
 import hashlib
 from itertools import islice
 import json
 from pathlib import Path
 import time
+
+from calibration.alignment.wire_segments import WireSource, wire_directory
 
 
 def set_windows(seconds, integration_window_ps=50_000_000):
@@ -53,8 +55,16 @@ def _parents(run, manifest, finished):
                 time.sleep(.1)
             return stack.enter_context(path.open("rb"))
 
-        parent, child, wire, clock = map(journal, (
-            "parents.jsonl", "mille/events.jsonl", "builder/wire.jsonl", "builder/acquisition.jsonl"))
+        parent, child = map(journal, ("parents.jsonl", "mille/events.jsonl"))
+        config = manifest["config"]
+        clock = None if config.get("input_mode") == "direct-mxtf" else journal("builder/acquisition.jsonl")
+        directory = wire_directory(run, config)
+        while not ((directory/"wire/manifest.json").is_file() or (directory/"wire.jsonl").is_file() or finished()):
+            time.sleep(.1)
+        source = stack.enter_context(closing(WireSource(directory)))
+        if "wire_segment_tfs" in config:
+            _require((source.limit or 0) == config["wire_segment_tfs"], "Unexpected MXTF segment size")
+        wire_end = 0
         closed = False
         next_check = 0.
         while True:
@@ -97,26 +107,41 @@ def _parents(run, manifest, finished):
                         progress = True
                 else:
                     _require(set(group) == set(range(n)), f"Child mismatch for TF {seq}")
-                    start = wire.tell()
-                    raw = _line(wire, closed)
-                    stamp = _line(clock, closed) if raw else None
-                    if raw and stamp:
-                        frame, tick = json.loads(raw), json.loads(stamp)
-                        _require(frame["timeframe_id"] == seq == tick["timeframe_id"]
-                                 and len(frame["hits"]) == parents[seq]["hits"]
-                                 and tick["run_id"] == rid and tick["run_number"] == number
-                                 and type(tick["offset"]) is int and tick["offset"] > previous,
-                                 f"Invalid MXTF or clock at TF {seq}")
-                        previous = tick["offset"]
-                        stop = tick.get("end_offset")
-                        _require(stop is None or type(stop) is int and stop >= previous,
-                                 f"Invalid acquisition end at TF {seq}")
-                        yield seq, previous, stop, sum(group.values()), start, raw
+                    # The receiver flushes the projection before admitting the parent.
+                    # Direct MXTF contains relative windows only, never a TF clock origin.
+                    raw = stamp = None
+                    if clock is not None:
+                        tick_pos = clock.tell()
+                        stamp = _line(clock, closed)
+                    if clock is None or stamp:
+                        wire, base = source.select(seq)
+                        start = base + wire.tell()
+                        _require(start == wire_end, f"Discontinuous MXTF at TF {seq}")
+                        raw = _line(wire, closed)
+                    if raw:
+                        wire_end = start + len(raw)
+                        frame = json.loads(raw)
+                        _require(frame["timeframe_id"] == seq and len(frame["hits"]) == parents[seq]["hits"],
+                                 f"Invalid MXTF at TF {seq}")
+                        offset = stop = None
+                        if clock is not None:
+                            tick = json.loads(stamp)
+                            offset, stop = tick["offset"], tick.get("end_offset")
+                            _require(seq == tick["timeframe_id"] and tick["run_id"] == rid
+                                     and tick["run_number"] == number and type(offset) is int and offset > previous,
+                                     f"Invalid MXTF or clock at TF {seq}")
+                            previous = offset
+                            _require(stop is None or type(stop) is int and stop >= offset,
+                                     f"Invalid acquisition end at TF {seq}")
+                        if source.limit and (seq+1) % source.limit == 0:
+                            source.close()  # A paused reader must not pin a released file.
+                        yield seq, offset, stop, sum(group.values()), start, raw
                         del parents[seq]
                         events.pop(seq, None)
                         seq += 1
                         continue
-                    wire.seek(start)
+                    if clock is not None:
+                        clock.seek(tick_pos)
             if not progress:
                 _require(not closed, f"Missing records at TF {seq}")
                 time.sleep(.05)
@@ -155,12 +180,14 @@ def _legacy_duration(run, manifest, tf):
     return None
 
 
-def intervals(run, tracks=100, seconds=None, *, finished=lambda: True):
+def intervals(run, tracks=100, seconds=None, *, finished=lambda: True, observe=None):
     """Yield inclusive IOVs plus byte offsets. Only the first pass sets the boundaries."""
     run = Path(run)
     manifest = read(run/"manifest.json")
     _require(type(tracks) is int and tracks > 0, "Invalid track limit")
     width = manifest["config"].get("integration_window_ps", 50_000_000)
+    if seconds is not None and manifest["config"].get("input_mode") == "direct-mxtf":
+        raise ValueError("Time-limited sets require acquisition offsets absent from direct MXTF")
     windows = None if seconds is None else set_windows(seconds, width)
     row = None
     serial = 0
@@ -174,6 +201,8 @@ def intervals(run, tracks=100, seconds=None, *, finished=lambda: True):
             digest = hashlib.sha256()
         digest.update(raw)
         row.update(last_tf=tf, last_window=tick, selected=row["selected"]+count, byte_end=start+len(raw))
+        if observe is not None:
+            observe(tf, row["selected"])
         if row["selected"] >= tracks:
             yield dict(row, close_reason="tracks", wire_sha256=digest.hexdigest())
             row = None
@@ -191,13 +220,12 @@ def intervals(run, tracks=100, seconds=None, *, finished=lambda: True):
 
 def extract(run, row, dest):
     digest = hashlib.sha256()
-    with (run/"builder/wire.jsonl").open("rb") as source, dest.open("xb") as output:
-        source.seek(row["byte_start"])
-        left = row["byte_end"] - row["byte_start"]
-        while left:
-            data = source.read(min(left, 1024**2))
-            _require(data, "Short MXTF slice")
+    # Standalone pre-Run-Control comparison fixtures may have only a Builder file.
+    manifest = run/"manifest.json"
+    config = read(manifest)["config"] if manifest.is_file() else {}
+    directory = wire_directory(run, config)
+    with closing(WireSource(directory)) as source, dest.open("xb") as output:
+        for data in source.blocks(row):
             output.write(data)
             digest.update(data)
-            left -= len(data)
     _require(digest.hexdigest() == row["wire_sha256"], "MXTF input changed after set closure")

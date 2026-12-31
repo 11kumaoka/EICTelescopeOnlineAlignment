@@ -24,7 +24,7 @@ from geometry.mosaix.planes import plane_order
 from visualization.mosaix.subtf_monitor import WindowMonitor
 from visualization.mosaix.map_deltas import delta_response
 from visualization.mosaix.intervals import REFRESH_DEFAULTS, refresh_interval
-from visualization.mosaix.set_monitor import SCHEMA as SET_SCHEMA, set_monitor
+from visualization.mosaix.set_monitor import SCHEMA as SET_SCHEMA, backlog_monitor, set_monitor
 from visualization.mosaix.fit_monitor import monitor
 from visualization.mosaix.geometry_monitor import geometry_monitor
 from visualization.mosaix.statistics_monitor import statistics_monitor
@@ -77,10 +77,31 @@ def sensor_bounds(root):
     return bounds
 
 
+def direct_mxtf(root):
+    """Only this run's explicit input mode can make the builder log inapplicable."""
+    path = root / "manifest.json"
+    if path.is_symlink() or not path.is_file():
+        return False
+    try:
+        data = json.loads(path.read_bytes())
+        return (isinstance(data, dict) and data.get("run_id") == root.name
+                and isinstance(data.get("config"), dict)
+                and data["config"].get("input_mode") == "direct-mxtf")
+    except (OSError, ValueError):
+        return False
+
+
+def direct_window_status(run_id):
+    return {"run_id": run_id, "input_mode": "direct-mxtf", "available": False}
+
+
 def run_planes(root):
     """Read only the mapping, never expose a run configuration over HTTP."""
     orders = set()
-    for path in (root/'geometry.json', root/'builder/daq_planes.json'):
+    sources = [root/'geometry.json']
+    if not direct_mxtf(root):
+        sources.append(root/'builder/daq_planes.json')
+    for path in sources:
         if path.is_file() and not path.is_symlink():
             order = json.loads(path.read_text()).get('daq_planes')
             if order is not None:
@@ -117,6 +138,8 @@ def feed(route, directory, runs, windows):
     if route == "/events.json":
         return event_monitor(directory.parent)
     if route == "/subtf.json":
+        if direct_mxtf(directory.parent):
+            return direct_window_status(directory.parent.name)
         return windows.snapshot() if windows else None
     if route == "/statistics.json":
         return statistics_monitor([directory, *(p / "snapshots" for p in runs)])
@@ -145,10 +168,11 @@ def uses_track_sets(root):
     return False
 
 
-def planes_script(planes, bounds, set_mode=False, intervals=None):
+def planes_script(planes, bounds, set_mode=False, intervals=None, *, direct=False):
     return (f"const daqPlanes = {json.dumps(planes)};\n"
             f"const sensorBounds = {json.dumps(bounds)};\n"
             f"window.mosaixSetMode = {json.dumps(set_mode)};\n"
+            f"window.mosaixDirectMxtf = {json.dumps(direct)};\n"
             f"window.mosaixIntervals = {json.dumps({**REFRESH_DEFAULTS, **(intervals or {})})};")
 
 
@@ -252,7 +276,7 @@ class _ProgressChanged(ValueError):
 @lru_cache(maxsize=2)
 def compact_sets(roots, stamps):
     # The writer atomically replaces progress.json. Never cache a mixed generation.
-    result = encode_feed(set_monitor(roots, compact=True))
+    result = encode_feed(dict(set_monitor(roots, compact=True), live_backlog=True))
     if progress_stamps(roots) != stamps:
         raise _ProgressChanged("Set progress changed while reading")
     return result
@@ -269,6 +293,8 @@ def live_feed(path, directory, runs, windows):
         return encode_feed(tracking_monitor(directory.parent, byte_budget=64 * 1024 * 1024))
     if route == "/events.json" and query:
         return encode_feed(event_feed(directory.parent, query))
+    if route == "/set_alignment.json" and query == "backlog=1":
+        return encode_feed(backlog_monitor([directory.parent, *runs]))
     if route == "/set_alignment.json" and query == "compact=1":
         roots = tuple(dict.fromkeys([directory.parent, *runs]))
         try:
@@ -335,7 +361,8 @@ class Handler(BaseHTTPRequestHandler):
         route = self.path.partition("?")[0]
         if route == "/planes.js":
             set_mode = any(uses_track_sets(run) for run in (self.directory.parent, *self.runs))
-            payload = planes_script(self.planes, self.bounds, set_mode, getattr(self, 'intervals', None)).encode()
+            payload = planes_script(self.planes, self.bounds, set_mode, getattr(self, 'intervals', None),
+                                    direct=direct_mxtf(self.directory.parent)).encode()
             self.send_response(200)
             self.send_header("Content-Type", "text/javascript")
             self.send_header("Content-Length", str(len(payload)))
@@ -448,7 +475,7 @@ def main():
     if len(orders) != 1:
         parser.error("Use a separate dashboard for runs with different DAQ mappings")
     planes = orders.pop()
-    if args.window_log:
+    if args.window_log and not direct_mxtf(args.snapshots.resolve().parent):
         mapping = args.window_log.parent / 'daq_planes.json'
         if mapping.exists() and plane_order(json.loads(mapping.read_text())['daq_planes']) != planes:
             parser.error("Window log and snapshots have different DAQ mappings")

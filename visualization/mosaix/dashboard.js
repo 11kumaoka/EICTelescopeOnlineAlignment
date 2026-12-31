@@ -166,10 +166,11 @@ let selectedPixels = new Map();
 let runMessage = '';
 function updateRunState(state) {
   if (window.mosaixArchive) return;
+  const source = window.mosaixDirectMxtf ? 'MXTF acquisition' : 'Replay';
   const message = {
-    failed: 'Replay failed · Partial results · Last saved data only',
-    stopped: 'Replay stopped',
-    completed: 'Replay completed',
+    failed: source + ' failed · Partial results · Last saved data only',
+    stopped: source + ' stopped',
+    completed: source + ' completed',
     aligning: 'Acquisition completed · Alignment in progress',
     'alignment-failed': 'Acquisition completed · Alignment failed · Partial results',
     'alignment-unavailable': 'Acquisition completed · Alignment status unavailable'
@@ -586,7 +587,8 @@ async function load(action, target, generation, retry = true) {
                    hasWindows ? radius : undefined, pairs]);
     } else if (view === 'quality') {
       sheets.push([view, views.quality(hasLayerRawHits, hasMaskCounts)]);
-      if (hasWindows) sheets.push(['windows', views.windows(meta.reference_layer)]);
+      // Direct MXTF still has relative windows for correlations, but no acquisition origin.
+      if (hasWindows && !window.mosaixDirectMxtf) sheets.push(['windows', views.windows(meta.reference_layer)]);
     } else if (view === 'hits' || view === 'tracks') {
       sheets.push([view, views[view]()]);
     } else if (view === 'alignment' && !setMode) stage.append(alignmentView(meta, enabled));

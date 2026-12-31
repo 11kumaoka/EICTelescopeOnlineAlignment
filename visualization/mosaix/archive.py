@@ -89,7 +89,7 @@ def pack_events(payload):
     return summary
 
 
-def _problems(meta, payload, set_mode, events):
+def _problems(meta, payload, set_mode, events, *, direct=False):
     """Empty event lists are valid. Missing or unfinished feeds are not."""
     for route in server.FEEDS:
         if route not in payload or payload[route] == b"null":
@@ -97,8 +97,11 @@ def _problems(meta, payload, set_mode, events):
     if "map_base" in meta:
         yield "incomplete ROOT maps"
     windows = json.loads(payload.get("/subtf.json", b"null"))
-    if windows is not None and (not isinstance(windows, dict) or windows.get("run_id") != meta["run_id"]
-                                or windows.get("timeframes") != meta["timeframes"]):
+    if direct:
+        if windows != server.direct_window_status(meta["run_id"]):
+            yield "direct MXTF input status"
+    elif windows is not None and (not isinstance(windows, dict) or windows.get("run_id") != meta["run_id"]
+                                  or windows.get("timeframes") != meta["timeframes"]):
         yield "window coverage"
     tracking = json.loads(payload.get("/tracking.json", b"null"))
     if tracking is not None and (not isinstance(tracking, dict) or "versions" not in tracking
@@ -127,7 +130,8 @@ def _render(run, partial):
         print(f"Unavailable /events.json: {error}", file=sys.stderr)
         payload.pop("/events.json", None)
     set_mode = server.uses_track_sets(run)
-    problems = list(_problems(meta, payload, set_mode, events))
+    direct = server.direct_mxtf(run)
+    problems = list(_problems(meta, payload, set_mode, events, direct=direct))
     del events
     bundle = server.BUNDLE.read_bytes()
     if hashlib.sha256(bundle).hexdigest() != server.SHA256:
@@ -140,7 +144,7 @@ def _render(run, partial):
     def script(match):
         path = match.group(1)
         if path == "/planes.js":
-            code = server.planes_script(server.run_planes(run), server.sensor_bounds(run), set_mode)
+            code = server.planes_script(server.run_planes(run), server.sensor_bounds(run), set_mode, direct=direct)
         elif path == "/jsroot-7.10.1.js":
             code = bundle.decode()
         else:
@@ -168,6 +172,8 @@ def _render(run, partial):
               "alignment-unavailable": "Acquisition completed · Alignment status unavailable",
               "alignment-failed": "Acquisition completed · Alignment failed · Partial results",
               "completed": "Replay completed"}[state]
+    if direct:
+        status = status.replace("Replay ", "MXTF acquisition ")
     if partial and state not in ("failed", "alignment-failed"):
         status = "Capture failed · Partial results"
     if problems:

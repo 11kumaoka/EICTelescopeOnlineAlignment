@@ -209,6 +209,37 @@ def _cache(path, run_id, number, layer_count=6):
     return _SetCache()
 
 
+def _backlog(run):
+    """Only the coordinator's bounded summary is public, never the input journals."""
+    path = Path(run) / "set_alignment" / "backlog.json"
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("Unexpected backlog link")
+    if not path.exists():
+        return None
+    if not path.is_file() or path.stat().st_size > 256 * 1024:
+        raise ValueError("Invalid backlog summary")
+    data = json.loads(path.read_bytes())
+    counters = ("queued_sets", "active_sets", "pending_tf", "buffered_bytes")
+    result = _fields(data, text=("run_id", "state", "retention"),
+                     counts=(*counters, "jobs", "completed_sets", "forming_tracks", "target_tracks",
+                             "acquired_tf", "finalized_tf", "contiguous_tf", "released_bytes", "free_bytes",
+                             "peak_queued_sets", "peak_buffered_bytes"),
+                     metrics=("oldest_wait_s", "oldest_unfinished_s", "elapsed_s"))
+    history = data.get("history", [])
+    if (not result.get("run_id") or not isinstance(history, list)
+            or result.get("retention") not in ("segmented", "retained")):
+        raise ValueError("Invalid backlog identity or retention")
+    result["history"] = [_fields(item, counts=counters, metrics=("elapsed_s",))
+                         for item in history[-180:]]
+    return result
+
+
+def backlog_monitor(runs):
+    """A new queue sample must not invalidate the cache of fits and residuals."""
+    summaries = [doc for run in dict.fromkeys(runs) if (doc := _backlog(run)) is not None]
+    return {"enabled": bool(summaries), "runs": summaries}
+
+
 def _progress(run, compact):
     path = Path(run) / "set_alignment" / "progress.json"
     if path.parent.is_symlink() or path.is_symlink():
@@ -235,6 +266,13 @@ def _progress(run, compact):
     cache = _cache(path, doc["run_id"], doc.get("run_number"), layer_count) if compact else _SetCache()
     with cache.lock:
         doc.update(cache.summarize(data["sets"], compact, layer_count))
+    if not compact:
+        # The dashboard archive and standalone HTML have no live sampler.
+        backlog = _backlog(run)
+        if backlog is not None:
+            if backlog["run_id"] != doc["run_id"]:
+                raise ValueError("Backlog run differs from track sets")
+            doc["backlog"] = backlog
     return doc
 
 

@@ -87,11 +87,19 @@ def _pixel_mask(path):
 def _validate(c):
     _fields(c, "run_number geometry endpoint active_layers workers clustering unfolder "
             "tracking alignment monitoring output_directory" +
+            (" input_mode" if "input_mode" in c else "") +
+            (" wire_segment_tfs" if "wire_segment_tfs" in c else "") +
             (" integration_window_ps" if "integration_window_ps" in c else "") +
             (" max_raw_hits_per_tf" if "max_raw_hits_per_tf" in c else "") +
             (" pixel_mask_file" if "pixel_mask_file" in c else ""))
     if "pixel_mask_file" in c:
         _path(c["pixel_mask_file"])
+    if "input_mode" in c:
+        if (c["input_mode"] != "direct-mxtf" or not isinstance(c["monitoring"], dict)
+                or c["monitoring"].get("builder_acquisition")):
+            raise ValueError("Direct MXTF cannot provide Builder acquisition offsets")
+    if "wire_segment_tfs" in c:
+        _integer(c["wire_segment_tfs"], 0)
     _integer(c.get("max_raw_hits_per_tf", 0), 0)
     # The source translates 32-bit window indices to 64-bit picoseconds.
     _integer(c.get("integration_window_ps", 50_000_000), 1, (2**64 - 1) // (2**32 - 1))
@@ -249,13 +257,16 @@ def _five_planes(c):
     return sorted(c["active_layers"]) == list(range(5))
 
 
-def _parameters(c, run, layer_count=6):
+def _parameters(c, run, layer_count=6, *, legacy_subset=False):
     # Values are resolved JANA parameters, never shell arguments.
     files = {key: str(run / name) for key, name in ARTIFACTS.items()}
     source = "telescope_zmq_source:"
     mask = None
     used = c["tracking"].get("layers", c["active_layers"])
+    # Infer a partial readout at the parameter boundary. Keep the user's input
+    # config unchanged for Web/CLI comparisons and old frozen capture replay.
     if (layer_count != 6 or "layers" in c["tracking"] or
+            (not legacy_subset and len(used) != layer_count) or
             c["alignment"].get("min_layers", len(used)) < len(used)):
         mask = sum(1 << i for i in used)
     use_alignment = (mask is not None or _five_planes(c) or c["alignment"].get("online")
@@ -276,6 +287,11 @@ def _parameters(c, run, layer_count=6):
                             source + "alignment_global_y_mm": 0}
     if "integration_window_ps" in c:
         selection[source + "integration_window_ps"] = c["integration_window_ps"]
+    if "wire_segment_tfs" in c:
+        selection[source + "replay_directory"] = str(run/"received")
+        selection[source + "wire_segment_tfs"] = c["wire_segment_tfs"]
+    if c.get("input_mode") == "direct-mxtf":
+        selection[source + "advertised_endpoint"] = "tcp://127.0.0.1:" + c["endpoint"].rsplit(":", 1)[1]
     if "max_set_seconds" in c["alignment"]:
         from calibration.alignment.measured_online import set_windows
         selection["MosaixMille:maxSetWindows"] = set_windows(c["alignment"]["max_set_seconds"])
@@ -457,8 +473,6 @@ def configure(config_file, *, reprocess_of=None):
         raise ValueError("min_coincident_layers exceeds physical geometry size")
     if mask and any(pixel["layer"] >= layer_count for pixel in json.loads(mask)):
         raise ValueError("Pixel mask layer outside the configured geometry")
-    if len(c["active_layers"]) != layer_count:
-        c["tracking"].setdefault("layers", sorted(c["active_layers"]))
     environment = _environment()
     root.mkdir(parents=True, exist_ok=True)
     if not root.stat().st_mode & 0o222:
@@ -562,7 +576,8 @@ def _validate_frozen(run, saved, *, replay=False):
     c = m["config"]
     declared = _validate(c) / run.name
     geometry = _read(run / "geometry.json")
-    params = _parameters(c, declared, len(geometry["layer_x_mm"]))
+    params = _parameters(c, declared, len(geometry["layer_x_mm"]),
+                         legacy_subset=replay and "MosaixTimeframeSplitter:tracking_layer_mask" not in m["parameters"])
     if _five_planes(c) and "alignment.json" not in m["sha256"]:
         if not replay:
             raise ValueError("Configure a new five-plane run with frozen alignment settings")

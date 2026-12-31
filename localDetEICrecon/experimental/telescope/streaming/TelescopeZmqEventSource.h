@@ -37,6 +37,10 @@ private:
   bool m_mxtf{};
   Parameter<std::string> m_auditFile{this, "mxtf_audit", "", "MXTF lifecycle journal"};
   Parameter<std::string> m_controlDir{this, "mxtf_control", "", "Run-local MXTF admission control"};
+  Parameter<std::string> m_replayDirectory{
+      this, "replay_directory", "", "New receiver-owned directory for admitted MXTFs (empty disables replay)"};
+  Parameter<std::uint32_t> m_wireSegmentTFs{
+      this, "wire_segment_tfs", 1024, "TFs per releasable MXTF segment (0 keeps one wire.jsonl)"};
   class Journal;
   std::unique_ptr<Journal> m_journal;
   Parameter<std::uint32_t> m_runNumber{
