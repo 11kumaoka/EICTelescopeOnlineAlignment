@@ -3,15 +3,15 @@
 対象は同じ Run の 50 µs/window のファイル 6 本。P05 は非読出しのまま設置する。
 Geometry の `daq_planes` の順に L0〜5、mask 63。標準の P00 → P01 → P02 → P06 → P03 → P04 と、
 先頭 2 枚を入れ替えた P01 → P00 → P02 → P06 → P03 → P04 のどちらでも配線表で確認する。
-以下は P06 が L3 にある場合。静的な構成では 6 層の Hit を監視し、L0・L5 を固定する。
-[実測オンライン補正](MOSAIX_MEASURED_ONLINE.md) は `plane06_config` の `--online` で全層の 3 軸並進・3 軸回転と 50 本単位の Fit を選択できる。
+以下は P06 が L3 にある場合。Geometry を固定して 6 層の Hit を監視し、再構成と Mille 保存を行う。
+Track Set ごとの反復 Alignment には [run.sh の手順](MOSAIX_RUN.md) を使う。
 
-| plane06_config オプション | Tracking | Alignment の必要測定層 | 補正対象 |
-|---|---|---|---|
-| なし（既定） | 全6層 | 任意の5層以上 | L1・L2・L3（P06）・L4 |
-| `--require-endpoints` | 全6層 | L0・L5 を含む5層以上 | L1・L2・L3・L4 |
-| `--monitor-only-plane06` | P06を除く5層 | その5層すべて | L1・L2・L4 |
-| `--track-plane06` | 全6層 | 全6層 | L1・L2・L3・L4 |
+| plane06_config オプション | Tracking | Mille 保存に必要な測定層 |
+|---|---|---|
+| なし（既定） | 全6層 | 任意の5層以上 |
+| `--require-endpoints` | 全6層 | L0・L5 を含む5層以上 |
+| `--monitor-only-plane06` | P06を除く5層 | その5層すべて |
+| `--track-plane06` | 全6層 | 全6層 |
 
 Web Run Control の「Tracking / Alignment」でも選択できる。既存 Run は変更しない。
 既存 run.json をコピーして新しい Run 番号で Configure する場合、既定の運転には
@@ -20,7 +20,6 @@ Web Run Control の「Tracking / Alignment」でも選択できる。既存 Run 
 P06 除外に戻すには `min_layers` と `require_endpoints` を削除し、`tracking` に `"layers": [0,1,2,4,5]` を指定する。
 どちらも省略すると全6層必須。反転は別途 Geometry で指定する。
 層数は外れ値のない Track 上の異なる測定層で数える。欠測の座標は補わない。
-独立検証のペア比較は引き続き全層に測定のあるサンプルを使う。
 
 [統合版](MOSAIX_TESTBEAM.md)の初期インストール済み PC で、以下は同じ Bash セッションで行う。
 外部データのファイル名や配線を推定しない。実測 X は従来 Geometry と同じ原点からの mm 値。
@@ -122,11 +121,10 @@ cat "$d/geometry.json" "$d/planes.json" "$d/run.json"
 
 ~~~bash
 inside06 python3 -B -m mosaixReplayer.plane06_config "$d" --run-number "$number" \
-  --reference-plane "$reference" --require-endpoints --tracks-per-batch 100 --fit-only || exit 1
+  --reference-plane "$reference" --require-endpoints --tracks-per-batch 100 || exit 1
 ~~~
 
-Run 終了後、[Fit only](MOSAIX_RUN_CONTROL.md#alignment-の選別と-fit-only) は検証済みの完全バッチを計算する。
-残りの Track は保存する。Geometry は v0 に固定する。既存 Run にはさかのぼって適用しない。
+Mille は両端を含む採用 Track 100 本ごとに区切る。Run 終了時の端数も保存する。
 
 ## 4. EICrecon を起動
 
@@ -155,8 +153,7 @@ inside06 python3 -Bu -m mosaixReplayer.direct_mxcr_zmq \
   --input-config "$d/planes.json" --output-dir "$run/builder" --sync-mode "$mode" \
   --mxtf-sender build/step1/streaming_zeromq/MosaixMxtfSender \
   --mxtf-ready "$run/ready.json" --run-number "$number" \
-  --output-endpoint tcp://127.0.0.1:5555 --idle-ms 300000 --timeout-ms 5000 \
-  --profile-stream > "$d/builder.log" 2>&1 &
+  --output-endpoint tcp://127.0.0.1:5555 --idle-ms 300000 --timeout-ms 5000 > "$d/builder.log" 2>&1 &
 builder=$!
 for i in {1..120}; do test ! -s "$run/builder/ready.json" || break; sleep 1; done
 test -s "$run/builder/ready.json" || { tail "$d/builder.log"; control06 stop "$out" "$id"; exit 1; }
@@ -194,12 +191,11 @@ control06 verify "$out" "$id"
 ls -lh "$run"/{reconstructed.root,monitoring.root,verification.json}
 ~~~
 
-verifying は終了後の検査中または Fit only の実行中を示す。Docker の負荷によっては数分かかるため、
+verifying は終了後の検査中を示す。Docker の負荷によっては数分かかるため、
 completed または failed まで status を再確認し、検査中にコンテナを終了しない。
 失敗時は replay.log と builder.log を確認する。上流停止時は同じコンテナで
 `control06 stop "$out" "$id"` を実行し、受付済み TF の完了と外部 EOS を区別する。
 Operator Stop は上流を停止しない。全プロセス終了後、Web を閉じる場合は
 `kill "$web"`、コンテナ終了は `docker stop "$cid"`。入力は変更しない。
 
-この手順は Run Control の v0 固定、Mille 保存モード。Fit only 指定時は `alignment_fit.status` も確認する。実測への自動補正適用は含まない。
 独立 Pede・品質評価による自動 Geometry 更新の試験は [シミュレーション手順](MOSAIX_PLANE06.md)を参照。

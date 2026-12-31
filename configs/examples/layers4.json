@@ -19,7 +19,6 @@
     "tracks": 100,
     "iterations": 12,
     "jobs": 2,
-    "mode": "xyzrxyz",
     "fixed_layers": [],
     "min_layers": 4,
     "require_endpoints": false,

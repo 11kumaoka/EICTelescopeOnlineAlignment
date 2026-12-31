@@ -17,7 +17,7 @@ from research_common import digest, write_json
 from validation.check_direct_mxcr import wait_ready
 from validation.check_mosaix_coarse import injected, shifts
 from validation.check_mosaix_integrated import BUILD
-from validation.mosaix_stream import transport
+from validation.mosaix_stream import receiver_capture, transport, wire_digest, wire_lines
 
 
 def stream(root, mode, *, shifted=False):
@@ -40,7 +40,8 @@ def stream(root, mode, *, shifted=False):
                    f'-Pmosaix_audit:output={folder}/windows.jsonl', f'-Pdd4hep:xml_files={xml}',
                    '-Pacts:MaterialMap=', '-Ptelescope_zmq_source:run_id=sync-check',
                    '-Ptelescope_zmq_source:run_number=42', f'-Ptelescope_zmq_source:ready_file={ready}',
-                   f'-Ptelescope_zmq_source:eos_file={folder}/eos.json', 'mosaix-mxtf-ack:'+endpoint]
+                   f'-Ptelescope_zmq_source:eos_file={folder}/eos.json',
+                   *receiver_capture(folder, 'sync-check'), 'mosaix-mxtf-ack:'+endpoint]
         sender = [str(BUILD/'streaming_zeromq/MosaixMxtfSender'), endpoint, '42']
         with subprocess.Popen(command, cwd=folder, env=environment(BUILD), stdout=log, stderr=subprocess.STDOUT) as proc:
             try:
@@ -84,8 +85,8 @@ def audit(root, mode, *, shifted=False):
             raise ValueError('Incorrect calibration')
     events = read_parents(parents, count)
     hist = Counter()
-    with (builder/'wire.jsonl').open() as src, (builder/'parents.jsonl').open() as journal, ref.open() as expected:
-        for i, (line, record) in enumerate(zip(src, journal, strict=True)):
+    with (builder/'parents.jsonl').open() as journal, ref.open() as expected:
+        for i, (line, record) in enumerate(zip(wire_lines(folder), journal, strict=True)):
             a, frame = json.loads(line), json.loads(record)['frame']
             event = events.pop(i)
             index = i-int(shifted)
@@ -118,7 +119,7 @@ def audit(root, mode, *, shifted=False):
         if events or expected.read().strip() != 'EOS 7200':
             raise ValueError('TF coverage')
     return dict(frames=count, geometry_sha256=digest(folder/'parent.xml'),
-               windows_sha256=digest(parents), stream_sha256=digest(builder/'wire.jsonl'),
+               windows_sha256=digest(parents), stream_sha256=wire_digest(folder),
                histogram={str(i): n for i,n in hist.items()}, seconds=read(folder/'timing.json')['seconds'])
 
 

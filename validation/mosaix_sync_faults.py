@@ -15,6 +15,7 @@ from mosaixReplayer.mxcr_export import data_record
 from research_common import digest, write_json
 from validation.check_direct_mxcr import benchmark_export, check_tick_invariance, run, PROFILE
 from validation.check_mosaix_integrated import BUILD
+from validation.mosaix_stream import wire_digest, wire_lines
 from validation.mosaix_sync import read_parents, stream
 from validation.check_mosaix_coarse import shifts, transformed, values
 from validation.mosaix_coarse_metrics import association
@@ -49,22 +50,20 @@ def offset(root):
 def measurement(root):
     real = root/'real'
     folder = real/'periodic'
-    wire = folder/'builder/wire.jsonl'
     summary = read(folder/'builder/summary.json')
     if not summary['clean_input'] or summary['frames'] != 1000 or read(folder/'eos.json')['eos_sequence'] != 1000:
         raise ValueError('Invalid measured EOS')
     data = read_parents(folder/'windows.jsonl', 1000)
-    with wire.open() as src:
-        for i, frame in enumerate(map(json.loads,src)):
-            actual = Counter((h['cell'],Fraction(*h['start'])*20000) for h in data[i]['hits'])
-            if (frame['timeframe_id'] != i or actual != Counter((encode(*h[:4]),h[4]) for h in frame['hits'])
-                    or any(Fraction(*h['duration']) != Fraction(1,20000) for h in data[i]['hits'])):
-                raise ValueError('Changed measured pixel')
-        if i != 999 or len(data) != 1000:
-            raise ValueError('Missing TF')
+    for i, frame in zip(range(1000), map(json.loads, wire_lines(folder)), strict=True):
+        actual = Counter((h['cell'],Fraction(*h['start'])*20000) for h in data[i]['hits'])
+        if (frame['timeframe_id'] != i or actual != Counter((encode(*h[:4]),h[4]) for h in frame['hits'])
+                or any(Fraction(*h['duration']) != Fraction(1,20000) for h in data[i]['hits'])):
+            raise ValueError('Changed measured pixel')
+    if len(data) != 1000:
+        raise ValueError('Missing TF')
     refs, pairs = reference_pairs(data)
     report = dict(references=len(refs), pixels=sum(len(e['hits']) for e in data.values()),
-                  wire=digest(wire), timed=read(folder/'timing.json'), diagnostic={})
+                  wire=wire_digest(folder), timed=read(folder/'timing.json'), diagnostic={})
     # Never fit an incomplete 1000-reference batch.
     if len(refs)>=1000:
         for layer,p in pairs.items():

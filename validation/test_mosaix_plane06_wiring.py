@@ -29,7 +29,7 @@ class Plane06Wiring(unittest.TestCase):
                                          gta_to_logical_tile=list(range(12))))
                     (folder / "wiring.json").write_text(json.dumps(rows))
                     if mode == "endpoints":
-                        prepare(folder, 93, 0, require_endpoints=True, fit_only=True, tracks_per_batch=100)
+                        prepare(folder, 93, 0, require_endpoints=True, tracks_per_batch=100)
                     else:
                         prepare(folder, 93, 0, track_plane06=mode)
                     sources = load_sources(folder / "planes.json")
@@ -42,7 +42,8 @@ class Plane06Wiring(unittest.TestCase):
                     self.assertTrue(run["monitoring"]["builder_acquisition"])
                     self.assertEqual(run["alignment"].get("min_layers"), 5 if mode in (None, "endpoints") else None)
                     self.assertEqual(run["alignment"].get("require_endpoints", False), mode == "endpoints")
-                    self.assertEqual(run["alignment"].get("fit_only", False), mode == "endpoints")
+                    self.assertNotIn("fit_only", run["alignment"])
+                    self.assertNotIn("online", run["alignment"])
                     self.assertEqual(run["alignment"]["accepted_tracks_per_batch"],
                                      100 if mode == "endpoints" else 1000)
                     params = rc._parameters(run, folder)

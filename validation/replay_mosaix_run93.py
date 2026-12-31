@@ -29,6 +29,7 @@ import time
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from calibration.alignment.wire_segments import DEFAULT_WIRE_SEGMENT_TFS
 from calibration.mosaix_stream import build_plugins, build_step, capture, check_intervals, commands, monitor
 
 HERE = Path("result/run000093")
@@ -118,7 +119,7 @@ def seed_radii(profile):
     return {"preferred_seed_residual_mm": preferred, "max_residual": SEED_RADIUS_MM}
 
 
-def prepare(folder, profile="standard", coarse_from=None, freeze=False, tracks=DEFAULT_TRACKS, set_seconds=None, sets=None):
+def prepare(folder, profile="standard", coarse_from=None, freeze=False, tracks=DEFAULT_TRACKS, sets=None):
     from calibration import mosaix_run_control as rc
     ORIGINAL = source()
     BASE = ORIGINAL.parents[1]
@@ -161,9 +162,7 @@ def prepare(folder, profile="standard", coarse_from=None, freeze=False, tracks=D
     c["alignment"].update(min_layers=5, require_endpoints=True, accepted_tracks_per_batch=tracks,
                           fit_only=False, online=not freeze, mode="xyzrxyz", fixed_layers=[])
     c["alignment"].pop("max_set_seconds", None)
-    if set_seconds is not None:
-        c["alignment"]["max_set_seconds"] = set_seconds
-        c["workers"] = 1  # Time cuts apply in acquisition order, never in worker completion order.
+    c.pop("wire_segment_tfs", None)
     if profile != "standard":
         c["tracking"]["recovery"] = PROFILES[profile]
     if profile in FIVE_POINT:
@@ -173,17 +172,17 @@ def prepare(folder, profile="standard", coarse_from=None, freeze=False, tracks=D
           and c["monitoring"]["snapshots"], "Unexpected run configuration")
     check(c["tracking"]["chi2_cut_off"] == 15, "Run 93 comparison requires chi2 < 15")
     if sets:
-        check(profile=="direct" and freeze and sets["tracks"]==tracks and set_seconds is None,
+        check(profile=="direct" and freeze and sets["tracks"]==tracks,
               "Set replay requires a dedicated acquisition pass")
+        c["wire_segment_tfs"] = DEFAULT_WIRE_SEGMENT_TFS
         c["tracking"]["chi2_cut_off"] = sets["search_cut"]
         print("Fixed CKF cut", sets["search_cut"], "· set options", sets, flush=True)
     rc._validate(c)
     if tracks < 15 and not freeze:
         print("Fitting only: fewer than 15 independent parent TFs cannot approve an update.", flush=True)
-    print("Track limit", tracks, "· acquisition time limit (s)", sets["seconds"] if sets else set_seconds,
-          "· acquisition workers", c["workers"], flush=True)
+    print("Track limit", tracks, "· acquisition workers", c["workers"], flush=True)
     save(folder/"run.json", c)
-    save(folder/"workflow.json", dict(source_run=ORIGINAL.name, tracks=tracks, max_set_seconds=set_seconds,
+    save(folder/"workflow.json", dict(source_run=ORIGINAL.name, tracks=tracks,
                                       seed_search_mm=radii, skip_reversed_stf=True, apply_geometry="frozen" if freeze else "quality_approved",
                                       profile=profile, tracking_mode=PROFILES[profile],
                                       navigator=("Acts::Navigator" if profile=="standard" else "Acts::TryAllNavigator"),
@@ -295,9 +294,7 @@ def inside(folder):
     rows = [r for group in fits["versions"] for r in group["rows"]
             if r["status"] not in ("collecting", "incomplete")]
     check(len(rows) == report["complete_batches"] and
-          all(0 < row["count"] <= size and (row["count"] == size or
-              (workflow["max_set_seconds"] is not None and row["close_reason"] == "time"))
-              for row in rows) and
+          all(row["count"] == size for row in rows) and
           sum(row["count"] for row in rows) + report["partial_tracks"] == report["selected"],
           "Track set totals disagree with verified receipts")
     summary = dict(profile=profile, replay_seconds=elapsed, timeframes=report["timeframes"], resolved=report["tracks"],
@@ -374,16 +371,12 @@ def validate_geometry(folder, run, original, profile):
         check(manifest["parameters"]["MosaixTracking:MosaixCKF:Chi2CutOff"] ==
               workflow["sets"]["search_cut"] == workflow["chi2_cut_off"] and
               not manifest["config"]["alignment"]["online"], "Provisional CKF settings changed")
-    seconds = workflow["max_set_seconds"]
-    check(seconds == manifest["config"]["alignment"].get("max_set_seconds"), "Set duration changed")
-    if seconds is not None:
-        from calibration.alignment.measured_online import set_windows
-        check(manifest["parameters"]["MosaixMille:maxSetWindows"] == set_windows(seconds)
-              and manifest["parameters"]["MosaixMille:acquisitionLog"] == str(run.resolve()/"builder/acquisition.jsonl")
-              and manifest["parameters"]["nthreads"] == 1, "Timed track set policy mismatch")
-    else:
-        check("MosaixMille:maxSetWindows" not in manifest["parameters"] and
-              "MosaixMille:acquisitionLog" not in manifest["parameters"], "Unexpected timed track sets")
+    expected = DEFAULT_WIRE_SEGMENT_TFS if workflow.get("sets") else None
+    check(manifest["config"].get("wire_segment_tfs") ==
+          manifest["parameters"].get("telescope_zmq_source:wire_segment_tfs") == expected,
+          "Unexpected Run 93 MXTF recording policy")
+    check("MosaixMille:maxSetWindows" not in manifest["parameters"] and
+          "MosaixMille:acquisitionLog" not in manifest["parameters"], "Unexpected timed track sets")
     check(workflow["tracks"] == manifest["config"]["alignment"]["accepted_tracks_per_batch"]
           == manifest["parameters"]["MosaixMille:acceptedTracksPerBatch"],
           "Run 93 alignment batch size mismatch")
@@ -420,7 +413,6 @@ def host(args):
         raise ValueError("Use --iterative for set replay options")
     sets = run93_sets.configure(args) if args.iterative else None
     frozen = bool(sets) or args.freeze
-    seconds = None if sets else args.set_seconds
     if not args.from_run:
         ORIGINAL = source()
         validate_inputs()
@@ -431,7 +423,7 @@ def host(args):
         from calibration import mosaix_run_control as rc
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp).resolve()
-            c = prepare(path,args.profile,args.coarse_from,frozen,args.tracks,seconds,sets)
+            c = prepare(path,args.profile,args.coarse_from,frozen,args.tracks,sets)
             saved = rc.configure(path/"run.json")
             run = Path(c["output_directory"])/saved["run_id"]
             rc._validate_frozen(run, saved)
@@ -451,7 +443,7 @@ def host(args):
         save(folder/"workflow.json",dict(profile="direct", tracks=args.tracks, sets=sets, tracking_mode="1",
                                          initial_geometry_sha256=sha(folder/"geometry.json")))
     else:
-        prepare(folder,args.profile,args.coarse_from,frozen,args.tracks,seconds,sets)
+        prepare(folder,args.profile,args.coarse_from,frozen,args.tracks,sets)
     env = dict(os.environ, MILLEPEDE_PREFIX="/work/external/current")
     for key in ("TESTBENCH_CONTAINER","TESTBENCH_IMAGE","TESTBENCH_PLATFORM"):
         env.pop(key,None)
@@ -518,7 +510,6 @@ if __name__=="__main__":
     parser.add_argument("--check",action="store_true")
     parser.add_argument("--profile",choices=PROFILES,default="standard")
     parser.add_argument("--tracks",type=int,default=DEFAULT_TRACKS,help="Accepted tracks per set (default 100)")
-    parser.add_argument("--set-seconds",type=float,help="Optional maximum acquisition span per set, in seconds")
     parser.add_argument("--no-monitor",action="store_true",help="Complete non-interactively and archive the monitor")
     parser.add_argument("--freeze",action="store_true",help="Keep v0 and record Mille batches without feedback")
     parser.add_argument("--compare-with",type=Path,help="Run with the same event keys for track-level comparisons")

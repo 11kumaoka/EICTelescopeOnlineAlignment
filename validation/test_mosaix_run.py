@@ -144,7 +144,7 @@ class RunTest(unittest.TestCase):
                         unfolder=dict(max_residual=6, max_initial_slope=.3),
                         sets=dict(tracks=11, min_layers=6, policy=dict(min_common=20)))
         args = self.args("--run", "106", "--tracks", "17", "--jobs", "1",
-                         "--workers", "2", "--set-seconds", "0.000075")
+                         "--workers", "2")
         with redirect_stdout(StringIO()):
             self.assertEqual(launcher.preflight(args), 106)
         c, w, mounts = launcher.prepare(args, self.folder)
@@ -190,10 +190,10 @@ class RunTest(unittest.TestCase):
             geometry = dict(self.geometry, layer_x_mm=[200 + i*50 for i in range(n)])
             (self.root/"geometry.json").write_text(json.dumps(geometry))
             self.files(n=n)
-            for recovery in ("0", "seeds", "backward", "1"):
+            for recovery in ("0", "1"):
                 with self.subTest(layers=n, recovery=recovery), tempfile.TemporaryDirectory() as tmp:
                     self.cfg.update(tracking=dict(recovery=recovery, min_seed_layers=3, min_track_layers=4),
-                                    sets=dict(tracks=100, mode="xyzrxyz", fixed_layers=[]))
+                                    sets=dict(tracks=100, fixed_layers=[]))
                     folder = Path(tmp).resolve()
                     c, workflow, _ = launcher.prepare(self.args(), folder)
                     self.assertEqual(c["active_layers"], list(range(n)))
@@ -270,7 +270,11 @@ class RunTest(unittest.TestCase):
                         dict(sync_mode="hit-correlation", tf_width_us=20),
                         dict(sync_mode="hit-correlation", skip_reversed_stf=True),
                         dict(inputs=dict(first_port=5554)), dict(sets=dict(seconds=.000001)),
-                        dict(tracking=dict(recovery="invalid")), dict(run=2**31)):
+                        dict(tracking=dict(recovery="invalid")), dict(run=2**31),
+                        dict(wire_segment_tfs=0), dict(wire_segment_tfs=-1),
+                        dict(unfolder=dict(event_identification="track")), dict(unfolder=dict(search_window_range=2)),
+                        dict(unfolder=dict(min_track_hits=3)), dict(sets=dict(mode="yz")),
+                        dict(tracking=dict(recovery="seeds")), dict(tracking=dict(recovery="backward"))):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.cfg = dict(run=106, geometry="geometry.json") | options
                 launcher.preflight(self.args("--live"))

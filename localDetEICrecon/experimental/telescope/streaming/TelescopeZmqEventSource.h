@@ -40,7 +40,7 @@ private:
   Parameter<std::string> m_replayDirectory{
       this, "replay_directory", "", "New receiver-owned directory for admitted MXTFs (empty disables replay)"};
   Parameter<std::uint32_t> m_wireSegmentTFs{
-      this, "wire_segment_tfs", 1024, "TFs per releasable MXTF segment (0 keeps one wire.jsonl)"};
+      this, "wire_segment_tfs", 1024, "Positive TF count per releasable MXTF segment"};
   class Journal;
   std::unique_ptr<Journal> m_journal;
   Parameter<std::uint32_t> m_runNumber{

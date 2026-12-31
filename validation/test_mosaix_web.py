@@ -80,6 +80,33 @@ class WebTests(unittest.TestCase):
         result = rc.configure(path)
         self.assertEqual(self.request("/api/0/runs")[1][0]["run_id"], result["run_id"])
 
+    def test_validation_modes_are_read_only(self):
+        for group, option in (("alignment", {"online": True}), ("alignment", {"fit_only": True}),
+                              ("alignment", {"mode": "yz"}), ("alignment", {"max_set_seconds": 1}),
+                              ("unfolder", {"event_identification": "track"}),
+                              ("tracking", {"recovery": "seeds"}), ("tracking", {"recovery": "backward"})):
+            with self.subTest(option=option):
+                config = deepcopy(self.config)
+                config[group].update(option)
+                self.assertEqual(self.request("/api/0/configure", config)[0], 409)
+                state = dict(state="configured", manifest=dict(config=config))
+                with patch.object(rc, "status", return_value=state), patch.object(web.subprocess, "run") as proc:
+                    code, detail = self.request(self.path)
+                    self.assertEqual(code, 200)
+                    self.assertFalse(detail["actions"]["start"])
+                    self.assertEqual(self.request(self.path + "/start", {})[0], 409)
+                    proc.assert_not_called()
+        self.assertFalse(list(self.root.iterdir()))
+
+    def test_tracking_recovery(self):
+        self.assertEqual(self.request("/api/0/configure", {**self.config, "wire_segment_tfs": 1024})[0], 409)
+        self.config["tracking"]["recovery"] = "1"
+        code, result = self.request("/api/0/configure", self.config)
+        self.assertEqual(code, 201)
+        run = self.request("/api/0/runs/" + result["run_id"])[1]
+        self.assertTrue(run["actions"]["start"])
+        self.assertEqual(run["state"]["manifest"]["config"]["tracking"]["recovery"], "1")
+
     def test_parallel_configure(self):
         with ThreadPoolExecutor(2) as pool:
             results = list(pool.map(lambda _: self.request("/api/0/configure", self.config)[0], range(2)))

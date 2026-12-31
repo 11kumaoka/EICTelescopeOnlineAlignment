@@ -12,6 +12,7 @@ from research_common import digest, write_json
 from validation.check_mosaix_coarse import shifts, transformed, values
 from validation.check_mosaix_integrated import poses, replay, verify_output
 from validation.mosaix_coarse_metrics import association
+from validation.mosaix_stream import wire_digest, wire_lines
 
 
 def fit(refs, pairs, offsets):
@@ -33,14 +34,13 @@ def fit(refs, pairs, offsets):
 def scan(root, mode):
     folder = root/mode
     manifest, refs, pairs = prepare(folder)
-    wire = folder/'builder/wire.jsonl'
-    if digest(wire) != manifest['stream_sha256']:
+    if wire_digest(folder) != manifest['stream_sha256']:
         raise ValueError('Changed MXTF')
     out = root/'ckf'
     out.mkdir(exist_ok=True)
     path = out/(mode+'.jsonl')
-    with wire.open() as src, path.open('x') as dest:
-        for i, row in enumerate(map(json.loads, src)):
+    with path.open('x') as dest:
+        for i, row in enumerate(map(json.loads, wire_lines(folder))):
             if i >= 4800:
                 row.update(timeframe_id=i-4800, run=42)
                 print(json.dumps(row, separators=(',', ':')), file=dest)

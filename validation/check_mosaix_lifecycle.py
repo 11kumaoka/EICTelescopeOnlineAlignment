@@ -12,7 +12,7 @@ from calibration.alignment.mosaix_lifecycle import verify_pool
 from calibration.alignment.mosaix_quality import WARNING
 from calibration.reconstruction.mosaix import reconstruct
 from research_common import digest
-from validation.mosaix_stream import transport, check_stream
+from validation.mosaix_stream import transport, check_stream, receiver_capture
 from validation.check_mosaix_batches import worker, check_files
 from validation.check_mosaix_closure import frame
 
@@ -116,6 +116,7 @@ def exercise(args):
     if getattr(args, 'five_inputs', None):
         params.append('-PMosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask=31')
     if args.stream_podio:
+        params += receiver_capture(root, f'simulation-{root.name}')
         params += ['-PMosaixSplitting:MosaixHitReconstruction:enableClustering=1',
                    f'-PMosaixMonitoring:acquisitionLog={root}/builder/acquisition.jsonl',
                    '-Pmosaix_child_audit:check_seeds=1']

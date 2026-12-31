@@ -23,7 +23,8 @@ const context = vm.createContext({
   fetch:()=>new Promise(()=>{})
 });
 vm.runInContext(read("app.js"),context);
-vm.runInContext('options={daq_planes:{run93:[1,0,2,6,3,4], moved:[1,0,6,2,3,4]}}',context);
+context.defaults = JSON.parse(read("../config/mosaix_run_example.json"));
+vm.runInContext('options={defaults,daq_planes:{run93:[1,0,2,6,3,4], moved:[1,0,6,2,3,4]}}',context);
 function configure(geometry,mode) {
   assert.ok(html.includes('value="'+mode+'"'));
   fields.geometry.value = geometry;
@@ -31,30 +32,27 @@ function configure(geometry,mode) {
   context.detector();
   return JSON.parse(JSON.stringify(context.config()));
 }
+for (const key of ["event_identification","window","online","alignment_mode","fixed_layers","fit_only"])
+  assert.ok(!(key in fields));
 const any5 = configure("run93","any5");
 assert.equal(nodes["plane06-control"].hidden,false);
 assert.equal(fields.reference.options[0].text,"P01 · L0");
 assert.equal(any5.alignment.min_layers,5);
-assert.ok(!("require_endpoints" in any5.alignment) && !("fit_only" in any5.alignment));
+assert.equal(any5.unfolder.event_identification,"time");
+assert.equal(any5.unfolder.search_window_range,context.defaults.unfolder.search_window_range);
+assert.equal(any5.tracking.recovery,"0");
+assert.ok(!("require_endpoints" in any5.alignment));
 assert.ok(!("builder_acquisition" in any5.monitoring));
-fields.fit_only.checked = fields.builder_acquisition.checked = true;
+fields.recovery.checked = fields.builder_acquisition.checked = true;
+fields.batch.value = "100";
 const endpoints = configure("run93","endpoints");
-assert.equal(endpoints.alignment.min_layers,5);
-assert.equal(endpoints.alignment.require_endpoints,true);
-assert.equal(endpoints.alignment.fit_only,true);
+assert.deepEqual(endpoints.alignment, {
+  accepted_tracks_per_batch:100,diagnostics:false,min_layers:5,require_endpoints:true
+});
+assert.equal(endpoints.tracking.recovery,"1");
 assert.equal(endpoints.monitoring.builder_acquisition,true);
 assert.ok(!("layers" in endpoints.tracking));
-fields.fit_only.checked = fields.builder_acquisition.checked = false;
-fields.batch.value = "50";
-fields.online.checked = true;
-fields.alignment_mode.value = "xyzrxyz";
-assert.deepEqual(configure("run93","endpoints").alignment, {
-  accepted_tracks_per_batch:50,diagnostics:false,min_layers:5,require_endpoints:true,
-  online:true,mode:"xyzrxyz",fixed_layers:[]
-});
-fields.fixed_layers.value = "1,4";
-assert.deepEqual(configure("run93","any5").alignment.fixed_layers,[1,4]);
-fields.online.checked = false;
+fields.recovery.checked = fields.builder_acquisition.checked = false;
 for (const [name,used] of [["run93",[0,1,2,4,5]],["moved",[0,1,3,4,5]]]) {
   const excluded = configure(name,"exclude");
   assert.deepEqual(excluded.tracking.layers,used);
@@ -69,7 +67,7 @@ assert.deepEqual(configure("unmapped","endpoints").alignment,all6.alignment);
 assert.equal(nodes["plane06-control"].hidden,true);
 for (const status of ["running","no_complete_batches","fitted","fitted_with_warnings","failed",null]) {
   const batches = status==="no_complete_batches" ? 0 : 2;
-  context.render({state:{alignment_fit:status && {status,batches}}, progress:{}, verification:{}, rechecks:[]});
+  context.render({state:{alignment_fit:status && {status,batches}}, actions:{}, progress:{}, verification:{}, rechecks:[]});
   const values = nodes.results.items.map(node=>node.textContent);
   assert.equal(values.includes("Pede fit"),!!status);
   if (status) assert.deepEqual(values.slice(-4),["Pede fit",status,"Pede 完全バッチ数",batches]);

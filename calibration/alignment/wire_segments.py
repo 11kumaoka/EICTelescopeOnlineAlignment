@@ -10,6 +10,7 @@ from pathlib import Path
 import struct
 
 
+DEFAULT_WIRE_SEGMENT_TFS = 1024
 _END = struct.Struct("<Q")
 
 

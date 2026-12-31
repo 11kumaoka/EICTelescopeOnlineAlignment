@@ -17,7 +17,7 @@ def command(cfg, source, output, *, nominal=None, policy=None):
         argv.extend(["--nominal", str(nominal)])
     if policy:
         argv.extend(["--policy", str(policy)])
-    for key in ("tracks", "seconds", "jobs", "iterations", "search_cut"):
+    for key in ("tracks", "jobs", "iterations", "search_cut"):
         if cfg[key] is not None:
             argv.extend(["--"+key.replace("_", "-"), str(cfg[key])])
     if cfg["debug"]:

@@ -1,12 +1,62 @@
 """Independent MXCR replayer and TempTF processes for the periodic alignment test."""
 from contextlib import contextmanager
+import hashlib
 import json
 from pathlib import Path
 import subprocess
 import sys
 
+from calibration.alignment.wire_segments import WireSource
 from research_common import write_json, digest
 from validation.check_direct_mxcr import endpoints, wait_ready
+
+
+def receiver_capture(root, run_id):
+    """Retain admitted MXTFs for the offline synchronization and lifecycle checks."""
+    # The lifecycle test already uses root/boundary.json for its own assertions.
+    control = root/'admission'/run_id  # The receiver derives the boundary Run ID from this name.
+    control.mkdir(parents=True)
+    (control/'admission.lock').touch(exist_ok=False)
+    return [f'-Ptelescope_zmq_source:mxtf_control={control}',
+            f'-Ptelescope_zmq_source:mxtf_audit={control}/transport.log',
+            f'-Ptelescope_zmq_source:replay_directory={root}/received']
+
+
+def wire_lines(root):
+    """Stream a completed fixture in TF order, including older validation captures."""
+    directory = root/'received'
+    if not directory.exists() and not (root/'admission').exists():
+        with (root/'builder/wire.jsonl').open('rb') as stream:
+            yield from stream
+        return
+    count = json.loads((root/'eos.json').read_bytes())['data_messages_emitted']
+    source = WireSource(directory)
+    try:
+        segment = source.limit
+        if not segment or type(count) is not int or count < 0:
+            raise ValueError('Invalid receiver segment size or EOS count')
+        segments = (count + segment - 1) // segment
+        if ((source.root/'sealed.u64').stat().st_size != 8 * segments
+                or sum(1 for _ in source.root.glob('*.jsonl')) != segments):
+            raise ValueError('Receiver segments disagree with EOS')
+        for first in range(0, count, segment):
+            stream, _ = source.select(first)
+            for _ in range(min(segment, count-first)):
+                line = stream.readline()
+                if not line.endswith(b'\n'):
+                    raise ValueError('Incomplete received MXTF segment')
+                yield line
+            if stream.read(1):
+                raise ValueError('Extra data in received MXTF segment')
+    finally:
+        source.close()
+
+
+def wire_digest(root):
+    result = hashlib.sha256()
+    for line in wire_lines(root):
+        result.update(line)
+    return result.hexdigest()
 
 
 @contextmanager
@@ -64,8 +114,7 @@ def transport(args, sender, *, capture=None, calibration_ms=100):
     cmd = python + ['mosaixReplayer.direct_mxcr_zmq', '--input-config', str(config),
                     '--output-dir', str(directory), '--mxtf-sender', sender[0],
                     '--output-endpoint', sender[1], '--run-number', sender[2],
-                    '--mxtf-ready', str(root/'ready.json'), '--idle-ms', '600000',
-                    '--profile-stream']
+                    '--mxtf-ready', str(root/'ready.json'), '--idle-ms', '600000']
     if args.hit_planes:
         cmd += ['--sync-mode', mode, '--hit-lag-windows', '4' if capture else '0', '--calibration-timeout-ms', '300000']
         if calibration_ms != 100:
@@ -159,8 +208,8 @@ def check_stream(args):
     assert summary['payload_encoding'] == 'mxtf-flatbuffers'
     # The frozen sample is only a reference for quality and byte-stream checks.
     reference = (five or args.root/'inputs')/'training.jsonl'
-    with (root/'builder/wire.jsonl').open() as parents, reference.open() as expected:
-        for i, line in enumerate(parents):
+    with reference.open() as expected:
+        for i, line in enumerate(wire_lines(root)):
             frame, ref = json.loads(line), json.loads(next(expected))
             assert frame['timeframe_id'] == ref['timeframe_id'] == i
             assert frame.get('active_layer_mask', 63) == ref.get('active_layer_mask', 63) == (31 if five else 63)

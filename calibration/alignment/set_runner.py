@@ -94,7 +94,7 @@ def _compare(selected, final):
 
 
 class Coordinator:
-    def __init__(self, run, output, *, tracks=None, seconds=None, jobs=2, iterations=12,
+    def __init__(self, run, output, *, tracks=None, jobs=2, iterations=12,
                  search_cut=None, seed_mm=None, policy=None, nominal=None,
                  build=REPO/"build/step1", debug=False):
         self.run = Path(run).resolve()
@@ -107,8 +107,6 @@ class Coordinator:
         alignment = config.get("alignment", {})
         if tracks is None:
             tracks = alignment.get("accepted_tracks_per_batch", 100)
-        if seconds is None:
-            seconds = alignment.get("max_set_seconds")
         if search_cut is None:
             search_cut = tracking.get("chi2_cut_off", DEFAULT_SEARCH_CUT)
         # Preserve legacy runs without a recorded unfolder. Otherwise use the
@@ -140,7 +138,7 @@ class Coordinator:
         _positions(self.start)
         self.build = Path(build).resolve()
         self.jobs, self.debug = jobs, debug
-        self.settings = dict(tracks=tracks, seconds=seconds, iterations=iterations,
+        self.settings = dict(tracks=tracks, iterations=iterations,
                              search_cut=search_cut, preferred_mm=preferred_mm, seed_mm=seed_mm,
                              policy=set_fit.validate_policy(policy))
         self.lock = threading.RLock()
@@ -386,7 +384,6 @@ def main():
     parser.add_argument("--first-set", action="store_true")
     parser.add_argument("--debug", action="store_true")
     parser.add_argument("--tracks", type=int)
-    parser.add_argument("--seconds", type=float)
     parser.add_argument("--jobs", type=int, default=2)
     parser.add_argument("--iterations", type=int, default=12)
     parser.add_argument("--search-cut", type=float)
@@ -397,6 +394,8 @@ def main():
     follow, first = opts.pop("follow"), opts.pop("first_set")
     run = opts["run"]
     release = opts.pop("release_wire")
+    if follow and not read(run/"manifest.json")["config"].get("wire_segment_tfs"):
+        parser.error("Live Track Sets require the EICrecon segmented MXTF journal")
     if release and not follow:
         parser.error("--release-wire requires --follow")
     if opts["policy"]:

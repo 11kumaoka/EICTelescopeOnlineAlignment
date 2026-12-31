@@ -1,4 +1,7 @@
-# MOSAIX 実測データの Online Alignment
+# MOSAIX 実測データの旧 Online Alignment（比較試験用）
+
+ここでは、取得中に次の親 TF から Geometry を変更する旧方式の検証手順を説明する。
+通常の反復 Alignment には [run.sh の手順](MOSAIX_RUN.md) を使う。
 
 ## Run 93 を再処理する
 
@@ -7,7 +10,7 @@ Run 93 の既存データを持つ checkout の直下で実行する。固定 EI
 前の結果と MXCR は読み取り専用で使い、新しい出力を `result/run000093/online-*/` に格納する。
 
 ```bash
-python3 -B -m validation.replay_mosaix_run93
+python3 -B -m validation.replay_mosaix_run93 --tracks 50
 ```
 
 - 起動前に基準 Run の検証結果、マスク、Geometry、DAQ 順序、6 本の MXCR と provider のハッシュを照合する。基準は `result/run000093/geometry-trial-*/runs/run-93-*` の検証済み Run。複数ある場合は同じ `result/run000093` に `baseline.json` を置き、キー `directory` と `run_id` にフォルダー名を指定する。
@@ -26,9 +29,8 @@ python3 -B -m validation.replay_mosaix_run93
 
 ## 50 本ごとの処理
 
-Run 93 用の起動コマンドは自動適用を有効にする。ほかの 6 層 Run は
-[Run Control](MOSAIX_RUN_CONTROL.md) で次の設定を使える。Web からは Online Alignment を選択する。
-従来の設定は明示的に切り替えるまで静的なまま。Fit only は終了後の候補計算専用で、同時指定できない。
+上の比較試験では、次のような設定で自動適用を有効にする。
+Web Run Control からはこの試験を起動できない。
 
 ```json
 {

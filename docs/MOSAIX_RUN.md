@@ -20,7 +20,7 @@ bash run.sh --config configs/run93.json
 | [configs/run93.json](../configs/run93.json) | 上記の装置設定に Run 番号、マスク3ピクセル、表示イベント14件を加えます。Run 93 の再現に使用します。 |
 | [configs/run70.json](../configs/run70.json) | 実測5層の入力例。L0〜4 の取得、Tracking、Monitoring、ROOT 出力を行う構成です。 |
 
-時間による Event Identification では `unfolder.recovery_min_layers` が Tracking 対象の層数を超えると、起動前にエラーになります。例えば6層設置でTracking対象が4層なら、通常5層・救済4層の設定を使用できます。通常の再構成と各 Set の再 Tracking では、イベント識別、クラスタリング、Seed、CKF、採用条件の設定を共通の処理で生成します。再 Tracking は Set ごとの Geometry と出力先を使用します。
+イベント識別は時間クラスタリングを使います。 `unfolder.recovery_min_layers` が Tracking 対象の層数を超えると、起動前にエラーになります。例えば6層設置でTracking対象が4層なら、通常5層・救済4層の設定を使用できます。通常の再構成と各 Set の再 Tracking では、イベント識別、クラスタリング、Seed、CKF、採用条件の設定を共通の処理で生成します。再 Tracking は Set ごとの Geometry と出力先を使用します。
 
 ## Monitoring の負荷と更新間隔
 
@@ -95,9 +95,9 @@ bash run.sh --config configs/beam.json --run 123 \
 | 層と配線 | `active_layers` は読み出す論理層番号の昇順。配線が異なる場合は Geometry の `daq_planes` をビーム順に設定します。ファイル名が規則的でない場合は Run 93 のように `inputs.files` を DAQ 番号ごとの辞書にします。 |
 | 位置・向き、マスク | `geometry`、`mask` または `--geometry`、`--mask`。マスク省略時は空です。Geometry の `layer_x_mm`、`tile_poses`、反転、初期補正を確認してください。初期補正 `updates` は 0 件または 1 件です。 |
 | 取得条件 | `integration_window_ps` は既定で 50000000 ps（50 µs）。全入力のヘッダーと一致させます。`max_raw_hits_per_tf` は 0 で上限なし。`clustering` は真偽値です。 |
-| イベント識別・Seed | `unfolder` 内の `search_window_range`、`search_time_ns`、`min_track_hits`、`max_initial_slope`、`max_residual`（mm）、`preferred_seed_residual_mm`。 |
-| Tracking | `tracking` 内の `chi2_cut_off` は CKF の判定値です。`beam_q_over_p` は符号付き電荷と運動量の比（GeV⁻¹）。`recovery` は文字列の `"0"`、`"seeds"`、`"backward"`、`"1"`。対応層数と各モードは下記を参照してください。 |
-| Track Set | `sets.tracks` または `--tracks` は Alignment に採用した本数の目安です。既定は 100 本、時間上限なし。親 TF を分割しないので実際の本数は超える場合があります。`sets.seconds` または `--set-seconds` を指定すると取得時間でも区切ります。 |
+| イベント識別・Seed | `unfolder` 内の `search_time_ns`、`max_initial_slope`、`max_residual`（mm）、`preferred_seed_residual_mm`。 |
+| Tracking | `tracking` 内の `chi2_cut_off` は CKF の判定値です。`beam_q_over_p` は符号付き電荷と運動量の比（GeV⁻¹）。`recovery` は文字列の `"0"`（無効）または `"1"`（有効）です。 |
+| Track Set | `sets.tracks` または `--tracks` は Alignment に採用した本数の目安です。既定は 100 本、時間上限なし。親 TF を分割しないので実際の本数は超える場合があります。 |
 | 反復・並列数 | `sets.iterations`、`sets.jobs`、`workers` または `--iterations`、`--jobs`、`--workers`。順に Set 内の反復上限、同時処理する Set 数、取得側のワーカー数です。 |
 | 採用条件 | `sets.min_layers`、`sets.require_endpoints`、`sets.max_outliers`。収束条件は `sets.policy` に [既存の判定項目](../calibration/alignment/set_fit.py) を指定します。 |
 
@@ -122,13 +122,26 @@ done
 
 - **物理層と配線**　`layer_x_mm` をビーム順に並べ、必要なら同じ長さの `daq_planes` に実際のDAQ番号を指定します。DAQ番号が06でも、論理層はこの配列内の位置で決まります。
 - **読み出し**　`active_layers` は実際にデータを受け取る論理層です。省略時は全物理層を使います。例えば6層設置して最後が読めない場合、Geometry は6層を保ち `"active_layers": [0, 1, 2, 3, 4]` を指定します。
-- **Tracking**　`tracking.layers` は読み出し層から選ぶ4層以上のリストです。省略時は読み出し層をすべて使います。Seed の最低層数は `tracking.min_seed_layers`（既定3）、CKF の最低測定点数は `tracking.min_track_layers`（既定4）です。`unfolder.min_track_hits` は Seed 用の従来表記で、異なる値を同時に指定すると停止します。
-- **Recovery**　4〜7層で `tracking.recovery` に文字列を指定します。`"0"` は通常探索、`"seeds"` は追加Seed、`"backward"` は逆向きCKF、`"1"` は両方とタイル境界での再試行です。時間クラスタリングの `unfolder.recovery_min_layers` は別の条件です。
+- **Tracking**　`tracking.layers` は読み出し層から選ぶ4層以上のリストです。省略時は読み出し層をすべて使います。Seed の最低層数は `tracking.min_seed_layers`（既定3）、CKF の最低測定点数は `tracking.min_track_layers`（既定4）です。
+- **Recovery**　4〜7層で `tracking.recovery` に文字列を指定します。`"0"` は通常探索、`"1"` は追加 Seed、逆向き CKF とタイル境界での再試行も使います。時間クラスタリングの `unfolder.recovery_min_layers` は別の条件です。
 - **反復Alignment**　上の例のように `sets` にオブジェクトを指定すると有効になります。従来の4・5層設定で Recovery と Track Set の指定がなければ、どちらも無効です。`"sets": false` または `--no-sets` で反復を止められます。Run 70 の既存設定は取得と再構成のみです。
 - **Track選別**　Tracking対象を N 層とすると、`sets.min_layers` は 4〜N、既定は max(4, N−1) です。部分Trackを許す場合は `require_endpoints` が既定で有効になり、Tracking対象の最上流と最下流の測定が必要です。`max_outliers` は0または1です。1にするには両端必須かつ最低測定点数が N 未満である必要があります。除外点は測定点数に加えません。
-- **基準層と補正**　`sets.fixed_layers` は既定の `[]` で全Tracking層を可動とし、座標系の拘束を使います。2層を昇順に指定するとその層を固定します。両端必須の場合は両端の2層を指定します。Tracking対象外の層は動かしません。反復方式の `sets.mode` は `"xyzrxyz"` で、X・Y・Z・Rx の段階から始め、品質を満たす場合に Ry・Rz を試します。情報が足りない場合、層数の変更だけでは収束しません。
+- **基準層と補正**　`sets.fixed_layers` は既定の `[]` で全Tracking層を可動とし、座標系の拘束を使います。2層を昇順に指定するとその層を固定します。両端必須の場合は両端の2層を指定します。Tracking対象外の層は動かしません。反復 Alignment は X・Y・Z・Rx の段階から始め、品質を満たす場合に Ry・Rz を試します。情報が足りない場合、層数の変更だけでは収束しません。
 
-従来の ETFB と、Run Control から直接使う旧式の `alignment.online`（mailbox 更新）は6層用です。上記の設定例は Track Set ごとの再Tracking・反復Alignmentを行う `run.sh` 用です。
+### 既存設定の移行
+
+標準の `run.sh` は Track Set ごとの反復 Alignment に統一しました。同梱の設定は移行済みです。独自の装置設定を使う場合は、以下を変更して `--check` を実行してください。
+
+| 旧設定 | 変更内容 |
+|---|---|
+| `unfolder.min_track_hits` | 同じ値を `tracking.min_seed_layers` に移動 |
+| `unfolder.search_window_range` | 削除。時間クラスタリングの探索幅は `unfolder.search_time_ns` で指定（既定は1積分窓） |
+| `unfolder.event_identification`、`sets.mode` | 項目を削除。時間クラスタリングと段階的な6自由度補正を使用 |
+| `tracking.recovery` の `"seeds"`、`"backward"` | 両方を有効にする場合は `"1"`、通常探索のみなら `"0"` |
+| `sets.seconds`、`--set-seconds` | 削除。採用本数を `sets.tracks` で指定 |
+| `--wire-segment-tfs` | 必要な場合のみ装置設定の `wire_segment_tfs` に正の整数を指定。0 は使用不可 |
+
+過去の6層の逐次 Geometry 更新や Run 終了後の Fit only は、比較検証のため低レベルの Run Control に残しています。標準の起動コマンドや Web 設定画面からは選択しません。
 
 
 ### Event display に残すイベント
@@ -172,11 +185,11 @@ bash run.sh --config configs/kek_december.json --run 123 --direct-mxtf
 - ホストにはループバックの `tcp://127.0.0.1:5556` のみを公開します。コンテナ内は `tcp://0.0.0.0:5556` で bind します。別ホストへの公開は行いません。
 - `Ready for external MXTF` の表示後、送信側は [MosaixZmqSender](../streaming/zeromq/src/MosaixZmqTransport.cc) と同じ ETZ1 v3、ZeroMQ REQ/REP、[MXTF FlatBuffers](../streaming/serialization/schema/MosaixTimeframe.fbs) を使います。単一 Stream、0 始まりの連続 Sequence と同一の TF ID、Geometry に合う論理層・active mask、TF 内相対 Window が必要です。Hit のない TF も送信し、各 DATA と最後の EOS で ACK を待ちます。任意の PUSH 送信を受けるモードではありません。
 - 上流に JSONL 保存・Set 管理・再送用データの長期保持は不要です。ACK タイムアウト時の通信再試行には直前の同一メッセージを使います。EICrecon が受信した TF のうち、受け入れるものをディスクへ書き出してからキュー登録・ACK を行います。ACK は Tracking 完了や停電時の永続性を保証しません。
-- MXTF に TF の開始 Window と実効長は含まれません。直接入力では Track 本数で Set を閉じ、`--set-seconds` は起動前に拒否します。取得開始・終了 Window は null です。Builder 固有のトリガー履歴や取得時刻を使う図は表示対象外です。MXCR 入力では従来の時刻記録を使用します。
+- MXTF に TF の開始 Window と実効長は含まれません。直接入力では取得開始・終了 Window は null です。Builder 固有のトリガー履歴や取得時刻を使う図は表示対象外です。MXCR 入力では従来の時刻記録を使用します。
 
 ## Alignment backlog と MXTF の解放
 
-Track Set 有効時の保存元は取得用 EICrecon です。両入力方式とも、Run ディレクトリ内の `received/wire/` に既定で 1,024 TF ごとのファイルを作ります。内容はデコード済みの TF ID、Hit 列と必要に応じて active mask です。元の MXCR や転送ヘッダーは含みません。Python Coordinator が Set の範囲だけを切り出し、反復用のローカル Sender と別の EICrecon に渡します。従来の保存済み Run は引き続き `builder/wire.jsonl` を読みます。
+Track Set 有効時の保存元は取得用 EICrecon です。両入力方式とも、Run ディレクトリ内の `received/wire/` に既定で 1,024 TF ごとのファイルを作ります。内容はデコード済みの TF ID、Hit 列と必要に応じて active mask です。元の MXCR や転送ヘッダーは含みません。Python Coordinator が Set の範囲だけを切り出し、反復用のローカル Sender と別の EICrecon に渡します。`--no-sets` または `"sets": false` では、どの入力でも再処理用 MXTF を保存しません。MXCR 入力時の Builder は取得時刻と品質確認用のログを残します。過去の Run の検証では `builder/wire.jsonl` を読み取り専用で参照できます。
 
 Alignment タブの **Alignment backlog** は `set_alignment/backlog.json` を読みます。Coordinator は約 1 秒ごとに集計し、直近 180 点と最大値を記録します。ブラウザーの更新周期はタブ設定に従います。
 
@@ -189,7 +202,7 @@ Alignment タブの **Alignment backlog** は `set_alignment/backlog.json` を�
 
 最終 PODIO の検証と公開を終え、出力 ROOT のハッシュと補正記録を照合した後、先頭から連続して確定した範囲に完全に含まれる書き込み済みファイルだけを解放します。後続 Set が先に完了しても、未完了 Set と共有するファイルや書き込み中のファイルは残ります。EOS 後も残りの Set を処理し、端数は INCOMPLETE として最終再構成します。
 
-`--wire-segment-tfs N` または装置設定の最上位 `wire_segment_tfs` で分割幅を指定できます。0 は Run 終了まで `received/wire.jsonl` を保持します。`--debug` は正常終了後もそのファイルと中間結果を残します。通常運転で既に解放した TF の再解析には上流の原データが必要です。未処理区間が増え続けるとディスクを使い切る可能性があり、自動上書きや Alignment の遅れに応じた送信制限はありません。
+分割幅は装置設定の最上位 `wire_segment_tfs` で変更できます。`--debug` でも同じ分割形式を使い、順次解放を止めて正常終了後も分割ファイルと中間結果を残します。通常運転で既に解放した TF の再解析には上流の原データが必要です。分割幅はディスク容量の上限ではありません。採用 Track が少なく Set が閉じない間も保存は続きます。未処理区間が増え続けるとディスクを使い切る可能性があり、自動上書きや Alignment の遅れに応じた送信制限はありません。
 
 ## 出力と確認
 
@@ -213,9 +226,7 @@ Alignment タブの **Alignment backlog** は `set_alignment/backlog.json` を�
 | STABLE | 検証済みの収束値 | 開始時に利用可能な後続 Set の初期値 |
 | GEOMETRY_CONVERGED | その Set の収束値 | なし |
 | NOT_CONVERGED | 条件を満たす最良の暫定値、なければその Set の初期値 | なし |
-| INCOMPLETE | 取得終了時に本数・指定された時間のどちらにも達しなかった端数。フィットせずその Set の初期値を使用 | なし |
-
-`--set-seconds` を使うと、最後の TF の終了が時間上限ちょうどでもフィット対象になります。本数も同時に満たしたときの終了理由は `tracks` です。Hit 同期の最終 TF は実際の取得範囲だけで判定します。旧データで終了時刻の記録がなければ各層の Window 記録を参照し、時間到達を確認できない端数は `INCOMPLETE` とします。既定は時間上限なしです。
+| INCOMPLETE | 取得終了時に指定本数に達しなかった端数。フィットせずその Set の初期値を使用 | なし |
 
 初期値にできる STABLE がまだなければ v0 を使います。並列実行中に他の Set が STABLE になっても、既に始めた Set をやり直すことはありません。
 

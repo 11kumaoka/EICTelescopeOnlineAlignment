@@ -59,12 +59,9 @@ class MosaixReplayJournal {
 public:
   MosaixReplayJournal(const Path& output, std::uint32_t segmentTFs)
       : directory(output), limit(segmentTFs) {
+    if (!limit) throw std::invalid_argument("MXTF segment size must be positive");
     if (!std::filesystem::create_directory(output))
       throw std::runtime_error("MXTF replay directory already exists: " + output.string());
-    if (!limit) {
-      data = create(output/"wire.jsonl");
-      return;
-    }
     directory /= "wire";
     if (!std::filesystem::create_directory(directory))
       throw std::runtime_error("MXTF wire directory already exists: " + directory.string());
@@ -101,15 +98,14 @@ public:
         std::fputs("}\n", out) == EOF || std::fflush(out) != 0 || std::ferror(out))
       fail("Cannot publish MXTF replay record");
     ++frames;
-    if (limit && frames % limit == 0) seal();
+    if (frames % limit == 0) seal();
   }
 
   // Called explicitly on EOS or operator stop only. A failed receiver closes
   // its files via RAII without making a partial tail eligible for reclamation.
   void finish() {
     if (finished) return;
-    if (limit) seal();
-    else close(data);
+    seal();
     close(index);
     finished = true;
   }

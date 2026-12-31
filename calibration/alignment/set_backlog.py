@@ -100,7 +100,7 @@ class Backlog:
         owner = self.owner
         with ThreadPoolExecutor(max_workers=owner.jobs) as self.pool:
             self.publish()
-            for item in intervals(owner.run, owner.settings["tracks"], owner.settings["seconds"],
+            for item in intervals(owner.run, owner.settings["tracks"],
                                   finished=poll, observe=self.observe):
                 self.enqueue(item)
                 if first_only:

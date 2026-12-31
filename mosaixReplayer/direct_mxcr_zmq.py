@@ -31,7 +31,7 @@ def stop_sender(process):
 
 
 def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Policy(),
-            idle_ms=10000, mxtf_ready=None, active_layers=LEGACY_LAYERS, hit_options=None, profile_stream=False,
+            idle_ms=10000, mxtf_ready=None, active_layers=LEGACY_LAYERS, hit_options=None,
             daq_planes=None, skip_reversed_stf=False, compact_stream=False, expected_chips=None):
     if skip_reversed_stf and hit_options is not None:
         raise ValueError('Skipping reversed STF requires periodic-trigger synchronization')
@@ -50,13 +50,10 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
         write_json(output/'daq_planes.json', dict(daq_planes=daq_planes, endpoints=endpoints))
     with zmq.Context() as zmq_context, ExitStack() as stack:
         audit = stack.enter_context((output / 'audit.jsonl').open('x'))
-        parents = latencies = wire = None
+        parents = latencies = None
         if not compact_stream:
             parents = stack.enter_context((output / 'parents.jsonl').open('x'))
             latencies = stack.enter_context((output / 'latencies.jsonl').open('x'))
-        if profile_stream:
-            # A live set reader must see the projection before the sender publishes the TF.
-            wire = stack.enter_context((output / 'wire.jsonl').open('x', buffering=1 if compact_stream else -1))
 
         windows = (WindowLog(stack, output / 'subtf-windows.jsonl', active, run, ready.get('run_id'))
                    if mxtf_ready is not None else None)
@@ -80,7 +77,8 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
             parser = {i: MixedStreamDecoder() for i in active}
         sender_log = stack.enter_context((output / 'sender.log').open('x'))
         command = [str(sender), downstream, str(run)]
-        if hit_options is not None or profile_stream:
+        # ACK timestamps complete the diagnostic latency trace. EICrecon owns replay data.
+        if width_ps is not None and (latencies is not None or hit_options is not None):
             command.append(str(output / 'acks.txt'))
         process = subprocess.Popen(command, stdin=subprocess.PIPE,
                                    stdout=sender_log, stderr=subprocess.STDOUT)
@@ -110,8 +108,6 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
                     parents.write(line)
             if projected is not None:
                 line = json.dumps(projected, separators=(',', ':')) + '\n'
-            if wire is not None:
-                wire.write(line)
             if acquisition:
                 acquisition.append(parent)
             process.stdin.write(line.encode())
@@ -228,7 +224,6 @@ def main():
     parser.add_argument('--progress-windows', type=int, default=2)
     parser.add_argument('--timeout-ms', type=int, default=100)
     parser.add_argument('--counter-lag-windows', type=int, default=64)
-    parser.add_argument('--profile-stream', action='store_true', help='Journal MXTF projections and ACK times')
     parser.add_argument('--compact-stream', action='store_true',
                         help='Omit parent copies, latency and routine audit rows. Keep exclusions and errors.')
     parser.add_argument('--sync-mode', choices=('periodic-trigger', 'hit-correlation'),
@@ -250,8 +245,6 @@ def main():
         args.skip_reversed_stf = bool(args.mxtf_sender) and args.sync_mode == 'periodic-trigger'
     if args.skip_reversed_stf and args.sync_mode != 'periodic-trigger':
         parser.error('--skip-reversed-stf requires --sync-mode periodic-trigger')
-    if args.profile_stream and not args.mxtf_sender:
-        parser.error('--profile-stream requires MXTF')
     if bool(args.mxtf_sender) != bool(args.mxtf_ready):
         parser.error('--mxtf-sender and --mxtf-ready must be used together')
     try:
@@ -278,7 +271,7 @@ def main():
                          sender=args.etfb_sender or args.mxtf_sender, mxtf_ready=args.mxtf_ready,
                          downstream=args.output_endpoint, run=args.run_number, active_layers=active,
                          policy=Policy(args.wait_ms, args.progress_windows, args.timeout_ms,
-                                       args.counter_lag_windows), idle_ms=args.idle_ms, hit_options=hit, profile_stream=args.profile_stream,
+                                       args.counter_lag_windows), idle_ms=args.idle_ms, hit_options=hit,
                          daq_planes=config.get('daq_planes'), skip_reversed_stf=args.skip_reversed_stf,
                          compact_stream=args.compact_stream,
                          expected_chips={r['layer']: r['expected_chip'] for r in rows if 'expected_chip' in r})

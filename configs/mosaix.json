@@ -6,7 +6,7 @@
   "integration_window_ps": 50000000,
   "workers": 4,
   "max_raw_hits_per_tf": 1000,
-  "unfolder": {"min_track_hits": 3, "search_window_range": 1, "max_residual": 5.0, "preferred_seed_residual_mm": 3.0},
-  "tracking": {"chi2_cut_off": 10000, "recovery": "1"},
-  "sets": {"tracks": 100, "iterations": 12, "jobs": 2, "seconds": null}
+  "unfolder": {"max_residual": 5.0, "preferred_seed_residual_mm": 3.0},
+  "tracking": {"min_seed_layers": 3, "chi2_cut_off": 10000, "recovery": "1"},
+  "sets": {"tracks": 100, "iterations": 12, "jobs": 2}
 }

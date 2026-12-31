@@ -14,6 +14,7 @@ from mosaixReplayer.mxcr_measured import export, read_profile
 from research_common import digest, write_json
 from validation.check_readout_profile import build
 from validation.mosaix_sync import stream
+from validation.mosaix_stream import wire_digest, wire_lines
 
 
 def generate(root):
@@ -75,7 +76,7 @@ def verify(root):
             folder = source/mode
             manifest = read(folder/'manifest.json')
             if (digest(folder/'windows.jsonl') != manifest['windows_sha256'] or
-                    digest(folder/'builder/wire.jsonl') != manifest['stream_sha256']):
+                    wire_digest(folder) != manifest['stream_sha256']):
                 raise ValueError('Source changed')
             events = read_parents(folder/'windows.jsonl',7200)
             trial,n,fit,checks = propose([events[i] for i in range(2400)],state,settings(cfg))
@@ -89,8 +90,8 @@ def verify(root):
         for first in (2400,4800):
             path = out/f'{first}.jsonl'
             if not path.exists():
-                with (folder/'builder/wire.jsonl').open() as src,path.open('x') as dest:
-                    for i,line in enumerate(src):
+                with path.open('x') as dest:
+                    for i,line in enumerate(wire_lines(folder)):
                         if first<=i<first+2400:
                             row = json.loads(line)
                             row.update(run=42,timeframe_id=i-first)

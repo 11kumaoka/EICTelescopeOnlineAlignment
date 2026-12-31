@@ -84,7 +84,7 @@ def _pixel_mask(path):
     return content
 
 
-def _validate(c):
+def _validate(c, *, replay=False):
     _fields(c, "run_number geometry endpoint active_layers workers clustering unfolder "
             "tracking alignment monitoring output_directory" +
             (" input_mode" if "input_mode" in c else "") +
@@ -99,7 +99,7 @@ def _validate(c):
                 or c["monitoring"].get("builder_acquisition")):
             raise ValueError("Direct MXTF cannot provide Builder acquisition offsets")
     if "wire_segment_tfs" in c:
-        _integer(c["wire_segment_tfs"], 0)
+        _integer(c["wire_segment_tfs"], 0 if replay else 1)
     _integer(c.get("max_raw_hits_per_tf", 0), 0)
     # The source translates 32-bit window indices to 64-bit picoseconds.
     _integer(c.get("integration_window_ps", 50_000_000), 1, (2**64 - 1) // (2**32 - 1))
@@ -191,6 +191,9 @@ def _validate(c):
         raise ValueError("max_outliers=1 requires both endpoints and room for a missing measurement")
     _integer(c["alignment"]["accepted_tracks_per_batch"])
     if "max_set_seconds" in alignment:
+        # Retain historical manifest verification, but never start a timed capture.
+        if not replay:
+            raise ValueError("Remove max_set_seconds. Sets close on track count only.")
         from calibration.alignment.measured_online import set_windows
         if c.get("integration_window_ps", 50_000_000) != 50_000_000:
             raise ValueError("Legacy max_set_seconds requires a 50 µs integration window")
@@ -292,6 +295,7 @@ def _parameters(c, run, layer_count=6, *, legacy_subset=False):
         selection[source + "wire_segment_tfs"] = c["wire_segment_tfs"]
     if c.get("input_mode") == "direct-mxtf":
         selection[source + "advertised_endpoint"] = "tcp://127.0.0.1:" + c["endpoint"].rsplit(":", 1)[1]
+    # Reproduce parameters recorded in archived, time-limited runs for rechecks.
     if "max_set_seconds" in c["alignment"]:
         from calibration.alignment.measured_online import set_windows
         selection["MosaixMille:maxSetWindows"] = set_windows(c["alignment"]["max_set_seconds"])
@@ -574,7 +578,7 @@ def _observe(state):
 def _validate_frozen(run, saved, *, replay=False):
     m = saved["manifest"]
     c = m["config"]
-    declared = _validate(c) / run.name
+    declared = _validate(c, replay=replay) / run.name
     geometry = _read(run / "geometry.json")
     params = _parameters(c, declared, len(geometry["layer_x_mm"]),
                          legacy_subset=replay and "MosaixTimeframeSplitter:tracking_layer_mask" not in m["parameters"])

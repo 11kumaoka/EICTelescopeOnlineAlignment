@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 from calibration import mosaix_run as launcher, mosaix_run_control as rc
 from calibration.alignment import set_runner as runner
-from calibration.alignment.set_intervals import intervals, read
+from calibration.alignment.set_intervals import read
 from calibration.alignment.set_outputs import verify
 from research_common import REPO
 from validation import test_mosaix_set_runner as fixtures
@@ -45,19 +45,39 @@ class InputTests(unittest.TestCase):
         self.assertNotIn("telescope_zmq_source:replay_directory",
                          self.prepare("--direct-mxtf", "--no-sets")[1])
 
-    def test_legacy_sender_is_not_the_buffer_owner(self):
-        run, params, _, cmd = self.prepare("--live", "--wire-segment-tfs", "37", "--set-seconds", "1")
-        self.assertEqual(params["telescope_zmq_source:wire_segment_tfs"], 37)
-        self.assertEqual(params["MosaixMonitoring:acquisitionLog"], str(run/"builder/acquisition.jsonl"))
-        self.assertNotIn("--profile-stream", cmd["builder_args"])
-        self.assertIn("--release-wire", cmd["worker_args"])
-        for args in (("--debug",), ("--wire-segment-tfs", "0")):
-            _, params, _, cmd = self.prepare("--direct-mxtf", *args)
-            self.assertEqual(params["telescope_zmq_source:wire_segment_tfs"], 0)
-            self.assertNotIn("--release-wire", cmd["worker_args"])
-        for args in (("--live",), ("--input", "unused"), ("--set-seconds", "2"), ("--wire-segment-tfs", "-1")):
+    def test_receiver_only_and_no_capture_without_sets(self):
+        for args in (("--live",), ("--live", "--debug"), ("--direct-mxtf", "--debug")):
+            run, params, _, cmd = self.prepare(*args)
+            self.assertEqual(params["telescope_zmq_source:wire_segment_tfs"], 1024)
+            self.assertEqual("--release-wire" in cmd["worker_args"], "--debug" not in args)
+            if "--live" in args:
+                self.assertEqual(params["MosaixMonitoring:acquisitionLog"], str(run/"builder/acquisition.jsonl"))
+                self.assertNotIn("--profile-stream", cmd["builder_args"])
+            _, params, _, cmd = self.prepare(*args, "--no-sets")
+            self.assertNotIn("telescope_zmq_source:replay_directory", params)
+            self.assertNotIn("telescope_zmq_source:wire_segment_tfs", params)
+            self.assertIsNone(cmd["worker_args"])
+            self.assertNotIn("--profile-stream", cmd["builder_args"] or [])
+        for args in (("--live",), ("--input", "unused")):
             with self.assertRaises(ValueError):
                 self.prepare("--direct-mxtf", *args)
+
+    def test_single_segment_size_setting_and_no_time_flag(self):
+        from contextlib import redirect_stderr
+        from io import StringIO
+        for opt in ("--set-seconds", "--wire-segment-tfs"):
+            with self.subTest(opt=opt), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                launcher.arguments([opt, "2"])
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            cfg = read(REPO/"configs/kek_december.json")
+            cfg.update(run=93, geometry=str(REPO/"configs"/cfg["geometry"]), wire_segment_tfs=37)
+            (folder/"config.json").write_text(json.dumps(cfg))
+            args = launcher.arguments(["--config", str(folder/"config.json"), "--live"])
+            config, workflow, _ = launcher.prepare(args, folder)
+            params = rc._parameters(config, folder)
+            self.assertEqual(params["telescope_zmq_source:wire_segment_tfs"], 37)
+            self.assertNotIn("seconds", workflow["sets"])
 
 
 class BacklogTests(unittest.TestCase):
@@ -143,9 +163,7 @@ class BacklogTests(unittest.TestCase):
         self.assertEqual(read(self.root/"backlog.json")["state"], "FAILED")
         self.assertEqual(len(list(self.parts.glob("*.jsonl"))), 3)
 
-    def test_no_guessed_time_or_cleanup_of_archive(self):
-        with self.assertRaisesRegex(ValueError, "acquisition offsets"):
-            list(intervals(self.run, seconds=.1))
+    def test_archive_is_never_reclaimed(self):
         other = runner.Coordinator(self.run, self.fixture.output, tracks=2)
         with self.assertRaisesRegex(ValueError, "in-place"):
             other.process(release_wire=True)

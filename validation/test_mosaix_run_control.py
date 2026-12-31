@@ -92,6 +92,20 @@ class ConfigureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "max_set_seconds"):
             rc._validate(self.c)
 
+    def test_timed_or_single_file_parameters_are_for_archive_verification_only(self):
+        self.c["monitoring"]["builder_acquisition"] = True
+        self.c["workers"] = 1
+        self.c["alignment"]["max_set_seconds"] = 1
+        with self.assertRaisesRegex(ValueError, "max_set_seconds"):
+            rc._validate(self.c)
+        rc._validate(self.c, replay=True)
+        self.assertEqual(rc._parameters(self.c, self.root)["MosaixMille:maxSetWindows"], 20000)
+        del self.c["alignment"]["max_set_seconds"]
+        self.c["wire_segment_tfs"] = 0
+        with self.assertRaises(ValueError):
+            rc._validate(self.c)
+        rc._validate(self.c, replay=True)
+
     def test_pixel_mask_snapshot(self):
         source = self.base / "hot.json"
         key = "MosaixSplitting:MosaixHitReconstruction:pixel_mask_file"

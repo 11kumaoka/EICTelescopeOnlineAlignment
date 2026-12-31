@@ -1,27 +1,11 @@
 """Join the acquisition journals without ever splitting a parent timeframe."""
 from contextlib import ExitStack, closing
-from decimal import Decimal
 import hashlib
-from itertools import islice
 import json
 from pathlib import Path
 import time
 
 from calibration.alignment.wire_segments import WireSource, wire_directory
-
-
-def set_windows(seconds, integration_window_ps=50_000_000):
-    """Use the acquisition clock, not replay wall time, for the optional limit."""
-    if (type(integration_window_ps) is not int
-            or not 0 < integration_window_ps <= (2**64 - 1) // (2**32 - 1)):
-        raise ValueError("Invalid MXTF integration window in ps")
-    if type(seconds) not in (int, float) or not 0 < seconds < float("inf"):
-        raise ValueError("Expected a positive acquisition interval in seconds")
-    numerator, denominator = Decimal(str(seconds)).as_integer_ratio()
-    windows, remainder = divmod(numerator * 10**12, denominator * integration_window_ps)
-    if remainder or windows >= 2**64:
-        raise ValueError(f"Set duration must be a whole number of {integration_window_ps} ps windows")
-    return windows
 
 
 def read(path):
@@ -123,7 +107,7 @@ def _parents(run, manifest, finished):
                         frame = json.loads(raw)
                         _require(frame["timeframe_id"] == seq and len(frame["hits"]) == parents[seq]["hits"],
                                  f"Invalid MXTF at TF {seq}")
-                        offset = stop = None
+                        offset = None
                         if clock is not None:
                             tick = json.loads(stamp)
                             offset, stop = tick["offset"], tick.get("end_offset")
@@ -135,7 +119,7 @@ def _parents(run, manifest, finished):
                                      f"Invalid acquisition end at TF {seq}")
                         if source.limit and (seq+1) % source.limit == 0:
                             source.close()  # A paused reader must not pin a released file.
-                        yield seq, offset, stop, sum(group.values()), start, raw
+                        yield seq, offset, sum(group.values()), start, raw
                         del parents[seq]
                         events.pop(seq, None)
                         seq += 1
@@ -147,54 +131,14 @@ def _parents(run, manifest, finished):
                 time.sleep(.05)
 
 
-def _legacy_duration(run, manifest, tf):
-    """A pre-end_offset capture can prove the last TF width via its layer log."""
-    from mosaixReplayer.subtf_windows import FORMAT, interval
-
-    path = run/"builder/subtf-windows.jsonl"
-    if not path.is_file():
-        return None
-    # Only for timed, legacy EOS. A stopped builder may have extra unadmitted TFs.
-    with path.open("rb") as stream:
-        line = next(islice(stream, tf, None), b"")
-    if not line.endswith(b'\n'):
-        return None
-    entry = json.loads(line)
-    if (entry.get("schema") != FORMAT or entry.get("timeframe_id") != tf
-            or entry.get("run_id") != manifest["run_id"]
-            or entry.get("run_number") != manifest["config"]["run_number"]
-            or entry.get("mode") not in ("periodic-trigger", "hit-correlation")
-            or entry["mode"] == "hit-correlation" and entry.get("sync", {}).get("partial") is not False):
-        return None
-    layers = entry.get("layers", [])
-    active = manifest["config"].get("active_layers", range(6))
-    if not layers or sorted(c["layer_id"] for c in layers) != sorted(active):
-        return None
-    # In old logs the relative per-layer origins are unknown. Only a common
-    # duration proves the difference between consecutive minimum origins.
-    width = layers[0].get("n_window")
-    if type(width) is int and all(
-            c.get("n_window") == width == interval(c.get("window_begin"), c.get("window_end"))
-            for c in layers):
-        return width
-    return None
-
-
-def intervals(run, tracks=100, seconds=None, *, finished=lambda: True, observe=None):
+def intervals(run, tracks=100, *, finished=lambda: True, observe=None):
     """Yield inclusive IOVs plus byte offsets. Only the first pass sets the boundaries."""
     run = Path(run)
     manifest = read(run/"manifest.json")
     _require(type(tracks) is int and tracks > 0, "Invalid track limit")
-    width = manifest["config"].get("integration_window_ps", 50_000_000)
-    if seconds is not None and manifest["config"].get("input_mode") == "direct-mxtf":
-        raise ValueError("Time-limited sets require acquisition offsets absent from direct MXTF")
-    windows = None if seconds is None else set_windows(seconds, width)
     row = None
     serial = 0
-    for tf, tick, stop, count, start, raw in _parents(run, manifest, finished):
-        if row and windows and tick - row["first_window"] >= windows:
-            yield dict(row, close_reason="time", wire_sha256=digest.hexdigest())
-            row = None
+    for tf, tick, count, start, raw in _parents(run, manifest, finished):
         if row is None:
             row = dict(set_id=serial, first_tf=tf, first_window=tick, selected=0, byte_start=start)
             serial += 1
@@ -206,16 +150,8 @@ def intervals(run, tracks=100, seconds=None, *, finished=lambda: True, observe=N
         if row["selected"] >= tracks:
             yield dict(row, close_reason="tracks", wire_sha256=digest.hexdigest())
             row = None
-        elif windows and stop is not None and stop - row["first_window"] >= windows:
-            yield dict(row, close_reason="time", wire_sha256=digest.hexdigest())
-            row = None
     if row:
-        reason = "end"
-        if windows and stop is None:
-            duration = _legacy_duration(run, manifest, tf)
-            if duration is not None and tick + duration - row["first_window"] >= windows:
-                reason = "time"
-        yield dict(row, close_reason=reason, wire_sha256=digest.hexdigest())
+        yield dict(row, close_reason="end", wire_sha256=digest.hexdigest())
 
 
 def extract(run, row, dest):

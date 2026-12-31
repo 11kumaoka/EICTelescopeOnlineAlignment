@@ -11,8 +11,9 @@ import time
 
 from calibration import mosaix_run_control as rc
 from calibration.alignment import set_outputs
-from calibration.alignment.set_intervals import read, set_windows
+from calibration.alignment.set_intervals import read
 from calibration.alignment.set_runner import Coordinator
+from calibration.alignment.wire_segments import DEFAULT_WIRE_SEGMENT_TFS
 from calibration.mosaix_inputs import resolve_inputs
 from calibration.mosaix_stream import build_plugins, capture, check, check_intervals, commands, monitor
 from research_common import digest, prefix, write_json
@@ -28,7 +29,6 @@ def arguments(argv=None):
     p.add_argument("--mask", type=Path)
     p.add_argument("--workers", type=int, help="Acquisition workers")
     p.add_argument("--tracks", type=int, help="Accepted tracks per set (default 100)")
-    p.add_argument("--set-seconds", type=float, help="Optional maximum set span in acquisition seconds")
     p.add_argument("--iterations", type=int, help="Maximum iterations per set")
     p.add_argument("--jobs", type=int, help="Concurrent sets")
     p.add_argument("--no-sets", action="store_true", help="Only acquisition, reconstruction and monitoring")
@@ -42,8 +42,6 @@ def arguments(argv=None):
                    help="Delay between ROOT snapshots and display-mask checks (default 2 seconds)")
     p.add_argument("--full-snapshot-every", type=int,
                    help="Complete ROOT every N publications, 1–32 (default 10, always complete at end)")
-    p.add_argument("--wire-segment-tfs", type=int,
-                   help="TFs per reclaimable MXTF file (default 1024, 0 keeps the full journal)")
     p.add_argument("--debug", action="store_true", help="Keep intermediate files")
     p.add_argument("--check", action="store_true", help="Validate inputs and frozen settings without Docker")
     p.add_argument("--inside", type=Path, help=argparse.SUPPRESS)
@@ -143,40 +141,37 @@ def prepare(args, folder):
         tracking.setdefault("recovery", "1")
     if physical != 6 or len(layers) < physical:
         tracking.setdefault("layers", layers)
-    unfolder = dict(event_identification="time", min_track_hits=3, search_window_range=1)
+    if tracking.get("recovery", "0") not in ("0", "1"):
+        raise ValueError('Use tracking.recovery "0" (off) or "1" (on)')
+    seed_min = tracking.pop("min_seed_layers", 3)
+    rc._integer(seed_min, 3, count)
+    unfolder = dict(cfg.get("unfolder", {}))
+    if "min_track_hits" in unfolder:
+        raise ValueError("Use tracking.min_seed_layers in place of unfolder.min_track_hits")
+    if "event_identification" in unfolder or "search_window_range" in unfolder:
+        raise ValueError("Remove event_identification and search_window_range. Set unfolder.search_time_ns for time clustering.")
+    unfolder.update(event_identification="time", min_track_hits=seed_min, search_window_range=1)
     if physical == 4:
-        unfolder["min_coincident_layers"] = 4
-    unfolder.update(cfg.get("unfolder", {}))
-    if "min_seed_layers" in tracking:
-        seed_min = tracking.pop("min_seed_layers")
-        rc._integer(seed_min, 3, count)
-        if "min_track_hits" in cfg.get("unfolder", {}) and seed_min != unfolder["min_track_hits"]:
-            raise ValueError("tracking.min_seed_layers conflicts with unfolder.min_track_hits")
-        unfolder["min_track_hits"] = seed_min
-    if unfolder["event_identification"] == "time":
-        unfolder.setdefault("search_time_ns", width / 1000)
-        unfolder.setdefault("max_residual", 5.)
+        unfolder.setdefault("min_coincident_layers", 4)
+    unfolder.setdefault("search_time_ns", width / 1000)
+    unfolder.setdefault("max_residual", 5.)
     options = cfg.get("sets", {} if default_sets else False)
     if options is not False:
-        fields(options, "tracks seconds jobs iterations policy min_layers require_endpoints max_outliers "
-               "fixed_layers mode", "sets")
+        fields(options, "tracks jobs iterations policy min_layers require_endpoints max_outliers "
+               "fixed_layers", "sets")
     selected = options is not False and not args.no_sets
-    overrides = dict(tracks=args.tracks, seconds=args.set_seconds, iterations=args.iterations, jobs=args.jobs)
+    overrides = dict(tracks=args.tracks, iterations=args.iterations, jobs=args.jobs)
     if not selected and any(x is not None for x in overrides.values()):
         raise ValueError("Track set options require enabled sets")
-    alignment = dict(accepted_tracks_per_batch=100, diagnostics=False, online=False, fit_only=False)
+    alignment = dict(accepted_tracks_per_batch=100, diagnostics=False)
     sets = None
     if selected:
-        sets = dict(tracks=100, seconds=None, iterations=12, jobs=2, debug=args.debug,
+        sets = dict(tracks=100, iterations=12, jobs=2, debug=args.debug,
                     search_cut=tracking["chi2_cut_off"])
         for key, val in overrides.items():
             sets[key] = val if val is not None else options.get(key, sets[key])
         rc._integer(sets["jobs"], 1, 32)
         rc._integer(sets["iterations"], 1, 1000)
-        if sets["seconds"] is not None:
-            if direct:
-                raise ValueError("Direct MXTF has no acquisition offsets. Use tracks without --set-seconds.")
-            set_windows(sets["seconds"], width)
         minimum = options.get("min_layers", max(4, count - 1))
         rc._integer(minimum, 4, count)
         endpoints = options.get("require_endpoints", minimum < count)
@@ -184,8 +179,6 @@ def prepare(args, folder):
             raise ValueError("sets.require_endpoints must be boolean")
         if minimum == count:
             endpoints = False
-        if options.get("mode", "xyzrxyz") != "xyzrxyz":
-            raise ValueError("Iterative Track Sets use staged mode xyzrxyz")
         alignment.update(accepted_tracks_per_batch=sets["tracks"], mode="xyzrxyz",
                          fixed_layers=options.get("fixed_layers", []),
                          min_layers=minimum, require_endpoints=endpoints,
@@ -219,10 +212,10 @@ def prepare(args, folder):
             config["monitoring"][key] = cfg[key]
     if args.snapshot_interval_seconds is not None:
         config["monitoring"]["snapshot_interval_seconds"] = args.snapshot_interval_seconds
-    segment = args.wire_segment_tfs if args.wire_segment_tfs is not None else cfg.get("wire_segment_tfs", 1024)
-    rc._integer(segment, 0)
+    segment = cfg.get("wire_segment_tfs", DEFAULT_WIRE_SEGMENT_TFS)
+    rc._integer(segment)
     if selected:
-        config["wire_segment_tfs"] = 0 if args.debug else segment
+        config["wire_segment_tfs"] = segment
     if direct:
         config.update(input_mode="direct-mxtf", endpoint="tcp://0.0.0.0:5556")
         config["monitoring"]["builder_acquisition"] = False
@@ -273,10 +266,9 @@ def preflight(args):
             a = config["alignment"]
             print("Minimum alignment layers", a["min_layers"], "· endpoints", a["require_endpoints"],
                   "· max outliers", a["max_outliers"], "· fixed", a["fixed_layers"])
-            print("Set duration", "unlimited" if sets["seconds"] is None else f'{sets["seconds"]} s',
-                  "· iterations", sets["iterations"], "· concurrent sets", sets["jobs"])
-            size = config["wire_segment_tfs"]
-            print("MXTF buffer", f"{size} TF/file · release after verification" if size else "retain until end")
+            print("Iterations", sets["iterations"], "· concurrent sets", sets["jobs"])
+            print("MXTF buffer", config["wire_segment_tfs"], "TF/file",
+                  "· retain for debug" if args.debug else "· release after verification")
         print("Masked pixels", len(read(folder/"pixel_mask.json")),
               "· example events", len(config["monitoring"].get("example_events", [])))
         if args.direct_mxtf:

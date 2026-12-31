@@ -59,14 +59,13 @@ void verify(const fs::path& root) {
   check(read(index).size() == 8, "Prematurely sealed partial tail");
   replay.finish();
   check(offset(index, 1) == first.size()+second.size()+third.size(), "Bad tail byte boundary");
-  MosaixReplayJournal retained(root/"retained", 0);
-  retained.append(empty);
-  retained.append(hits);
-  retained.append(sparse);
-  retained.finish();
-  check(read(root/"retained/wire.jsonl") == first+second+third, "Legacy data differs");
   try {
-    MosaixReplayJournal collision(root/"retained", 0);
+    MosaixReplayJournal invalid(root/"invalid", 0);
+    throw std::logic_error("Accepted a zero-sized segment");
+  } catch (const std::invalid_argument&) {}
+  check(!fs::exists(root/"invalid"), "Invalid limit created output");
+  try {
+    MosaixReplayJournal collision(root/"received", 2);
     throw std::logic_error("Reused a previous Run");
   } catch (const std::runtime_error&) {}
   {

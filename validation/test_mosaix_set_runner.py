@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 from calibration.alignment import set_runner as runner
-from calibration.alignment.set_intervals import extract, intervals, read, set_windows
+from calibration.alignment.set_intervals import extract, intervals, read
 from mosaixReplayer.acquisition_log import AcquisitionLog
 from research_common import REPO, digest, write_json
 from validation import run93_sets
@@ -69,20 +69,14 @@ class SetTests(unittest.TestCase):
                     errors=[[None]*6 for _ in range(6)], metrics=dict(
                         damping=1., sigma_scale=1., geometry_converged=status in ("stable", "geometry_converged")))
 
-    def test_whole_tf_and_optional_acquisition_limit(self):
+    def test_whole_tf_and_no_time_limit(self):
         self.rows([-1,1,2,0,1,0])
         all_rows = list(intervals(self.source, 2))
         self.assertEqual([(r["first_tf"],r["last_tf"],r["selected"]) for r in all_rows],
                          [(0,2,3),(3,5,1)])
-        timed = list(intervals(self.source, 100, .0012))
-        self.assertEqual([(r["first_tf"],r["last_tf"],r["close_reason"]) for r in timed],
-                         [(0,1,"time"),(2,3,"time"),(4,5,"time")])
-        with patch.object(runner.set_replay,"replay",self.replay), \
-             patch.object(runner.set_fit,"fit_set",return_value=self.fit()) as solve:
-            result = runner.Coordinator(self.source,self.output,seconds=.0012,
-                                        search_cut=15.).process()
-        self.assertEqual(solve.call_count,3)
-        self.assertEqual([r["status"] for r in result["sets"]],["STABLE"]*3)
+        self.assertEqual([r["close_reason"] for r in all_rows], ["tracks", "end"])
+        tail, = intervals(self.source, 100)
+        self.assertEqual((tail["selected"], tail["last_window"], tail["close_reason"]), (4, 60, "end"))
 
     def test_acquisition_end_offsets_and_partial_final_frame(self):
         for mode in ("periodic", "hit"):
@@ -100,41 +94,18 @@ class SetTests(unittest.TestCase):
             stamp = read(folder/"acquisition.jsonl")
             self.assertEqual((stamp["offset"], stamp["end_offset"]), (9,21) if mode == "periodic" else (0,11))
 
-    def test_timed_set_closes_without_waiting_for_next_tf_and_count_wins(self):
+    def test_count_closes_without_waiting_for_next_tf_and_clock_is_validated(self):
         self.rows([1, 1])
-        part, = intervals(self.source, 100, .0012)
-        self.assertEqual(part["close_reason"], "time")
-        self.assertEqual(next(intervals(self.source, 2, .0012))["close_reason"], "tracks")
-        self.rows([1, 1, 0])
-        self.assertEqual(next(intervals(self.source, 100, .0012)), part)
-        self.rows([1, 1])
+        self.assertEqual(next(intervals(self.source, 2))["close_reason"], "tracks")
         path = self.source/"builder/acquisition.jsonl"
         clock = list(map(json.loads, path.read_text().splitlines()))
         clock[-1]["end_offset"] = 23
         journal(path, clock)
-        self.assertEqual(next(intervals(self.source, 100, .0012))["close_reason"], "end")
+        self.assertEqual(next(intervals(self.source, 100))["close_reason"], "end")
         clock[-1]["end_offset"] = 11
         journal(path, clock)
         with self.assertRaisesRegex(ValueError, "acquisition end"):
-            list(intervals(self.source, 100, .0012))
-
-    def test_legacy_clock_uses_only_proven_final_width(self):
-        self.rows([0,0])
-        path = self.source/"builder/acquisition.jsonl"
-        clock = list(map(json.loads, path.read_text().splitlines()))
-        for item in clock:
-            del item["end_offset"]
-        journal(path, clock)
-        self.assertEqual(next(intervals(self.source, 100, .0012))["close_reason"], "end")
-        log = path.with_name("subtf-windows.jsonl")
-        layer = dict(window_begin=10, window_end=22, n_window=12)
-        entry = dict(clock[1], schema="mosaix-subtf-windows-v1", mode="periodic-trigger",
-                     layers=[dict(layer, layer_id=i) for i in range(6)])
-        journal(log, [{}, entry, {}])
-        self.assertEqual(next(intervals(self.source, 100, .0012))["close_reason"], "time")
-        entry["layers"][1].update(window_end=21, n_window=11)
-        journal(log, [{}, entry, {}])
-        self.assertEqual(next(intervals(self.source, 100, .0012))["close_reason"], "end")
+            list(intervals(self.source, 100))
 
     def test_bad_journals_and_changed_slice_stop(self):
         part = next(intervals(self.source,1))
@@ -163,10 +134,10 @@ class SetTests(unittest.TestCase):
             unfolder=dict(max_residual=2., preferred_seed_residual_mm=.5),
             alignment=dict(accepted_tracks_per_batch=8, min_layers=6)))
         path.write_text(json.dumps(manifest))
-        self.rows([1]*5, number=124)
+        self.rows([4]*5, number=124)
         with patch.object(runner.set_replay, "replay", self.replay), \
              patch.object(runner.set_fit, "fit_set", return_value=self.fit()):
-            result = runner.Coordinator(self.source, self.output, seconds=.0006, jobs=1).process()
+            result = runner.Coordinator(self.source, self.output, jobs=1).process()
         self.assertEqual(result["track_limit"], 8)
         self.assertEqual([(r["first_tf"], r["last_tf"]) for r in result["sets"]], [(0,1),(2,3),(4,4)])
         self.assertEqual(len(self.calls), 5)
@@ -177,10 +148,6 @@ class SetTests(unittest.TestCase):
                              (124, 9., 2., .5))
         override = runner.Coordinator(self.source, self.base/"other", tracks=4, seed_mm=3., search_cut=20.)
         self.assertEqual([override.settings[k] for k in ("tracks", "seed_mm", "search_cut")], [4, 3., 20.])
-        self.assertEqual(set_windows(.0000015, 750000), 2)
-        for seconds, width in ((.00005, 30000000), (1, 0), (1, 2**33), (0, 1), (float("nan"), 1)):
-            with self.assertRaises(ValueError):
-                set_windows(seconds, width)
 
     def test_subset_uses_only_readout_layers_without_renumbering(self):
         path = self.source/"manifest.json"

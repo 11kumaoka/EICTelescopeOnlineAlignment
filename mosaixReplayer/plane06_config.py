@@ -10,16 +10,9 @@ from .mxtf import check_width
 
 
 def prepare(directory, number, reference, *, track_plane06=None, require_endpoints=False,
-            fit_only=False, tracks_per_batch=None, online=False):
+            tracks_per_batch=None):
     if type(number) is not int or not 1 <= number < 2**31:
         raise ValueError('Invalid Run Number')
-    if online:
-        if fit_only or track_plane06 is False:
-            raise ValueError('Measured feedback requires six tracking layers and disables post-run fitting')
-        if tracks_per_batch is None:
-            tracks_per_batch = 50
-        if track_plane06 is None:
-            require_endpoints = True
     if require_endpoints and track_plane06 is not None:
         raise ValueError('Endpoint selection requires five of six tracking layers')
     if tracks_per_batch is not None and (type(tracks_per_batch) is not int
@@ -80,10 +73,6 @@ def prepare(directory, number, reference, *, track_plane06=None, require_endpoin
             config['alignment']['require_endpoints'] = True
     elif not track_plane06:
         config['tracking']['layers'] = [i for i, plane in enumerate(order) if plane != 6]
-    if online:
-        config['alignment'].update(online=True, mode='xyzrxyz', fixed_layers=[])
-    if fit_only:
-        config['alignment']['fit_only'] = True
     if tracks_per_batch is not None:
         config['alignment']['accepted_tracks_per_batch'] = tracks_per_batch
     config['geometry']['config'] = str(geometry)
@@ -105,15 +94,11 @@ if __name__ == '__main__':
                        help='Exclude Plane 06 from tracking and alignment')
     modes.add_argument('--require-endpoints', action='store_true',
                        help='Require five or six measurements including L0 and L5')
-    parser.add_argument('--online', action='store_true',
-                        help='Measured quality-gated XYZ/RxRyRz on all layers, 50 accepted tracks by default')
-    parser.add_argument('--fit-only', action='store_true',
-                        help='Fit verified complete batches after the run without changing geometry')
     parser.add_argument('--tracks-per-batch', type=int, help='Accepted alignment tracks per batch')
     args = parser.parse_args()
     try:
         prepare(args.directory.resolve(), args.run_number, args.reference_plane,
                 track_plane06=args.track_plane06, require_endpoints=args.require_endpoints,
-                fit_only=args.fit_only, tracks_per_batch=args.tracks_per_batch, online=args.online)
+                tracks_per_batch=args.tracks_per_batch)
     except (ValueError, OSError, KeyError, TypeError) as error:
         parser.error(str(error))

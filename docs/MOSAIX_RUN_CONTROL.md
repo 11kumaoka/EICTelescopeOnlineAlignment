@@ -2,8 +2,9 @@
 
 対象は MXTF ACK v3 入力の EICrecon の Configure、Start、状態参照、外部 EOS または Operator Stop による終了と出力検証。既存 SVT の
 [Run Control](RUN_CONTROL.md) と API、設定、保存領域を分離する。
-[Web GUI の起動と運転手順](#web-gui) からも同じ CLI の Run を操作できる。
-[実測オンライン補正](MOSAIX_MEASURED_ONLINE.md) を選ぶと Run 中に Pede と独立標本による検証を行う。Fit only を有効にした Run では出力検証後に Pede も一度起動する。
+[Web GUI](#web-gui) では Geometry を固定して再構成し、Mille データを保存する。
+この単独の受信画面は Coordinator を起動しないため、再処理用の MXTF は保存しない。
+Track Set ごとの反復 Alignment には [run.sh の手順](MOSAIX_RUN.md) を使う。
 Sender、Builder、NestDAQ、Monitoring Dashboard は独立して運用する。
 
 ## 操作
@@ -37,18 +38,18 @@ BlockingIOError、書き込み失敗は OSError として扱う。競合後は�
 | 自動生成 run_id | telescope_zmq_source:run_id。受信記録、Snapshot、ディレクトリ名に共通 |
 | geometry.config / pose | geometry.mosaix の JSON と姿勢名。ACTS メタデータ付き XML を生成し dd4hep:xml_files に固定。任意の外部 XML は受け付けない |
 | endpoint | mosaix-mxtf-ack: に続く TCP bind アドレス。IPv4 または * と 1〜65535。ポート競合は実際の bind 時に検出 |
-| active_layers | MXTF activeLayerMask の期待値をビット和で保存。0〜5 の異なる 3〜6 層。受信側に上書き用の JANA 設定はない。受信後に Monitoring ROOT で照合 |
+| active_layers | MXTF activeLayerMask の期待値をビット和で保存。Geometry 内の異なる 4〜7 層。Web GUI の対象は 6 層 Geometry。受信後に Monitoring ROOT で照合 |
 | workers | nthreads。運用範囲 1〜256 |
 | clustering | MosaixSplitting:MosaixHitReconstruction:enableClustering |
 | max_raw_hits_per_tf | MosaixTimeframeSelection:max_raw_hits_per_tf。0〜2147483647 の整数。省略時と 0 は無効 |
 | pixel_mask_file | マスクする論理 Pixel の JSON ファイル。省略時は無効 |
 | unfolder | mosaix_split_timeframes=1。MosaixTimeframeSplitter:min_track_hits は 3〜有効層数、search_window_range は非負 |
 | tracking | mosaix_seed_tracks=1、MosaixTracking:MosaixCKF:Chi2CutOff に正の chi2_cut_off |
-| alignment | MosaixSplitting:eventAlignment=1、MosaixMille:versioned=1、acceptedTracksPerBatch と diagnostics。6 層追跡時の選別、fit_only、online、mode、fixed_layers に対応 |
+| alignment | MosaixSplitting:eventAlignment=1、MosaixMille:versioned=1。Mille 保存用の選別条件、acceptedTracksPerBatch と diagnostics |
 | monitoring | MosaixMonitoring:trackEnabled=1、referenceLayer は有効層、snapshotEnabled は snapshots |
 | output_directory | 共通の保存ルート。直下に Run ID ごとの新規ディレクトリを作成。既存 Run 内への入れ子は禁止 |
 
-### Alignment の選別と Fit only
+### Mille 保存用の Track 選別
 
 6 層で Tracking した結果から、外れ値がなく各層に重複測定のない Track を選ぶ。
 Unfolder や CKF の条件はこの設定では変わらない。既定のバッチは採用 Track 1,000 本。
@@ -60,8 +61,7 @@ Unfolder や CKF の条件はこの設定では変わらない。既定のバッ
     "accepted_tracks_per_batch": 100,
     "diagnostics": false,
     "min_layers": 5,
-    "require_endpoints": true,
-    "fit_only": true
+    "require_endpoints": true
   }
 }
 ```
@@ -73,22 +73,12 @@ Unfolder や CKF の条件はこの設定では変わらない。既定のバッ
 | C 任意の 5 層以上 | 5 | false または省略 | L0〜L5 のうち 1 層まで |
 
 B で必要な層数を満たしても L0 または L5 を欠く場合は `missingEndpoint` に記録する。
-この Fit only の例は L0・L5 を固定し L1〜L4 の Y/Z を推定する。独立検証用には全 6 層の別データを使う。
 同じ Run 番号を再処理するときは別の出力ルートか `--reprocess-of` を使う。
 
-`fit_only` は省略時 false。true では Supervisor が出力検証の合格後に
-`calibration.alignment.versioned_pede --mosaix --once` を実行し、完全バッチごとに
-`jobs/v0-batch-N/result.json` を作る。既存の jobs は上書きしない。外部 Worker との併用は避ける。
-Pede は位置補正量と統計誤差を計算する。Geometry は v0 に固定し、補正は適用しない。
-
-- `state.json` の `alignment_fit.status` に running、no_complete_batches、fitted、
-  fitted_with_warnings または failed を記録する。失敗時は error とバッチのログを確認する。
-- completed と `verification.json` の passed は再構成出力の検証結果を表す。
-  フィット失敗時は別に failed を記録し、フォアグラウンドの start は非ゼロで終了する。
-  verify は Pede を再実行しない。
-- Monitoring 起動時に `--alignment-run "$run"` で同じ Run を指定する。
-  上段左はフィット済み Track の ACTS χ² の平均を Geometry ごとに、右は合計をバッチごとに表示する。
-  下段の全再構成 Track の χ²/NDF とは対象と量が異なる。v0 のみなら、2 バッチ成功時も左は 1 点、右は 2 点になる。
+低レベル CLI には過去の比較試験用に、[取得中の Geometry 更新](MOSAIX_MEASURED_ONLINE.md)
+と Run 終了後の候補計算（Fit only）が残っている。Web ではこれらの設定の作成と開始を受け付けない。
+既存 Run の結果は履歴で確認できる。Fit only の場合、再構成の検証結果は `verification.json`、
+Pede の実行結果は `state.json` 内の `alignment_fit.status` を参照する。
 
 ### Hot Channel Mask
 
@@ -119,7 +109,7 @@ Before、Masked、After で示す。After はクラスタ化前の残存 Hit 数
 
 ### Event Identification
 
-Run Control の Reconstruction で Time cluster（既定）または Track candidate を選ぶ。
+Web Run Control は時間クラスタリングを使う。Tracking recovery はチェックで切り替える。
 JSON の `unfolder` 内の設定は `MosaixTimeframeSplitter:` の同名パラメータに渡す。
 
 ```json
@@ -140,9 +130,9 @@ JSON の `unfolder` 内の設定は `MosaixTimeframeSplitter:` の同名パラ�
 前後 55 µs には `search_time_ns` を 55000 にする。5 層以上は時間一致のみで採用する。
 4 層では両端の層を結ぶ X–Z 直線からの Z 残差が中間の各層で 1 mm 以内なら救済する。
 時間領域内の全 Hit を 1 つの Child にまとめてから Seed を探索するため、
-Track が 0 本または複数本の Child もある。3 層構成では既定の条件を満たさない。
-従来の Track Candidate 単位で比較するには `event_identification` を `"track"` にする。
-`search_window_range` は従来方式だけで使い、`min_track_hits` は両方式の Seed 探索に使う。
+Track が 0 本または複数本の Child もある。
+Web の Seed · Min layers が内部設定の `min_track_hits` に対応する。
+`search_window_range` は旧方式の比較試験用で、時間クラスタリングでは使わない。
 
 ### TF ごとの Raw Hit 上限
 
@@ -165,7 +155,7 @@ PODIO の出力スキーマは変わらない。
 空 TF など、選別を通過しても Physics Event を生成しない TF があるため、
 `zero_child_tfs` には採用 TF と除外 TF の両方が含まれ得る。
 
-online を設定しない場合、静的 Geometry 検証と同様に Alignment Context を初期化するため、
+固定 Geometry の例では、Alignment Context を初期化するため、
 telescope_zmq_source の alignment_volume に L4 の先頭センサーを指定し、
 alignment_global_y_mm=0、alignment_first_sequence は uint64 最大値とする。
 JSON 経由の桁落ちを避けるため境界値は十進文字列。運転中の補正切替や
@@ -267,7 +257,7 @@ termination.json は終了コードと終了理由、verification.json は読み
 トラック数、Mille の採用数・完全バッチ数・残数を記録する。外部 EOS は既存の
 Receiver が発行した eos.json を照合する。Receiver の ACK 送信と TF 完了の対応は
 以下の監査で確認する。未完成 Mille バッチは採用済みの
-残りとして保存し、完全バッチとは区別する。Fit only を指定した場合だけ、検証後に完全バッチをフィットする。
+残りとして保存し、完全バッチとは区別する。
 
 ## 外部 Sender を使う結合試験
 
@@ -407,8 +397,7 @@ accepted_tf_complete=true とする。ACK は引き続き Receiver 側の記録�
 実行中の Tracking、Alignment 選別、Mille 書き込みは中断しない。完成バッチと残件を
 既存の versioned Mille が確定し、未完成分は incomplete、pede_eligible=false のまま
 保存する。Mille の v0.stats.json の eos は既存 Processor の Finish を示す。
-通信上の EOS の根拠は Receiver の eos.json。Fit only の実行は終了境界の確定と出力検証の後。
-実測 Run で online を選んだ場合は mailbox を開き、Stop 以後は新しい補正を受け付けない。
+通信上の EOS の根拠は Receiver の eos.json。
 
 ### Stop 結合試験
 
@@ -464,7 +453,7 @@ Step 2a は eos.json を境界に使う。識別子監査導入前の Run は完
 ### 照合内容と限界
 
 * manifest と凍結ファイルの SHA-256、設定から再生成した JANA パラメータと Geometry XML、
-  Run Number、ready、受付終了、Drain、終了理由の整合を確認する。固定 Geometry は v0。online では各版の適用境界、判定記録、復元履歴も照合する。
+  Run Number、ready、受付終了、Drain、終了理由の整合を確認する。固定 Geometry は v0。旧方式の検証 Run では各版の適用境界、判定記録、復元履歴も照合する。
 * SQLite の一時索引に子と Tracking ログの位置を記録し、Worker の出力順に依存せず照合する。
   TF 内の子 ID と Run 内の physicsEventNumber の両方で欠損と重複を検出する。
   標準 PODIO の EventHeader、メタデータ、Hit、Seed、Trajectory、Resolved Track の値と参照を突合する。
@@ -531,7 +520,7 @@ CLI との併用は上記の inside 配列で同じ cid を指定する。別の
 ### シフターの操作
 
 1. New Run で Run Number、Geometry と Pose、Endpoint、Active Layers、Workers、
-   Clustering、Unfolder、Tracking、Alignment、Monitoring、Output Directory を選ぶ。
+   Clustering、Unfolder、Tracking、Mille 保存条件、Monitoring、Output Directory を選ぶ。
    6 層 Geometry で 5 層を読むときは非読出し層だけを外し、Reference Layer と最小ヒット数を確認する。
    Active Layers は入力の期待マスクであり、Sender の設定は変更しない。
 2. Configure で設定を確定する。履歴から同じ Run を選択できる。
@@ -566,6 +555,7 @@ draining は boundary.json または draining / finalizing / drain_timeout に�
 
 ```bash
 bash environment/run.sh python3 -B -m unittest -v validation.test_mosaix_web
+node validation/check_mosaix_web_config.cjs
 # 上記 Docker で Web Server のみ停止し、同じ公開ポートを試験側に渡す
 node validation/check_mosaix_web.cjs "$cid" 8091 result/web-check-new result/step2c/stop
 ```

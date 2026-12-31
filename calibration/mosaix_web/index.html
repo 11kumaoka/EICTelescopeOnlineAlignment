@@ -60,24 +60,20 @@
       <label class="switch"><input name="clustering" type="checkbox">Clustering</label>
       <label>Max raw hits / TF（0 で無効）<input name="max_raw_hits_per_tf" type="number" min="0" max="2147483647" required></label>
       <label class="wide">Pixel mask<select name="pixel_mask_file"><option value="">無効</option></select></label>
-      <label>Event identification<select name="event_identification"><option value="time">Time cluster</option><option value="track">Track candidate</option></select></label>
-      <label>Time search ± (ns)<input name="search_time_ns" type="number" min="0" step="any" required></label>
+      <label>Time cluster · Search ± (ns)<input name="search_time_ns" type="number" min="0" step="any" required></label>
       <label>Coincident layers<input name="min_coincident_layers" type="number" min="3" max="6" required></label>
       <label>Recovery layers<input name="recovery_min_layers" type="number" min="3" max="6" required></label>
       <label>Recovery Z residual (mm)<input name="recovery_max_residual_z_mm" type="number" min="0" step="any" required></label>
-      <label>Seed · Min hits<input name="hits" type="number" min="3" max="6" required></label>
-      <label>Track mode · Search window<input name="window" type="number" min="0" required></label>
+      <label>Seed · Min layers<input name="hits" type="number" min="3" max="6" required></label>
+      <label class="switch"><input name="recovery" type="checkbox">Tracking recovery</label>
       <label>Tracking · χ² cut<input name="cut" type="number" min="0" step="any" required></label>
-      <label>Alignment · Batch size<input name="batch" type="number" min="1" required></label>
+      <label>Mille · Batch size<input name="batch" type="number" min="1" required></label>
       <label class="switch"><input name="diagnostics" type="checkbox">Mille diagnostics</label>
       <label>Monitoring · Ref. layer<select name="reference"></select></label>
       <label class="switch"><input name="snapshots" type="checkbox">Snapshots</label>
       <label class="switch wide"><input name="builder_acquisition" type="checkbox">Builder の取得時刻を使用（同じ Run の builder/acquisition.jsonl が必要）</label>
-      <label class="switch wide"><input name="online" type="checkbox">Online alignment · 独立検証後に次のTFから適用（6層）</label>
-      <label>補正軸<select name="alignment_mode" disabled><option value="xyzrxyz">X Y Z Rx Ry Rz</option><option value="yzrx">Y Z Rx</option><option value="yz">Y Z</option></select></label>
-      <label>固定層<select name="fixed_layers" disabled><option value="">なし（全層に制約）</option></select></label>
-      <label class="switch wide"><input name="fit_only" type="checkbox">Fit only（Run終了・検証成功後にPedeで完全バッチの補正量を計算。Geometry v0固定）</label>
     </div>
+    <p>この画面では Geometry を固定して再構成し、Mille データを保存します。Track Set ごとの反復 Alignment は run.sh で開始します。</p>
   </section>
   <p>Configure で設定を確定します。EICrecon の起動は次の画面で行います。</p>
 </form>

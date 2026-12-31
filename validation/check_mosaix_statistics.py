@@ -8,6 +8,8 @@ import statistics
 import subprocess
 import time
 
+from validation.mosaix_stream import wire_lines
+
 
 def rows(path):
     with path.open() as stream:
@@ -50,9 +52,11 @@ def check(root):
     data = samples(root/'snapshots')
     r = data[-1]
     measured = (root/'frames.jsonl').exists()
-    wire = root/'frames.jsonl' if measured else root/'builder/wire.jsonl'
-    if wire.exists():
-        expected = windows(rows(wire))
+    captured = (root/'received').exists() or (root/'builder/wire.jsonl').is_file()
+    if measured:
+        expected = windows(rows(root/'frames.jsonl'))
+    elif captured:
+        expected = windows(map(json.loads, wire_lines(root)))
     else:
         # Rollback probes use the original ETFB input without an MXTF wire file.
         assert json.loads((root/'proof.json').read_text())['state'] == 'rolled_back'
@@ -73,9 +77,9 @@ def check(root):
         expected.update(candidates=len(children), tracks=sum(len(e['resolvedTracks']) for e in fits),
                         alignment=sum(records.values()), remaining=1000-records[version] % 1000,
                         version=version, updates=len(versions)-1-rollback, rollbacks=rollback)
-        if wire.exists():
+        if captured:
             failed = {e['tfID'] for e in fits if not e['resolvedTracks']}
-            assert failed and failed <= {f['timeframe_id'] for f in rows(wire) if f['hits']}
+            assert failed and failed <= {f['timeframe_id'] for f in map(json.loads, wire_lines(root)) if f['hits']}
         assert r['remaining'] == json.loads((root/f'mille/v{version}.stats.json').read_text())['remaining_tracks']
         assert r['alignment'] == sum(len(e['tracks']) for e in rows(root/'mille/events.jsonl'))
     assert expected.items() <= r.items(), (expected, r)

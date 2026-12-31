@@ -3,7 +3,7 @@ from pathlib import Path
 import math
 from calibration.alignment.set_outputs import command as set_command, verify, archive, compact
 
-from calibration.alignment.set_intervals import intervals, read, set_windows
+from calibration.alignment.set_intervals import intervals, read
 from calibration.alignment.set_runner import MIN_SEARCH_CUT
 from research_common import digest
 
@@ -16,12 +16,10 @@ def configure(args):
         raise ValueError("Set replay uses direct nominal geometry without a coarse fit or legacy feedback")
     if args.first_set and not args.from_run:
         raise ValueError("--first-set requires --from-run")
-    if args.set_seconds is not None:
-        set_windows(args.set_seconds)
     if not (1 <= args.jobs <= 32 and 1 <= args.iterations <= 1000 and args.tracks > 0
             and MIN_SEARCH_CUT <= args.search_cut < math.inf):
         raise ValueError("Invalid set limits or CKF search cut")
-    cfg = dict(tracks=args.tracks, seconds=args.set_seconds, iterations=args.iterations,
+    cfg = dict(tracks=args.tracks, iterations=args.iterations,
                jobs=args.jobs, debug=args.debug, search_cut=args.search_cut)
     if getattr(args, 'compare_tracking', False):
         cfg['compare_tracking'] = True
@@ -50,7 +48,7 @@ def configure(args):
             cfg["partial_source"] = True
         cfg.update(archive=str(source), first_set=args.first_set)
         total = 0
-        for row in intervals(source, args.tracks, args.set_seconds):
+        for row in intervals(source, args.tracks):
             total += row["selected"]
             print("Set", row["set_id"], "TF", row["first_tf"], "to", row["last_tf"],
                   "accepted", row["selected"], row["close_reason"], flush=True)

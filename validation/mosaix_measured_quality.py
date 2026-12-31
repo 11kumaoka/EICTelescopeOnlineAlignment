@@ -10,6 +10,7 @@ import numpy as np
 from calibration.alignment.mosaix_approval import read
 from mosaixReplayer.hit_time import CalibrationConfig, estimate as synchronize
 from research_common import write_json
+from validation.mosaix_stream import wire_lines
 
 PAIRS = list(combinations(range(6),2))
 # Use unused key slots for occasional 13-window intervals.
@@ -76,15 +77,14 @@ def occupancy(root,out):
 
 
 def compare_wire(out):
-    original = Path('result/sync/real/periodic/builder/wire.jsonl')
+    original = Path('result/sync/real/periodic')
     raw = Counter()
     for i in range(6):
         with np.load(out/f'l{i}.npz') as data:
             key = data['periodic']
             raw.update((int(k)//STRIDE,i,*address(p),int(k)%STRIDE)
                        for k,p in zip(key[key<1000*STRIDE],data['px'][key<1000*STRIDE]))
-    with original.open() as src:
-        expected = Counter((r['timeframe_id'],*h) for r in map(json.loads,src) for h in r['hits'])
+    expected = Counter((r['timeframe_id'],*h) for r in map(json.loads, wire_lines(original)) for h in r['hits'])
     return dict(expected=sum(expected.values()),extra=sum((raw-expected).values()),
                 missing=sum((expected-raw).values()))
 

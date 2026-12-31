@@ -59,7 +59,7 @@ function render(d) {
   text("badge",d.display);
   $("badge").dataset.status = d.display;
   const phases = {
-    configured:"設定確定済み。Start で EICrecon を起動します。",
+    configured:allowed.start ? "設定確定済み。Start で EICrecon を起動します。" : "この設定の起動には作成元の CLI を使用してください。",
     starting:"起動中です。Receiver の準備完了を待っています。",
     running:s.identity_verified ? "Receiver 準備完了 · TF 受付中" : "実行プロセスを確認できません。このコンテナから Stop はできません。",
     stopping:"Stop 要求受付済み · 新規 TF の受付終了を待っています。停止は未完了です。",
@@ -182,17 +182,15 @@ function config() {
     endpoint:val("endpoint"),active_layers:layers,workers:num("workers"),clustering:flag("clustering"),
     max_raw_hits_per_tf:num("max_raw_hits_per_tf"),
     ...(val("pixel_mask_file") ? {pixel_mask_file:val("pixel_mask_file")} : {}),
-    unfolder:{min_track_hits:num("hits"),search_window_range:num("window"),
-      event_identification:val("event_identification"),search_time_ns:num("search_time_ns"),
+    unfolder:{min_track_hits:num("hits"),search_window_range:options.defaults.unfolder.search_window_range,
+      event_identification:"time",search_time_ns:num("search_time_ns"),
       min_coincident_layers:num("min_coincident_layers"),recovery_min_layers:num("recovery_min_layers"),
       recovery_max_residual_z_mm:num("recovery_max_residual_z_mm")},
-    tracking:{chi2_cut_off:num("cut"),...(mode === "exclude" ? {layers:layers.filter(i=>order[i]!==6)} : {})},
+    tracking:{chi2_cut_off:num("cut"),recovery:flag("recovery") ? "1" : "0",
+      ...(mode === "exclude" ? {layers:layers.filter(i=>order[i]!==6)} : {})},
     alignment:{accepted_tracks_per_batch:num("batch"),diagnostics:flag("diagnostics"),
       ...(mode === "any5" || mode === "endpoints" ? {min_layers:5} : {}),
-      ...(mode === "endpoints" ? {require_endpoints:true} : {}),
-      ...(flag("online") ? {online:true,mode:val("alignment_mode"),
-          fixed_layers:val("fixed_layers") ? val("fixed_layers").split(",").map(Number) : []} :
-          flag("fit_only") ? {fit_only:true} : {})},
+      ...(mode === "endpoints" ? {require_endpoints:true} : {})},
     monitoring:{reference_layer:num("reference"),snapshots:flag("snapshots"),
       ...(flag("builder_acquisition") ? {builder_acquisition:true} : {})},output_directory:val("output")};
 }
@@ -229,34 +227,15 @@ async function init() {
   options.geometries.forEach(g=>fields.geometry.add(new Option(g,g)));
   const defaults = {run_number:c.run_number,endpoint:c.endpoint,pose:c.geometry.pose,workers:c.workers,
     max_raw_hits_per_tf:c.max_raw_hits_per_tf ?? 0,
-    event_identification:c.unfolder.event_identification ?? "time",search_time_ns:c.unfolder.search_time_ns ?? 50000,
+    search_time_ns:c.unfolder.search_time_ns ?? 50000,
     min_coincident_layers:c.unfolder.min_coincident_layers ?? 5,recovery_min_layers:c.unfolder.recovery_min_layers ?? 4,
     recovery_max_residual_z_mm:c.unfolder.recovery_max_residual_z_mm ?? 1,
-    hits:c.unfolder.min_track_hits,window:c.unfolder.search_window_range,cut:c.tracking.chi2_cut_off,
+    hits:c.unfolder.min_track_hits,cut:c.tracking.chi2_cut_off,
     batch:c.alignment.accepted_tracks_per_batch};
   for (const [key,value] of Object.entries(defaults)) fields[key].value = value;
   fields.clustering.checked = c.clustering;
   fields.diagnostics.checked = c.alignment.diagnostics;
-  fields.fit_only.checked = c.alignment.fit_only ?? false;
-  for (let a=0;a<6;a++) for (let b=a+1;b<6;b++)
-    fields.fixed_layers.add(new Option("L"+a+" / L"+b,[a,b].join(",")));
-  fields.online.onchange = () => {
-    const online = fields.online.checked;
-    fields.fit_only.disabled = online;
-    fields.alignment_mode.disabled = fields.fixed_layers.disabled = !online;
-    if (online) {
-      fields.fit_only.checked = false;
-      fields.batch.value = 50;
-      if (planeOrder()) fields.plane06Mode.value = "endpoints";
-      detector();
-    }
-  };
-  fields.fixed_layers.onchange = () => {
-    if (plane06Mode()==="endpoints" && fields.fixed_layers.value && fields.fixed_layers.value!=="0,5") {
-      fields.plane06Mode.value = "any5";
-      detector();
-    }
-  };
+  fields.recovery.checked = c.tracking.recovery === "1";
   fields.snapshots.checked = c.monitoring.snapshots;
   fields.builder_acquisition.checked = c.monitoring.builder_acquisition ?? false;
   for (let i=0;i<6;i++) {

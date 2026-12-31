@@ -12,7 +12,7 @@
 | `bash validation/start_run93_recovery.sh --compare-tracking` | 通常処理の完了後、同じ各Setの最終Geometryで新旧のTrackingを実測と混合データについて比較する |
 | `bash validation/start_run93_recovery.sh --tracks 150` | 採用150本ごとに独立にフィットする。以降の起動には引き継がない |
 | `bash validation/start_run93_recovery.sh --direct --tracks 100` | 比較用の旧方式。同じSetの再処理は行わない |
-| `bash validation/start_run93_recovery.sh --tracks 100 --set-seconds 5` | 100本または取得時間5秒の早い方で区切る。秒数は任意指定 |
+| `bash validation/start_run93_recovery.sh --debug` | 受信したMXTFと中間ファイルを保持し、後から `--from-run` で再利用する |
 | `bash validation/start_run93_recovery.sh --compare` | surveyを除く下表の8通りを順にv0固定で再生する。各回のモニターをHTMLに保存する。8回分の時間とディスクを必要とする |
 
 標準の対話実行ではビルド、CTest、実Pede試験、実測画素による単独試験を先に行う。TF 56138 では内部のL2を除いた5点で作った10行を検査する。TF 8813 では逆方向の動作、TF 45148 では微分検査の記録を調べる。これらはバックグラウンドを除き時刻をそろえた試験で、本番のイベント数に加算しない。再生が始まるとブラウザが開く。出力は `result/run000093/<profile>-*/` に残る。標準実行では完了後に保存版のモニターを開いて配信を終了する。
@@ -20,7 +20,7 @@
 ## 標準のTrack Set処理
 
 1. 取得中は最初のGeometryで区間を決める。Xは250、300、350、375、400、450 mm。Y、Z、回転補正はゼロ。センサーの向き、タイル配置、マスクは維持する。事前のCoarse Alignmentは実行しない。
-2. 採用数が目標に達した親TFの末尾で閉じる。同じTFを分割しないため、100本を超えることがある。任意の `--set-seconds S` は50 µs単位で、子イベントがゼロのTFも含め、区間の先頭TFからの取得時間で区切る。上限に達したTFは次のSetに入れる。時間で閉じた短いSetにも同じ判定を行う。入力終了時の端数は INCOMPLETE として初期Geometryで再構成する。
+2. 採用数が目標に達した親TFの末尾で閉じる。同じTFを分割しないため、100本を超えることがある。時間上限は設けない。入力終了時の端数は INCOMPLETE として、そのSetの開始時のGeometryで再構成する。
 3. Set処理の開始時点で、取得順が前の安定版のうち最新のものを初期値にする。処理中のSetの初期値は変更しない。AとBのデータを混ぜず、遅れて完了したAで新しい安定版を上書きしない。並列数は `--jobs 2`、反復上限は `--iterations 12` が既定。
 4. Set内の元のMXTFを毎回入力し、クラスタリング、時間選別、Seed探索、ACTS、Milleの方程式作成をやり直す。前回の飛跡がなかったTFも対象。採用本数が変わっても区間は動かさない。端のL0とL5を含む5層以上を要求し、内部のOutlierは1点まで許容する。外れた測定は方程式に入れない。
 5. 全6層を動かし、全体の並進など座標系の自由度は制約する。異なる親TFが15件以上あれば、まずX、Y、Z、Rxをフィットする。各層の推定補正量の絶対値に推定誤差の1.96倍を加え、Xで100 µm、YとZで各5 µm、回転で各3 mrad以内なら位置合わせの収束とする。4軸が収束し検証を通過した時点で、Ry、Rzを含む6軸も試す。6軸の解が求まらない場合や、誤差の1.96倍だけで許容幅を超える場合は、Ry、Rzを開始値のまま保留する。6軸で実際に更新した後は4軸に戻して承認しない。
@@ -62,7 +62,9 @@ Run 93の標準処理では、Seedの2点目に別の候補を選ぶ追加探索
 - Track Set実行時はモニターのTracksタブだけに、同じRunの STABLE が確定したSetだけを合算した残差を表示する。保存版モニターも同じ集計を使う。Tracksタブのない単独レポート `alignment.html` には従来どおり残差も含める。各Setの最終再Trackingで再構成した全Resolved Trackを対象に、フィットに使用した測定と平滑化した飛跡の差を、そのSetのGeometryでGlobal YとGlobal Zへ変換する。Outlier点は含めない。各層で±100 µmの表示範囲外も平均と標準偏差に含める。STABLE が0件、または旧Runで最終ヒストグラムがない場合はその旨を表示する。取得時や反復途中の残差を補って表示する処理はない。
 - 出力先は `result/run000093/sets-*/`。通常は `set_alignment/set-000000/` などに最終版の `reconstructed.root` と `calibration.json` の組を残す。Setごとの結果は別ファイルで保持する。小さな反復履歴、初期値、マスク、検証結果、`alignment.html`、`monitor.html` も残す。
 - ROOTの `MosaixPhysicsEvent` にある `sourceRunID`、`originalTFID`、`eventID` で元データと対応付ける。`trackSetID`、`initialCalibrationID`、`appliedCalibrationID`、`geometryHash`、`alignmentIteration`、`alignmentStatus` が較正履歴。alignmentIteration は保存したGeometryを評価した反復番号で、そのSetの開始時は0。未承認の候補を保存した場合は calibration.json の candidate_iteration にも記録する。再生内の `tfID` は0始まり、`alignmentVersion` は各スナップショット内で0になる。ファイル内の `MosaixTrackSet` にも較正情報を記録する。
-- 試行のROOTは作らない。初回取得の一時ファイルは全Setの検証とHTML保存が成功した後で自動削除する。既存のRunは削除しない。障害時は取得資料を保存する。`--debug` は新規の一時データも保持する。保存済みの入力を再利用するには `bash validation/start_run93_recovery.sh --from-run RUN_DIR --first-set` を使う。RUN_DIRには同じチェックアウト内のMXTF、親TF、Milleと時刻の記録があるRunを指定する。この場合、区間は保存済みの採用数から決め、再Trackingは概算座標から行う。保存版は `alignment.html` のみ作成する。
+- 取得用EICreconが受け付けたMXTFを `received/wire/` に1,024 TF単位で保存する。Coordinatorは先頭から連続して検証が済んだ区間のうち、書き込みが完了したファイルを順に削除する。処理途中で停止した場合、既に削除した区間の再取得には原データが必要になる。
+- `--debug` はMXTFと中間ファイルを保持する。`--compare-tracking` は比較が終わるまで全区間を保持する。通常は全Setの検証とHTML保存が成功した後で、残りの一時ファイルを削除する。
+- 保存済みの入力を再利用するには `bash validation/start_run93_recovery.sh --from-run RUN_DIR --first-set` を使う。RUN_DIRには同じチェックアウト内のMXTF、親TF、Milleと時刻の記録があるRunを指定する。旧Runの `builder/wire.jsonl` も読み取り専用で扱う。区間は保存済みの採用数から決め、再Trackingは概算座標から行う。保存版は `alignment.html` のみ作成する。
 
 ## 旧方式の比較資料
 
@@ -74,10 +76,8 @@ SeedはACTSのCKFに渡す飛跡の初期値。ePIC中央検出器用の[TrackSe
 
 - `--direct` と `survey` は半径3 mm、そのほかは1 mmで先に探索し、5 mmで得た未登録の組を追加する。第2点の許容距離は 0.10 |ΔX| + 探索半径。第3点以降は予測点と候補点のY–Z面内の距離で判定する。両方向で共通の点の直線残差RMSにも同じ上限を使う。時間選別、4層救済用のZ条件、CKFのχ²上限15は別に管理する。
 - 5 mmはSeedを探す半径。5 mmずれたヒットをすべてCKFが使う保証や、Geometryを一度に5 mm動かせるという意味はない。各イベントで両方の探索を行い、バージョン番号に応じて自動で半径を狭める処理は行わない。
-- `--tracks N` は正の整数で、Alignmentに採用しMilleに記録した本数を数える。実行ごとに指定でき、省略時は100本。Run Controlの設定では `alignment.accepted_tracks_per_batch` に対応する。時間上限を省略すると低レート時にも同じGeometryで本数が揃うまで待つ。終端やGeometry変更で残った端数は未完了として保存し、次のSetに持ち越さない。
-- `--set-seconds S` は任意で、50 µsの正の整数倍を秒で指定する。Run Controlでは `alignment.max_set_seconds` を指定し、`workers=1`、`monitoring.builder_acquisition=true`、時間選別を使用する。Run 93用起動スクリプトは時間指定時に1ワーカーに切り替える。取得順で処理するため、再生速度が下がる可能性がある。
-- 各Setの最初の採用Trackが属する親TFの開始時刻を起点とし、上限以上の時刻の子イベントを処理する直前に締める。時刻はBuilderの `acquisition.jsonl` から読む。採用0本の子イベントでも判定する。子のないTFでは判定せず、入力が停止しても実時間では締めない。締めたSetだけでフィットし、境界に来たTrackは次のSetに入る。時間モードの `Closed by` は本数到達、時間到達、入力終了を区別する。
-- `--check` を併用すると設定だけを確認できる。実行後の `track-sets.json` で各Setの取得時間幅、隣のSetと重なる親TFの数、2組を合わせた時間幅を確認する。既存の検証済みRunでは `python3 -B -m validation.run93_set_timing RUN_DIR` でも表示できる。時間を制限しても、検出器の移動の自動検出や過去のTFの再処理は行わない。
+- `--tracks N` は正の整数で、Alignmentに採用しMilleに記録した本数を数える。実行ごとに指定でき、省略時は100本。Run Controlの設定では `alignment.accepted_tracks_per_batch` に対応する。低レート時にも同じGeometryで本数が揃うまで待つ。終端やGeometry変更で残った端数は未完了として保存し、次のSetに持ち越さない。
+- `--check` を併用すると設定だけを確認できる。実行後の `track-sets.json` で各Setの取得時間幅、隣のSetと重なる親TFの数、2組を合わせた時間幅を確認する。既存の検証済みRunでは `python3 -B -m validation.run93_set_timing RUN_DIR` でも表示できる。
 
 ## 旧方式での初期位置
 

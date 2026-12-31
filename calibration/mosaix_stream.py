@@ -130,14 +130,12 @@ def commands(folder, run, config, workflow, *, nominal=None, policy=None):
         "--mxtf-sender", "build/step1/streaming_zeromq/MosaixMxtfSender",
         "--mxtf-ready", str(run/"ready.json"), "--run-number", str(config["run_number"]),
         "--output-endpoint", config["endpoint"], "--idle-ms", "300000", "--timeout-ms", "5000"]
-    if "wire_segment_tfs" not in config:
-        builder.append("--profile-stream")  # legacy tools that consume the Builder journal
     if periodic:
         builder.append("--skip-reversed-stf" if workflow.get("skip_reversed_stf", True) else "--no-skip-reversed-stf")
     else:
         builder += ["--tf-width-us", str(workflow["tf_width_us"]),
                     "--reference-layer", str(config["monitoring"]["reference_layer"])]
-    if sets and not sets["debug"]:
+    if config["monitoring"].get("compact_diagnostics") or (sets and not sets["debug"]):
         builder.append("--compact-stream")
     replay = None
     if not workflow.get("live"):
@@ -192,8 +190,8 @@ def capture(folder, run, config, *, builder_args, replay_args, worker_args):
                     print("Ready for live MXCR input", read(run/"builder/ready.json"), flush=True)
             if worker_args:
                 start("set-worker", worker_args)
-            print(f"Run {number} · {size} accepted tracks per set · {len(config['active_layers'])} layers",
-                  "· independent set iterations" if worker_args else "· acquisition", flush=True)
+            print(f"Run {number} · {len(config['active_layers'])} layers",
+                  f"· {size} accepted tracks per set" if worker_args else "· acquisition", flush=True)
             tick = 0
             while any(p.poll() is None for _, p in processes):
                 healthy()

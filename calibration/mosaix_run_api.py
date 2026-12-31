@@ -25,6 +25,17 @@ def optional(path):
     return rc._read(path) if os.path.lexists(path) else {}
 
 
+def web_run(config):
+    """Only fixed-geometry acquisition is started here. CLI studies remain inspectable."""
+    alignment, unfolder, tracking = config["alignment"], config["unfolder"], config["tracking"]
+    return ("wire_segment_tfs" not in config  # The Web receiver has no Coordinator to free these files.
+            and all(isinstance(obj, dict) for obj in (alignment, unfolder, tracking))
+            and not alignment.get("online") and not alignment.get("fit_only")
+            and not {"mode", "fixed_layers", "max_set_seconds"}.intersection(alignment)
+            and unfolder.get("event_identification", "time") == "time"
+            and tracking.get("recovery", "0") in ("0", "1"))
+
+
 def presentation(state, run):
     """Keep CLI state intact. Only subdivide the active receiver phase."""
     if state["state"] != "running":
@@ -151,11 +162,13 @@ class Controller:
             raise ValueError("Online alignment owner mismatch")
         return dict(state=state, display=display, directory=str(run), progress=progress, online=online or None,
                     verification=report, rechecks=checks, rechecking=busy,
-                    actions=dict(start=display == "configured",
+                    actions=dict(start=display == "configured" and web_run(state["manifest"]["config"]),
                                  stop=display == "running" and state.get("identity_verified") is True,
                                  verify=final and not busy))
 
     def configure(self, root, body):
+        if not web_run(body):
+            raise ValueError("Web runs require fixed geometry, time clustering, recovery 0 or 1 and no MXTF journal")
         if "pixel_mask_file" in body and body["pixel_mask_file"] not in self.pixel_masks:
             raise ValueError("Choose a server-approved pixel mask")
         if (body["output_directory"] != str(root) or body["geometry"]["config"] not in self.geometries):
@@ -175,6 +188,8 @@ class Controller:
             return rc.stop(root, rid)
         rc._fields(body, "")
         if action == "start":
+            if not web_run(rc.status(root, rid)["manifest"]["config"]):
+                raise ValueError("Use the original CLI to start this run")
             # Run the CLI's existing start(detach=True) in a single-threaded interpreter.
             # Never fork the threaded HTTP server into a Python supervisor.
             child = subprocess.run([sys.executable, "-B", "-m", "calibration.mosaix_run_control",

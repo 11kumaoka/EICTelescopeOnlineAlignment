@@ -9,7 +9,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from mosaixReplayer.tests.test_mxcr_tf import HEADER, heartbeat, packet, trigger
-from validation.replay_mosaix_run93 import check_intervals
+from calibration.mosaix_stream import check_intervals
+from research_common import digest
+from validation.mosaix_stream import receiver_capture, wire_lines, wire_digest
+from validation.test_mosaix_wire_segments import SegmentedWire
 from visualization.mosaix.subtf_monitor import WindowMonitor
 
 
@@ -41,21 +44,60 @@ def receive_fixture(output, compact):
     sent = []
     def send(data):
         sent.append(data)
-        if compact and not data.startswith(b'EOS'):
-            # Verify that online set readers can see complete lines before publication.
-            if (output / 'wire.jsonl').read_bytes() != b''.join(sent):
-                raise AssertionError("Unflushed wire journal")
+        if not data.startswith(b'EOS'):
+            # The absolute window offset must remain available before publication.
+            row = json.loads((output / 'acquisition.jsonl').read_bytes().splitlines()[-1])
+            if row['timeframe_id'] != json.loads(data)['timeframe_id']:
+                raise AssertionError("Unflushed acquisition timing")
     process = Mock()
     process.stdin.write.side_effect = send
     process.wait.return_value = 0
-    with patch.object(builder.subprocess, 'Popen', return_value=process):
+    with patch.object(builder.subprocess, 'Popen', return_value=process) as launch:
         result = builder.receive(list(range(6)), [list(range(12))] * 6, output,
                                  sender='test', downstream='fixture', run=93, mxtf_ready=ready,
-                                 profile_stream=True, compact_stream=compact, skip_reversed_stf=True)
+                                 compact_stream=compact, skip_reversed_stf=True)
+        expected = ['test', 'fixture', '93'] + ([] if compact else [str(output / 'acks.txt')])
+        if launch.call_args.args[0] != expected:
+            raise AssertionError("Unexpected sender diagnostics")
     return result, sent
 
 
 class CompactStreamTest(unittest.TestCase):
+    def test_validation_reads_receiver_segments_without_reusing_old_builder_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            lines = [json.dumps(dict(timeframe_id=i, hits=[])) + '\n' for i in range(5)]
+            old = root/'builder/wire.jsonl'
+            old.parent.mkdir()
+            old.write_text(''.join(lines))
+            expected = digest(old)
+            self.assertEqual(wire_digest(root), expected)
+            options = receiver_capture(root, 'test')
+            self.assertTrue((root/'admission/test/admission.lock').is_file())
+            self.assertIn(f'-Ptelescope_zmq_source:replay_directory={root}/received', options)
+            (root/'eos.json').write_text(json.dumps(dict(data_messages_emitted=len(lines))))
+            (root/'received').mkdir()
+            with SegmentedWire(root/'received', 2) as captures:
+                for line in lines:
+                    captures.write(line)
+            old.write_text('stale\n')
+            self.assertEqual(list(wire_lines(root)), [line.encode() for line in lines])
+            self.assertEqual(wire_digest(root), expected)
+            extra = root/'received/wire/000000000003.jsonl'
+            extra.write_text(lines[0])
+            with self.assertRaisesRegex(ValueError, 'disagree with EOS'):
+                wire_digest(root)
+            extra.unlink()
+            seal = root/'received/wire/sealed.u64'
+            offsets = seal.read_bytes()
+            seal.write_bytes(offsets[:-8])
+            with self.assertRaisesRegex(ValueError, 'disagree with EOS'):
+                wire_digest(root)
+            seal.write_bytes(offsets)
+            (root/'received/wire/000000000002.jsonl').write_bytes(b'')
+            with self.assertRaisesRegex(ValueError, 'Incomplete'):
+                wire_digest(root)
+
     def test_compact_and_full_publish_identical_data_and_keep_exclusion_proof(self):
         with tempfile.TemporaryDirectory() as tmp:
             full, compact = Path(tmp) / 'full', Path(tmp) / 'compact'
@@ -66,7 +108,10 @@ class CompactStreamTest(unittest.TestCase):
             self.assertEqual(summary['counters'], reference['counters'])
             self.assertEqual(check_intervals(compact, 3, summary['frames'], summary['skipped_reversed_stf']), [2])
             self.assertTrue(summary['compact_stream'])
-            for name in ('wire.jsonl', 'acquisition.jsonl', 'subtf-windows.jsonl'):
+            for folder in (full, compact):
+                self.assertFalse((folder / 'wire.jsonl').exists())
+                self.assertFalse((folder / 'wire').exists())
+            for name in ('acquisition.jsonl', 'subtf-windows.jsonl'):
                 self.assertEqual((full / name).read_bytes(), (compact / name).read_bytes())
             self.assertTrue(WindowMonitor(compact / 'subtf-windows.jsonl').snapshot())
             for name in ('parents.jsonl', 'latencies.jsonl'):

@@ -8,6 +8,7 @@ from unittest.mock import patch
 from geometry.mosaix import Geometry, encode
 from research_common import digest, write_json
 from validation import run93_tracking as ab
+from validation.test_mosaix_wire_segments import SegmentedWire
 from visualization.mosaix import event_monitor as monitor
 
 
@@ -103,15 +104,33 @@ class TrackingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ab.mix(self.wire,path,42,5)
 
-    def test_paired_comparison(self):
+    def test_paired_comparison_from_archive(self):
         (self.run/'builder').mkdir()
-        source=self.run/'builder/wire.jsonl'
+        source = self.run/'builder/wire.jsonl'
         source.write_bytes(self.wire.read_bytes())
+        write_json(self.run/'manifest.json', dict(config={}))
+        self.check_paired(0)
+        self.assertEqual(source.read_bytes(), self.wire.read_bytes())
+
+    def test_paired_comparison_across_received_segments(self):
+        received = self.run/'received'
+        received.mkdir()
+        write_json(self.run/'manifest.json', dict(config=dict(wire_segment_tfs=8)))
+        prefix = [json.dumps(dict(timeframe_id=i, hits=[]))+'\n' for i in range(42)]
+        with SegmentedWire(received, 8) as writer:
+            for line in prefix + self.wire.read_text().splitlines(keepends=True):
+                writer.write(line)
+        before = {path:digest(path) for path in (received/'wire').iterdir()}
+        self.check_paired(sum(map(len, prefix)))
+        self.assertEqual(before, {path:digest(path) for path in (received/'wire').iterdir()})
+
+    def check_paired(self, start):
         mask=self.root/'pixel_mask.json'
         write_json(mask, [])
         data=dict(run_id='run93',run_number=93,geometry=self.model.config,set_id=0,first_tf=42,last_tf=54,
                   status='STABLE',calibration_id='cal-0',geometry_hash=ab.set_replay.geometry_hash(self.model.config),
-                  mask_sha256=digest(mask),byte_start=0,byte_end=source.stat().st_size,wire_sha256=digest(source))
+                  mask_sha256=digest(mask),byte_start=start,byte_end=start+self.wire.stat().st_size,
+                  wire_sha256=digest(self.wire))
         (self.root/'set-000000').mkdir()
         write_json(self.root/'set-000000/calibration.json',data)
         write_json(self.root/'progress.json',dict(run_id='run93',state='COMPLETED',sets=[dict(set_id=0)]))
@@ -139,4 +158,3 @@ class TrackingTest(unittest.TestCase):
         self.assertNotIn('stable_residual_rms_um',report['mixed']['updated'])
         self.assertAlmostEqual(report['measured']['updated']['stable_residual_rms_um'],(25/2)**.5)
         self.assertFalse(list(self.run.rglob('mixed.jsonl')))
-        self.assertEqual(source.read_bytes(),self.wire.read_bytes())
