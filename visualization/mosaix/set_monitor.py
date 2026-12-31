@@ -23,8 +23,8 @@ HERE = Path(__file__).resolve().parent
 SCHEMA = "mosaix-set-alignment-v1"
 
 
-def _fields(record, *, text=(), counts=(), metrics=(), arrays=()):
-    """Only allow public scalar fields and the six layer × six parameter matrices."""
+def _fields(record, *, layer_count=6, text=(), counts=(), metrics=(), arrays=()):
+    """Only allow public scalar fields and one row of six parameters per physical layer."""
     if not isinstance(record, dict):
         raise ValueError("Invalid set alignment record")
     result = {}
@@ -39,7 +39,7 @@ def _fields(record, *, text=(), counts=(), metrics=(), arrays=()):
         elif key in metrics:
             valid = type(value) in (int, float) and math.isfinite(value)
         else:
-            valid = (isinstance(value, list) and len(value) == 6
+            valid = (isinstance(value, list) and len(value) == layer_count
                      and all(isinstance(row, list) and len(row) == 6
                              and all(v is None or type(v) in (int, float) and math.isfinite(v)
                                      for v in row) for row in value))
@@ -49,9 +49,9 @@ def _fields(record, *, text=(), counts=(), metrics=(), arrays=()):
     return result
 
 
-def _step(record):
+def _step(record, layer_count=6):
     # ACTS metrics belong to the accepted tracks. The nested Pede metrics use a different NDF.
-    step = _fields(record, text=("status", "reason"),
+    step = _fields(record, layer_count=layer_count, text=("status", "reason"),
                    counts=("iteration", "stage", "tracks", "resolved", "acts_ndf_sum"),
                    metrics=("cut", "mean_chi2", "chi2_ndf"), arrays=("delta", "errors", "proposal"))
     # Older UPDATE records stored the actual motion and common damping only.
@@ -65,7 +65,7 @@ def _step(record):
                             for row, errors in zip(step["delta"], step["errors"])]
     values = record.get("layer_chi2")
     if values is not None:
-        if not (isinstance(values, list) and len(values) == 6 and all(
+        if not (isinstance(values, list) and len(values) == layer_count and all(
                 v is None or type(v) in (int, float) and math.isfinite(v) for v in values)):
             raise ValueError("Invalid layer chi-square")
         step["layer_chi2"] = values
@@ -145,7 +145,7 @@ class _SetCache:
         self.total = None
         self.revision = None
 
-    def summarize(self, items, compact):
+    def summarize(self, items, compact, layer_count=6):
         rows, stable, verified = {}, {}, []
         if any(not isinstance(item, dict) or type(item.get("set_id")) is not int for item in items):
             raise ValueError("Invalid track set")
@@ -156,7 +156,7 @@ class _SetCache:
             source = item.get("initial_id") or ""
             if not isinstance(source, str):
                 raise ValueError("Invalid initial calibration")
-            start = [[0.] * 6 for _ in range(6)] if source.startswith("v0-") else stable.get(source)
+            start = [[0.] * 6 for _ in range(layer_count)] if source.startswith("v0-") else stable.get(source)
             # The producer replaces progress.json atomically. Cache only the
             # last version of each row, including the actual parent pose. A
             # late or corrected parent must invalidate inherited proposals.
@@ -168,13 +168,13 @@ class _SetCache:
             if cached and cached.token == token and cached.start == start:
                 _, _, row, end, ready = cached
             else:
-                row = _fields(item, text=("initial_id", "calibration_id", "status", "reason", "close_reason"),
+                row = _fields(item, layer_count=layer_count, text=("initial_id", "calibration_id", "status", "reason", "close_reason"),
                               counts=("set_id", "first_tf", "last_tf", "selected", "tracks", "candidate_iteration"),
                               arrays=("positions",))
-                row["history"] = [_step(step) for step in item.get("history", [])]
+                row["history"] = [_step(step, layer_count) for step in item.get("history", [])]
                 end = _proposals(row, start)
                 ready = (row.get("status") == "STABLE" and bool(row.get("calibration_id", "").strip())
-                         and valid_residuals(residuals))
+                         and valid_residuals(residuals, layer_count=layer_count))
                 if ready and not compact:
                     row["stable_residuals"] = residuals
             if end is not None:
@@ -205,7 +205,7 @@ class _SetCache:
 
 
 @lru_cache(maxsize=4)
-def _cache(path, run_id, number):
+def _cache(path, run_id, number, layer_count=6):
     return _SetCache()
 
 
@@ -227,9 +227,14 @@ def _progress(run, compact):
         if not isinstance(data["chi2_diagnostic_only"], bool):
             raise ValueError("Invalid alignment chi-square policy")
         doc["chi2_diagnostic_only"] = data["chi2_diagnostic_only"]
-    cache = _cache(path, doc["run_id"], doc.get("run_number")) if compact else _SetCache()
+    layer_count = data.get("layer_count", 6)
+    if type(layer_count) is not int or not 4 <= layer_count <= 7:
+        raise ValueError("Invalid alignment layer count")
+    if layer_count != 6:
+        doc["layer_count"] = layer_count
+    cache = _cache(path, doc["run_id"], doc.get("run_number"), layer_count) if compact else _SetCache()
     with cache.lock:
-        doc.update(cache.summarize(data["sets"], compact))
+        doc.update(cache.summarize(data["sets"], compact, layer_count))
     return doc
 
 

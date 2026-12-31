@@ -60,6 +60,7 @@ public:
   void Configure() {
 #ifdef MOSAIX_RUN93_FULL_SEARCH
     const auto manager = GetApplication()->GetJParameterManager();
+    config().physicalLayers = mosaix_layers::configured(manager);
     m_capture = manager->Exists("mosaix_tracking_audit:output") &&
                 !manager->GetParameterValue<std::string>("mosaix_tracking_audit:output").empty() &&
                 (!manager->Exists("mosaix_tracking_audit:diagnostics") ||

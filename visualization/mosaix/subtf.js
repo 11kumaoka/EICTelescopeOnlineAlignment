@@ -3,7 +3,7 @@
 // This journal has a different clock from the ROOT snapshot. Never align by hit order.
 const updateSubTF = (() => {
   const panel = document.getElementById('subtf');
-  const colors = ['#1260bd','#dc6020','#088368','#8b49b7','#c23364','#537619'];
+  const colors = ['#1260bd','#dc6020','#088368','#8b49b7','#c23364','#537619','#225e8c'].slice(0, typeof sensorBounds === 'undefined' ? 6 : sensorBounds.length);
   const hidden = new Set();
   let previous, status, etag, last, available;
   const dom = (tag, text) => {
@@ -69,10 +69,10 @@ const updateSubTF = (() => {
         }
       }
       // Nested strokes keep identical layer counts visible. No numeric jitter.
-      shape(g,'path',{d:path,'stroke-width':1.8+(5-i)*(history ? .95 : 2.15),opacity:.88});
+      shape(g,'path',{d:path,'stroke-width':1.8+(colors.length-1-i)*(history ? .95 : 2.15),opacity:.88});
       if (!history || points.length < 60) {
         for (const [x,y] of points) if (y !== null)
-          shape(g,'circle',{cx:X(x),cy:Y(y),r:2+(5-i)*.9,fill:colors[i]});
+          shape(g,'circle',{cx:X(x),cy:Y(y),r:2+(colors.length-1-i)*.9,fill:colors[i]});
       }
     }
     const readout = dom('p','');

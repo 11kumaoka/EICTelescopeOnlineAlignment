@@ -85,21 +85,24 @@ def monitoring(run, manifest, count, events, tracks, audit):
                     pass
 
 
-def selected_layers(child, selected):
+def selected_layers(child, selected, tracking=range(6), minimum=5):
     """Reconstruct physical layer membership from the original child hit indices."""
+    active = sorted(tracking)
+
     def layers(indices, count):
         hits = child["hits"]
         require(type(count) is int and count == len(indices) and
                 all(type(i) is int and 0 <= i < len(hits) for i in indices), "Alignment hit indices")
         values = [hits[i]["layer"] for i in indices]
-        require(all(type(v) is int and 0 <= v < 6 for v in values), "Alignment layer indices")
+        require(all(type(v) is int and v in active for v in values), "Alignment layer indices")
         return sorted(values)
 
     used = layers(selected["hitIndices"], selected["measurements"])
     excluded = layers(selected["outlierIndices"], selected["outliers"])
-    require(len(used) in (5, 6) and used == sorted(set(used)) and used[0] == 0 and used[-1] == 5
-            and len(excluded) <= 1 and all(layer in range(1, 5) and layer not in used for layer in excluded),
-            "Invalid five-of-six alignment selection")
+    require(minimum <= len(used) <= len(active) and used == sorted(set(used))
+            and used[0] == active[0] and used[-1] == active[-1]
+            and len(excluded) <= 1 and not set(used).intersection(excluded),
+            "Invalid alignment layer selection")
     return {"used_layers": used, "excluded_layers": excluded}
 
 
@@ -161,7 +164,7 @@ def _timed_sets(run, audit, size, windows):
     return sets
 
 
-def journal_records(folder, audit, size, recover=False, timed=None):
+def journal_records(folder, audit, size, recover=False, timed=None, *, tracking=range(6), minimum=5):
     counters = Counter()
     batches, offsets = Counter(), Counter()
     previous = -1
@@ -211,7 +214,8 @@ def journal_records(folder, audit, size, recover=False, timed=None):
                 if "resolved_tracks" in row:
                     identity["podio_track_index"] = track["podio_track_index"]
                 if recover:
-                    policy = selected_layers(child, reference["resolvedTracks"][track["podio_track_index"]])
+                    policy = selected_layers(child, reference["resolvedTracks"][track["podio_track_index"]],
+                                             tracking, minimum)
                     require(all(track[k] == v for k, v in policy.items()), "Mille layer identity")
                     identity.update(policy)
                 yield identity
@@ -296,6 +300,9 @@ def alignment(run, manifest, audit, tracks, selected):
 
     config = manifest["config"]
     folder = run / "mille"
+    tracking = config.get("tracking", {}).get("layers", config.get("active_layers", range(6)))
+    minimum = config["alignment"].get("min_layers", len(tracking))
+    physical = manifest["parameters"].get("MosaixSplitting:layerCount", 6)
     size = config["alignment"]["accepted_tracks_per_batch"]
     online = config["alignment"].get("online", False)
     timed = None
@@ -325,8 +332,8 @@ def alignment(run, manifest, audit, tracks, selected):
                 "Alignment statistics")
         snapshot = _read(folder / f"v{v}.surfaces.json")
         positions = snapshot["positions"]
-        require(len(positions) == 72 and {(p["layer"], p["tile"]) for p in positions}
-                == {(layer, tile) for layer in range(6) for tile in range(12)}, "Geometry surfaces")
+        require(len(positions) == physical * 12 and {(p["layer"], p["tile"]) for p in positions}
+                == {(layer, tile) for layer in range(physical) for tile in range(12)}, "Geometry surfaces")
         snapshots[v] = snapshot["snapshot_sha256"]
         if online:
             require(snapshots[v] == _read(run/f"mailbox/v{v}.json")["snapshot_sha256"], "Wrong version pose")
@@ -338,7 +345,7 @@ def alignment(run, manifest, audit, tracks, selected):
     next_batch = Counter()
     recover = config["alignment"].get("max_outliers", 0)
     recovered = 0
-    with closing(journal_records(folder, audit, size, recover, timed)) as journal:
+    with closing(journal_records(folder, audit, size, recover, timed, tracking=tracking, minimum=minimum)) as journal:
         for record in journal:
             v = record["version"]
             seen, entries = pending.get(v, (0, None))
@@ -373,11 +380,10 @@ def alignment(run, manifest, audit, tracks, selected):
                         and receipt["status"] == ("pending" if complete else "incomplete")
                         and receipt["version"] == receipt["parent_version"] == v
                         and receipt["identity"].get("require_endpoints", False)
-                        is config["alignment"].get("require_endpoints", False)
+                        is (config["alignment"].get("require_endpoints", False) and minimum < len(tracking))
                         and type(receipt["identity"].get("max_outliers", 0)) is int
                         and receipt["identity"].get("max_outliers", 0) == recover
-                        and (receipt["identity"].get("min_layers") == 5)
-                        == (config["alignment"].get("min_layers") == 5)
+                        and receipt["identity"].get("min_layers", len(tracking)) == minimum
                         and receipt["identity"]["base_geometry_sha256"] == manifest["sha256"]["geometry.xml"]
                         and receipt["snapshot_sha256"] == snapshots[v]
                         and (v or snapshots[v] == identity_digest([receipt["identity"], 0, []]))
@@ -392,7 +398,7 @@ def alignment(run, manifest, audit, tracks, selected):
                 for decoded in records(binary):
                     require(bool(decoded), f"Empty Mille record {stem}")
                     if recover:
-                        check_measurement_layers(receipt["events"][decoded_count], decoded, mapping)
+                        check_measurement_layers(receipt["events"][decoded_count], decoded, mapping, receipt["identity"])
                     decoded_count += 1
                 require(decoded_count == count, f"Mille binary {stem}")
                 if online:

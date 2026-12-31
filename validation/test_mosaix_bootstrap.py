@@ -78,7 +78,9 @@ class BootstrapTest(unittest.TestCase):
         c["run_number"] = 94
         rc._validate(c)
         c["active_layers"] = list(range(5))
-        with self.assertRaisesRegex(ValueError, "six tracking layers"):
+        rc._validate(c)
+        c["active_layers"] = list(range(3))
+        with self.assertRaisesRegex(ValueError, "active layers"):
             rc._validate(c)
 
     def test_no_holdout_or_no_signal(self):

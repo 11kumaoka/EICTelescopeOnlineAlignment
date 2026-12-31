@@ -182,8 +182,61 @@ class RunTest(unittest.TestCase):
         self.assertNotIn("recovery", c["tracking"])
         self.assertIsNone(launcher.commands(self.folder, self.root, c, w)["worker_args"])
         self.cfg.update(sets=dict(tracks=10))
-        with self.assertRaisesRegex(ValueError, "six tracking layers"):
-            launcher.preflight(self.args())
+        with redirect_stdout(StringIO()):
+            self.assertEqual(launcher.preflight(self.args()), 105)
+
+    def test_physical_layer_counts_and_native_settings(self):
+        for n in (4, 5, 6, 7):
+            geometry = dict(self.geometry, layer_x_mm=[200 + i*50 for i in range(n)])
+            (self.root/"geometry.json").write_text(json.dumps(geometry))
+            self.files(n=n)
+            for recovery in ("0", "seeds", "backward", "1"):
+                with self.subTest(layers=n, recovery=recovery), tempfile.TemporaryDirectory() as tmp:
+                    self.cfg.update(tracking=dict(recovery=recovery, min_seed_layers=3, min_track_layers=4),
+                                    sets=dict(tracks=100, mode="xyzrxyz", fixed_layers=[]))
+                    folder = Path(tmp).resolve()
+                    c, workflow, _ = launcher.prepare(self.args(), folder)
+                    self.assertEqual(c["active_layers"], list(range(n)))
+                    self.assertEqual(c["alignment"]["min_layers"], max(4, n-1))
+                    self.assertEqual(c["alignment"]["max_outliers"], int(n > 4))
+                    state = rc.configure(folder/"run.json")
+                    run = folder/"runs"/state["run_id"]
+                    rc._validate_frozen(run, state)
+                    params = state["manifest"]["parameters"]
+                    self.assertEqual(params["MosaixTimeframeSplitter:tracking_layer_mask"], (1 << n)-1)
+                    self.assertEqual(params["MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask"], (1 << n)-1)
+                    self.assertEqual(params.get("MosaixSplitting:layerCount", 6), n)
+                    self.assertEqual(params["MosaixTracking:MosaixCKF:NumMeasurementsMin"], 4)
+                    self.assertEqual(params["MosaixTimeframeSplitter:min_track_hits"], 3)
+                    self.assertEqual(launcher.read(run/"alignment.json")["target_layers"], list(range(n)))
+                    launcher.Coordinator(run, run, **workflow["sets"], policy=launcher.read(folder/"policy.json"))
+
+    def test_sparse_tracking_with_fixed_references(self):
+        self.cfg.update(tracking=dict(recovery="1", layers=[0, 2, 3, 4, 5]),
+                        sets=dict(fixed_layers=[0, 5], min_layers=4, require_endpoints=True, max_outliers=1))
+        config, workflow, _ = launcher.prepare(self.args("--live"), self.folder)
+        saved = rc.configure(self.folder/"run.json")
+        run = self.folder/"runs"/saved["run_id"]
+        manifest = saved["manifest"]
+        self.assertEqual(manifest["expected_active_layer_mask"], 63)
+        self.assertEqual(manifest["parameters"]["MosaixTimeframeSplitter:tracking_layer_mask"], 61)
+        model = launcher.read(run/"alignment.json")
+        self.assertEqual(model["active_layers"], [0, 2, 3, 4, 5])
+        self.assertEqual(model["target_layers"], [2, 3, 4])
+        self.assertEqual(model["min_layers"], 4)
+        self.assertEqual(config["alignment"]["fixed_layers"], [0, 5])
+        launcher.Coordinator(run, run, **workflow["sets"], policy=launcher.read(self.folder/"policy.json"))
+
+    def test_layer_thresholds_rejected_before_start(self):
+        for extra in (dict(tracking=dict(min_track_layers=6)), dict(tracking=dict(min_seed_layers=2)),
+                      dict(tracking=dict(min_seed_layers=4), unfolder=dict(min_track_hits=3)),
+                      dict(sets=dict(min_layers=3)), dict(sets=dict(min_layers=6)),
+                      dict(sets=dict(min_layers=5, require_endpoints=True, max_outliers=1)),
+                      dict(sets=dict(min_layers=4, require_endpoints=False, max_outliers=1)),
+                      dict(sets=dict(fixed_layers=[0, 5])), dict(sets=dict(fixed_layers=[0, 0]))):
+            with self.subTest(extra=extra), self.assertRaises(ValueError):
+                self.cfg = dict(run=151, active_layers=list(range(5)), geometry="geometry.json", **extra)
+                launcher.preflight(self.args("--live"))
 
     def test_snapshot_settings(self):
         def monitoring(*arguments):

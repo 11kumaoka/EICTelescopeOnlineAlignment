@@ -53,7 +53,7 @@ struct Components {
 };
 } // namespace
 
-MosaixPixelMask loadPixelMask(const std::string& path) {
+MosaixPixelMask loadPixelMask(const std::string& path, unsigned layers) {
   MosaixPixelMask mask;
   if (path.empty()) return mask;
   std::ifstream file(path);
@@ -69,8 +69,10 @@ MosaixPixelMask loadPixelMask(const std::string& path) {
         throw std::runtime_error(std::string("Invalid MOSAIX mask coordinate: ") + key);
       return value.get<std::uint64_t>();
     };
+    const auto layer = coordinate("layer");
+    if (layer >= layers) throw std::runtime_error("MOSAIX mask pixel outside the detector layout");
     mask.insert(eic::telescope::streaming::mosaixCellID(
-        coordinate("layer"), coordinate("tile"), coordinate("column"), coordinate("row")));
+        layer, coordinate("tile"), coordinate("column"), coordinate("row")));
   }
   return mask;
 }

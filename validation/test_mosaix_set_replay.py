@@ -69,6 +69,20 @@ class SetReplayTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             sr.layer_x_mm(dict(self.config, updates=[{}, {}]))
 
+    def test_fixed_and_inactive_layers_keep_exact_survey_pose(self):
+        survey = dict(translation_mm=[0.1, .5, -.2], rotation_vector_rad=[.02, .006, -.002])
+        original = dict(self.config, updates=[{'0': survey, '3': survey}])
+        delta = [[0.] * 6 for _ in range(6)]
+        delta[2][0] = .04
+        moved = sr.compose(original, delta, target_layers=[1, 2, 4])
+        self.assertEqual(moved['updates'][0]['0'], survey)
+        self.assertEqual(moved['updates'][0]['3'], survey)
+        self.assertNotIn('5', moved['updates'][0])
+        self.assertNotIn('2', original['updates'][0])
+        delta[3][1] = .003
+        with self.assertRaisesRegex(ValueError, 'fixed or inactive'):
+            sr.compose(original, delta, target_layers=[1, 2, 4])
+
     def test_slice_rejects_cross_set_data(self):
         for first_tf, count in ((40, 2), (41, 1), (41, 3)):
             with self.assertRaises(ValueError):
@@ -76,6 +90,68 @@ class SetReplayTest(unittest.TestCase):
         write_rows(self.source, [dict(timeframe_id=41, active_layer_mask=31, hits=[])])
         with self.assertRaises(ValueError):
             sr._rebase(self.source, self.root / 'five', 41, 1)
+
+    def test_geometry_readout_and_tracking_masks_are_independent(self):
+        for n in (4, 5, 6, 7):
+            with self.subTest(n=n):
+                geometry = dict(self.config, layer_x_mm=[220 + i*40 for i in range(n)])
+                updates = [[0.] * 6 for _ in range(n)]
+                updates[-1][0] = 1.
+                moved = sr.compose(geometry, updates)
+                self.assertEqual(sr.layer_x_mm(moved), geometry['layer_x_mm'][:-1] + [geometry['layer_x_mm'][-1]+1.])
+                active = list(range(n)) if n < 7 else [0, 1, 2, 3, 4, 6]
+                tracking = active if n < 7 else [1, 2, 3, 4, 6]
+                readout_mask = sum(1 << i for i in active)
+                tracking_mask = sum(1 << i for i in tracking)
+                write_rows(self.source, [dict(timeframe_id=i, active_layer_mask=readout_mask, hits=[])
+                                         for i in (41, 42)])
+                config = dict(active_layers=active, tracking=dict(layers=tracking, recovery='1'),
+                              alignment=dict(mode='xyzrxyz', fixed_layers=[tracking[0], tracking[-1]],
+                                             min_layers=4, require_endpoints=n>4, max_outliers=int(n>4)))
+                target = self.root/f'n-{n}'
+                with patch.object(sr, 'reconstruct') as command, patch.object(sr, '_statistics', return_value={}):
+                    sr.replay(target, self.source, geometry, self.mask, **self.kwargs, acquisition=config)
+                args = command.call_args.kwargs
+                self.assertEqual(args['layer_count'], n)
+                self.assertIn(f'-PMosaixTimeframeSplitter:tracking_layer_mask={tracking_mask}', args['extra'])
+                self.assertIn(f'-PMosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask={tracking_mask}',
+                              args['extra'])
+                if n != 6:
+                    self.assertIn(f'-PMosaixSplitting:layerCount={n}', args['extra'])
+                policy = json.loads((target/'alignment.json').read_text())
+                self.assertEqual(policy['active_layers'], tracking)
+                self.assertEqual(policy['target_layers'], tracking[1:-1])
+                self.assertEqual(policy['fixed_layers'], [tracking[0], tracking[-1]])
+                self.assertEqual('min_layers' in policy, n>4)
+
+    def test_four_of_seven_accepts_only_valid_measurement_layers(self):
+        from calibration.alignment import mosaix as alignment, versioned_pede
+        policy = dict(active_layers=list(range(7)), fixed_layers=[], mode='xyzrxyz',
+                      min_layers=4, require_endpoints=True, max_outliers=1)
+        mapping = alignment.model(policy)
+
+        def block(used):
+            return [(0., 1., {1: 1.}, {800002+i*100: 1.}) for i in used for _ in range(2)]
+
+        for used in ([0, 1, 3, 6], [0, 1, 3, 5, 6], [0, 1, 3, 4, 5, 6]):
+            event = dict(used_layers=used, excluded_layers=[2])
+            alignment.check_measurement_layers(event, block(used), mapping, policy)
+            versioned_pede._check_rigid_rows(block(used), policy, mapping)
+        for bad in ([0, 1, 6], [0, 1, 3, 5], [0, 1, 1, 6], [0, 3, 1, 6]):
+            event = dict(used_layers=bad, excluded_layers=[2])
+            with self.assertRaises(ValueError):
+                alignment.check_measurement_layers(event, block(bad), mapping, policy)
+            with self.assertRaises(ValueError):
+                versioned_pede._check_rigid_rows(block(bad), policy, mapping)
+
+    def test_stable_residuals_must_cover_all_installed_layers(self):
+        from calibration.reconstruction.set_residuals import HIST_BINS, valid_residuals
+        empty = dict(count=0, sum=0., sum_squares=0., bins=[0]*(HIST_BINS + 2))
+        for n in (4, 5, 6, 7):
+            data = dict(x=[empty]*n, y=[empty]*n)
+            self.assertTrue(valid_residuals(data, layer_count=n))
+            self.assertEqual(valid_residuals(data), n == 6)
+            self.assertFalse(valid_residuals(dict(data, x=data['x'][:-1]), layer_count=n))
 
     def _journals(self, out):
         (out / 'mille').mkdir()

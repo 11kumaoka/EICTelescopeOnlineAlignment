@@ -8,7 +8,7 @@ import math
 import os
 import threading
 
-from geometry.mosaix import LAYERS
+from geometry.mosaix import LAYERS, MAX_LAYERS, MIN_LAYERS
 from .attempts import status_counts
 from .fit_monitor import require
 from .journal import JournalCheckpoint
@@ -84,10 +84,10 @@ def _bins():
     return dict(n=0, **{name: [0]*(len(edges)+1) for name, edges in EDGES.items()})
 
 
-def _group():
+def _group(layer_count=LAYERS):
     return dict(events=0, tracks=0, noTrack=Counter(), withOutliers=0, missingIds=0,
                 decisions=Counter(), acceptedWithOutliers=0, attempts=Counter(),
-                layers=[dict(used=_bins(), outlier=_bins()) for _ in range(LAYERS)])
+                layers=[dict(used=_bins(), outlier=_bins()) for _ in range(layer_count)])
 
 
 def _record(group, hits, row, seed_count):
@@ -119,7 +119,7 @@ def _record(group, hits, row, seed_count):
             for k, index in enumerate(ids):
                 require(0 <= index < len(hits))
                 layer, point = hits[index]
-                require(0 <= layer < LAYERS)
+                require(0 <= layer < len(group['layers']))
                 hist = group['layers'][layer][name]
                 hist['n'] += 1
                 if k < len(chi2) and chi2[k] is not None:
@@ -132,7 +132,8 @@ def _record(group, hits, row, seed_count):
 
 class _JournalPair:
     """Workers write each side in different order, so join by key, never by row."""
-    def __init__(self):
+    def __init__(self, layer_count=LAYERS):
+        self.layer_count = layer_count
         self.lock = threading.Lock()
         self.reset()
 
@@ -172,7 +173,7 @@ class _JournalPair:
             if seeds is not None:
                 seed_count = seeds.get(number)
         if version not in self.versions:
-            self.versions[version] = _group()
+            self.versions[version] = _group(self.layer_count)
         _record(self.versions[version], hits, fitted, seed_count)
 
     def update(self, streams, source, byte_budget):
@@ -222,7 +223,14 @@ class _JournalPair:
 
 @lru_cache(maxsize=4)
 def _pair(root, identities):
-    return _JournalPair()
+    path = root / "geometry.json"
+    count = LAYERS
+    if path.is_file() and not path.is_symlink():
+        centers = json.loads(path.read_bytes()).get("layer_x_mm")
+        if centers is not None:
+            require(isinstance(centers, list) and MIN_LAYERS <= len(centers) <= MAX_LAYERS)
+            count = len(centers)
+    return _JournalPair(count)
 
 
 def tracking_monitor(root, *, byte_budget=None):

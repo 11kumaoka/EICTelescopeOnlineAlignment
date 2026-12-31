@@ -1,24 +1,26 @@
 #pragma once
 
 #include "NativeMilleModel.h"
+#include <bit>
 #include <cmath>
 #include <stdexcept>
 
 namespace eicrecon::telescope {
 
 // The linearization point for a recovered trajectory must not depend on the
-// excluded cluster, even indirectly through a six-hit seed. Fit a straight
-// line to the five calibrated points in this event's geometry. Mille then
+// excluded cluster, even indirectly through the seed. Fit a straight
+// line to the retained calibrated points in this event's geometry. Mille then
 // re-fits the four local parameters with the native measurement weights.
 // Zero field and no material are enforced separately by NativeMilleModel.
 template<class Track, class States>
 Acts::BoundTrackParameters mosaixFitReference(const Track& track, const States& states,
-                                              const Acts::GeometryContext& gctx) {
+                                              const Acts::GeometryContext& gctx, unsigned mask) {
   const auto& first = states.begin()->second;
   Acts::BoundVector parameters = first.smoothed();
   if (track.nOutliers()) {
-    if (states.size() != 5 || track.nOutliers() != 1 || !states.count(0) || !states.count(5))
-      throw std::runtime_error("Invalid five-point MOSAIX refit");
+    if (states.size() < 4 || states.size() != track.nMeasurements() || track.nOutliers() != 1 ||
+        !mask || !states.count(std::countr_zero(mask)) || !states.count(std::bit_width(mask) - 1))
+      throw std::runtime_error("Invalid MOSAIX refit after outlier exclusion");
     // Centered sums avoid cancellation at the absolute beam positions.
     Acts::Vector3 center = Acts::Vector3::Zero(), sums = Acts::Vector3::Zero();
     int count = 0;

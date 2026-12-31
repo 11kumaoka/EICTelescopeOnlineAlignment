@@ -1,5 +1,6 @@
 #include "../monitoring/RunStatistics.h"
 #include "../alignment/MosaixApproval.h"
+#include "../MosaixLayout.h"
 #include "../alignment/AlignmentContextFactory.h"
 #include "TelescopeZmqEventSource.h"
 
@@ -1190,7 +1191,8 @@ JEventSource::Result TelescopeZmqEventSource::Emit(JEvent &event) {
         if (m_active.is_null()) {
           m_active = {{"run_id",*m_runId},{"run_number",event.GetRunNumber()},
                       {"identity",m_alignmentIdentity},{"eos",false},{"cumulative_mm",nlohmann::json::object()}};
-          for (int layer=0; layer<6; ++layer)
+          const auto layers = mosaix_layers::configured(GetApplication()->GetJParameterManager());
+          for (unsigned layer = 0; layer < layers; ++layer)
             m_active["cumulative_mm"][std::to_string(layer)] = {0.,0.,0.};
           publishMosaixState(received.sequence);
         } else if (m_active.at("run_number") != event.GetRunNumber()) {

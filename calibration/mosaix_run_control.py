@@ -23,6 +23,7 @@ import uuid
 from calibration.reconstruction.mosaix import (PODIO_COLLECTIONS, alignment_selection,
                                               split_parameters, tracking_parameters)
 from geometry.mosaix import Geometry, encode
+from geometry.mosaix.cellid import MAX_LAYERS, MIN_LAYERS
 
 REPO = Path(__file__).resolve().parents[1]
 MAX_INT = 2**31 - 1
@@ -109,10 +110,10 @@ def _validate(c):
         if addr.is_multicast or addr.is_reserved:
             raise ValueError("Invalid bind address")
     layers = c["active_layers"]
-    if type(layers) is not list or not 3 <= len(layers) <= 6:
-        raise ValueError("Expected 3 to 6 active layers for tracking")
+    if type(layers) is not list or not MIN_LAYERS <= len(layers) <= MAX_LAYERS:
+        raise ValueError(f"Expected {MIN_LAYERS} to {MAX_LAYERS} active layers for tracking")
     for layer in layers:
-        _integer(layer, 0, 5)
+        _integer(layer, 0, MAX_LAYERS - 1)
     if len(set(layers)) != len(layers):
         raise ValueError("Duplicate active layer")
     unfolder = c["unfolder"]
@@ -124,7 +125,7 @@ def _validate(c):
     if unfolder.get("event_identification", "time") not in ("time", "track"):
         raise ValueError("Unknown event identification mode")
     minimum = unfolder.get("min_coincident_layers", 5)
-    _integer(minimum, 3, 6)
+    _integer(minimum, 3, MAX_LAYERS)
     recovery_min = unfolder.get("recovery_min_layers", 4)
     _integer(recovery_min, 3, minimum)
     for key in ("search_time_ns", "recovery_max_residual_z_mm", "max_residual",
@@ -139,7 +140,7 @@ def _validate(c):
     _integer(c["unfolder"]["min_track_hits"], 3, len(layers))
     _integer(c["unfolder"]["search_window_range"], 0)
     tracking = c["tracking"]
-    optional = ("layers", "recovery", "beam_q_over_p")
+    optional = ("layers", "recovery", "beam_q_over_p", "min_track_layers")
     _fields(tracking, "chi2_cut_off" +
             "".join(" " + key for key in optional if isinstance(tracking, dict) and key in tracking))
     if "layers" in tracking:
@@ -151,14 +152,15 @@ def _validate(c):
             raise ValueError("Tracking requires at least four distinct readout layers and enough hits")
     # Time clustering runs after the tracking mask. Only the recovery threshold
     # must be reachable: a four-layer detector can still recover a five-layer cut.
-    n_tracking = len(tracking.get("layers", layers))
+    used = sorted(tracking.get("layers", layers))
+    n_tracking = len(used)
+    ends = [used[0], used[-1]]
+    _integer(tracking.get("min_track_layers", 4), MIN_LAYERS, n_tracking)
     if unfolder.get("event_identification", "time") == "time" and recovery_min > n_tracking:
         raise ValueError(f"recovery_min_layers={recovery_min} exceeds {n_tracking} tracking layers in time mode")
     recovery = tracking.get("recovery", "0")
     if recovery not in ("0", "seeds", "backward", "1"):
         raise ValueError("Expected tracking recovery mode 0, seeds, backward or 1")
-    if recovery != "0" and n_tracking != 6:
-        raise ValueError("Tracking recovery requires six tracking layers")
     beam = tracking.get("beam_q_over_p", -1.)
     if type(beam) not in (int, float) or not 0 < abs(beam) < math.inf:
         raise ValueError("Expected finite nonzero beam_q_over_p in 1/GeV")
@@ -172,15 +174,13 @@ def _validate(c):
             "".join(" " + key for key in optional if isinstance(alignment, dict) and key in alignment))
     if any(type(alignment.get(key, False)) is not bool for key in ("require_endpoints", "fit_only", "online")):
         raise ValueError("Expected boolean alignment switches")
-    if alignment.get("require_endpoints") and alignment.get("min_layers") != 5:
-        raise ValueError("require_endpoints requires min_layers=5")
+    min_used = alignment.get("min_layers", n_tracking)
+    _integer(min_used, MIN_LAYERS, n_tracking)
+    if alignment.get("require_endpoints") and min_used == n_tracking:
+        raise ValueError("Endpoint selection is only needed for partial tracks")
     _integer(alignment.get("max_outliers", 0), 0, 1)
-    if alignment.get("max_outliers") and not alignment.get("require_endpoints"):
-        raise ValueError("max_outliers=1 requires both endpoints")
-    if "min_layers" in alignment:
-        _integer(alignment["min_layers"], 5, 6)
-        if n_tracking != 6:
-            raise ValueError("min_layers requires six tracking layers")
+    if alignment.get("max_outliers") and (not alignment.get("require_endpoints") or min_used == n_tracking):
+        raise ValueError("max_outliers=1 requires both endpoints and room for a missing measurement")
     _integer(c["alignment"]["accepted_tracks_per_batch"])
     if "max_set_seconds" in alignment:
         from calibration.alignment.measured_online import set_windows
@@ -193,17 +193,18 @@ def _validate(c):
             raise ValueError("Timed track sets require ordered single-worker time events, "
                              "builder acquisition offsets and no post-run fit_only")
     if alignment.get("online") or "fixed_layers" in alignment or "mode" in alignment:
-        if n_tracking != 6:
-            raise ValueError("Measured rigid alignment requires all six tracking layers")
+        # The original mailbox updater is distinct from the per-set coordinator.
+        if alignment.get("online") and (used != list(range(6)) or min_used < 5):
+            raise ValueError("Legacy online mailbox requires six tracking layers and at least five measurements")
         if alignment.get("fit_only"):
             raise ValueError("Online alignment and post-run Fit only are mutually exclusive")
         if alignment.get("mode", "yz") not in ("yz", "yzrx", "xyzrxyz"):
             raise ValueError("Expected yz, yzrx or xyzrxyz")
-        refs = alignment.get("fixed_layers", [0, 5])
+        refs = alignment.get("fixed_layers", ends)
         if (not isinstance(refs, list) or len(refs) not in (0, 2)
-                or any(type(i) is not int or i not in layers for i in refs)
+                or any(type(i) is not int or i not in used for i in refs)
                 or refs != sorted(set(refs))
-                or (alignment.get("require_endpoints") and refs not in ([], [0, 5]))):
+                or (alignment.get("require_endpoints") and refs not in ([], ends))):
             raise ValueError("Choose no fixed layers or two ordered references compatible with selection")
         # Small samples can still be fitted. Independent validation retains
         # its own minimum number of distinct full-layer parent TFs.
@@ -232,7 +233,7 @@ def _validate(c):
         if type(interval) not in (int, float) or not 0.001 <= interval <= 86400:
             raise ValueError("snapshot_interval_seconds must be in [0.001, 86400]")
     ref = monitoring["reference_layer"]
-    _integer(ref, 0, 5)
+    _integer(ref, 0, MAX_LAYERS - 1)
     if ref not in layers:
         raise ValueError("Inactive monitoring reference")
     for flag in (c["clustering"], c["alignment"]["diagnostics"], c["monitoring"]["snapshots"]):
@@ -248,16 +249,18 @@ def _five_planes(c):
     return sorted(c["active_layers"]) == list(range(5))
 
 
-def _parameters(c, run):
+def _parameters(c, run, layer_count=6):
     # Values are resolved JANA parameters, never shell arguments.
     files = {key: str(run / name) for key, name in ARTIFACTS.items()}
     source = "telescope_zmq_source:"
     mask = None
-    if "layers" in c["tracking"] or c["alignment"].get("min_layers") == 5:
-        mask = sum(1 << i for i in c["tracking"].get("layers", c["active_layers"]))
+    used = c["tracking"].get("layers", c["active_layers"])
+    if (layer_count != 6 or "layers" in c["tracking"] or
+            c["alignment"].get("min_layers", len(used)) < len(used)):
+        mask = sum(1 << i for i in used)
     use_alignment = (mask is not None or _five_planes(c) or c["alignment"].get("online")
                      or {"mode", "fixed_layers"} & c["alignment"].keys())
-    selection = split_parameters(c, layer_mask=mask,
+    selection = split_parameters(c, layer_mask=mask, layer_count=layer_count,
                                  alignment_file=run / "alignment.json" if use_alignment else None,
                                  pixel_mask=run / "pixel_mask.json" if "pixel_mask_file" in c else None)
     if mask is None and _five_planes(c):
@@ -268,7 +271,7 @@ def _parameters(c, run):
                             source + "mosaix_measured": 1,
                             source + "mosaix_quality_policy": str(run / "measured_policy.json")}
     else:
-        alignment_source = {source + "alignment_volume": encode(4, 0, 0, 0),
+        alignment_source = {source + "alignment_volume": encode(min(4, layer_count - 1), 0, 0, 0),
                             source + "alignment_first_sequence": str(2**64 - 1),
                             source + "alignment_global_y_mm": 0}
     if "integration_window_ps" in c:
@@ -445,8 +448,17 @@ def configure(config_file, *, reprocess_of=None):
         xml = Geometry(geometry, pose=c["geometry"]["pose"]).compact(acts_metadata=True)
     except (TypeError, KeyError, IndexError, ArithmeticError) as exc:
         raise ValueError("Invalid geometry") from exc
-    if "daq_planes" in geometry and sorted(c["active_layers"]) != list(range(6)):
-        raise ValueError("Mapped six-plane runs require all logical layers 0–5")
+    layer_count = len(geometry["layer_x_mm"])
+    if max(c["active_layers"]) >= layer_count:
+        raise ValueError("Active layers must belong to the configured geometry")
+    if c["alignment"].get("online") and layer_count != 6:
+        raise ValueError("Legacy online mailbox requires six physical layers")
+    if c["unfolder"].get("min_coincident_layers", 4) > layer_count:
+        raise ValueError("min_coincident_layers exceeds physical geometry size")
+    if mask and any(pixel["layer"] >= layer_count for pixel in json.loads(mask)):
+        raise ValueError("Pixel mask layer outside the configured geometry")
+    if len(c["active_layers"]) != layer_count:
+        c["tracking"].setdefault("layers", sorted(c["active_layers"]))
     environment = _environment()
     root.mkdir(parents=True, exist_ok=True)
     if not root.stat().st_mode & 0o222:
@@ -472,7 +484,7 @@ def configure(config_file, *, reprocess_of=None):
         manifest = dict(schema=1, run_id=run.name, config=c, reprocess_of=reprocess_of,
                         resource="mosaix-mxtf-ack:" + c["endpoint"],
                         expected_active_layer_mask=sum(1 << i for i in c["active_layers"]),
-                        parameters=_parameters(c, run), artifacts=ARTIFACTS,
+                        parameters=_parameters(c, run, layer_count), artifacts=ARTIFACTS,
                         sha256={n: _digest(run / n) for n in
                                 ("geometry.json", "geometry.xml", "environment.json")})
         if mask is not None:
@@ -485,22 +497,17 @@ def configure(config_file, *, reprocess_of=None):
             manifest["daq_planes"] = geometry["daq_planes"]
         if "MosaixSplitting:alignmentConfig" in manifest["parameters"]:
             alignment = run / "alignment.json"
-            model = _read(REPO / "calibration/alignment/config/mosaix_five_yz.json")
-            if "layers" in c["tracking"] or c["alignment"].get("min_layers") == 5:
-                used = sorted(c["tracking"].get("layers", c["active_layers"]))
-                model.update(active_layers=used, fixed_layers=[used[0], used[-1]], target_layers=used[1:-1])
             a = c["alignment"]
-            if a.get("online") or "mode" in a or "fixed_layers" in a:
-                refs = a.get("fixed_layers", [0, 5])
-                model.update(active_layers=list(range(6)), fixed_layers=refs,
-                             target_layers=[i for i in range(6) if i not in refs],
-                             mode=a.get("mode", "yz"))
+            used = sorted(c["tracking"].get("layers", c["active_layers"]))
+            refs = a.get("fixed_layers", [used[0], used[-1]])
+            model = dict(schema="mosaix-layer-rigid-v1", mode=a.get("mode", "yz"),
+                         active_layers=used, fixed_layers=refs, target_layers=[i for i in used if i not in refs])
             if a.get("online"):
                 from calibration.alignment.measured_online import policy_document
                 policy_file = run / "measured_policy.json"
                 _save(policy_file, policy_document(a))
                 manifest["sha256"][policy_file.name] = _digest(policy_file)
-            model.update(alignment_selection(a))
+            model.update(alignment_selection(a, layer_count=len(used)))
             _save(alignment, model)
             manifest["sha256"][alignment.name] = _digest(alignment)
         _save(run / "manifest.json", manifest)
@@ -554,7 +561,8 @@ def _validate_frozen(run, saved, *, replay=False):
     m = saved["manifest"]
     c = m["config"]
     declared = _validate(c) / run.name
-    params = _parameters(c, declared)
+    geometry = _read(run / "geometry.json")
+    params = _parameters(c, declared, len(geometry["layer_x_mm"]))
     if _five_planes(c) and "alignment.json" not in m["sha256"]:
         if not replay:
             raise ValueError("Configure a new five-plane run with frozen alignment settings")
@@ -571,7 +579,6 @@ def _validate_frozen(run, saved, *, replay=False):
             or m["artifacts"] != ARTIFACTS):
         raise ValueError("Inconsistent frozen parameters")
     xml = io.BytesIO()
-    geometry = _read(run / "geometry.json")
     if geometry.get("daq_planes") != m.get("daq_planes"):
         raise ValueError("Frozen DAQ mapping differs from geometry")
     Geometry(geometry, pose=c["geometry"]["pose"]).compact(

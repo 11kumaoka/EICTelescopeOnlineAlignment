@@ -1,0 +1,28 @@
+{
+  "geometry": "geometry4.json",
+  "inputs": {
+    "files": "../../result/run{run:06d}/{plane:02d}_run{run:06d}.mxcr"
+  },
+  "unfolder": {
+    "min_coincident_layers": 4,
+    "recovery_min_layers": 4,
+    "max_residual": 5.0,
+    "preferred_seed_residual_mm": 3.0
+  },
+  "tracking": {
+    "recovery": "1",
+    "min_seed_layers": 3,
+    "min_track_layers": 4,
+    "chi2_cut_off": 10000
+  },
+  "sets": {
+    "tracks": 100,
+    "iterations": 12,
+    "jobs": 2,
+    "mode": "xyzrxyz",
+    "fixed_layers": [],
+    "min_layers": 4,
+    "require_endpoints": false,
+    "max_outliers": 0
+  }
+}

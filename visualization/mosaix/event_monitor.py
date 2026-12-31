@@ -12,7 +12,7 @@ import re
 import secrets
 import threading
 
-from geometry.mosaix import Geometry, LAYERS, TILES, decode, load_config
+from geometry.mosaix import Geometry, TILES, decode, load_config
 from .attempts import attempts_path, with_attempts
 from .fit_monitor import read, require
 from .geometry_monitor import layer_pose
@@ -141,11 +141,11 @@ def detector(root, geometry, version):
     if path.exists():
         positions = read(path)['positions']
         layers = [layer_pose((p for p in positions if p['layer'] == i), i)
-                  for i in range(LAYERS)]
+                  for i in range(geometry.layer_count)]
         require(None not in layers)
         tiles = [layer[1] for layer in layers]
     elif version == 0 and not directory.exists():
-        tiles = [[geometry.tile_pose(i, t) for t in range(TILES)] for i in range(LAYERS)]
+        tiles = [[geometry.tile_pose(i, t) for t in range(TILES)] for i in range(geometry.layer_count)]
     else:
         return None
 
@@ -444,7 +444,7 @@ def match_events(live, final):
 def verified_display(directory, geometry, spec, *, compact=False):
     """Use the identical child/track rows just checked against the final PODIO frames."""
     model = Geometry(geometry, pose='corrected')
-    tiles = [[model.tile_pose(i, t) for t in range(TILES)] for i in range(LAYERS)]
+    tiles = [[model.tile_pose(i, t) for t in range(TILES)] for i in range(model.layer_count)]
     pinned = frozenset(map(tuple, spec.get('exampleEvents', [])))
     rows = []
     with (directory/'children.jsonl').open('rb') as children, (directory/'tracks.jsonl').open('rb') as tracks:

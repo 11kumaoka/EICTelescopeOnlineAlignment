@@ -15,6 +15,7 @@ import sys
 from threading import Barrier, BrokenBarrierError
 import time
 
+from geometry.mosaix.cellid import MAX_LAYERS
 from research_common import digest
 from .plane_map import logical_rows
 from .mxcr import decode, iter_triggers, read_header, records
@@ -25,13 +26,13 @@ MAX_CHUNK = 1024 * 1024
 
 def load_sources(config):
     rows = logical_rows(json.loads(config.read_text()), 'sources')
-    if not 1 <= len(rows) <= 6:
-        raise ValueError('Expected one to six source entries')
+    if not 1 <= len(rows) <= MAX_LAYERS:
+        raise ValueError(f'Expected one to {MAX_LAYERS} source entries')
     layers, endpoints = set(), set()
     for row in rows:
         layer = row['layer']
-        if type(layer) is not int or not 0 <= layer < 6 or layer in layers:
-            raise ValueError('Expected distinct layer numbers in 0–5')
+        if type(layer) is not int or not 0 <= layer < MAX_LAYERS or layer in layers:
+            raise ValueError(f'Expected distinct layer numbers in 0–{MAX_LAYERS - 1}')
         layers.add(layer)
         endpoint = row['endpoint']
         if (not endpoint.startswith('tcp://') or endpoint in endpoints

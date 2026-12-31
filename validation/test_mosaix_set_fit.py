@@ -28,21 +28,26 @@ class SetFitTest(unittest.TestCase):
 
     def sample(self, *, shift=0., spread=.08, n=60, children=1, partial=0,
                centers=X, dx=None, noise=0., yzrx=None, vary_missing=False, bad_first=False,
-               balanced=False, drift=False):
+               balanced=False, drift=False, active=None, fixed=()):
         rng = np.random.default_rng(567)
-        scatter = np.random.default_rng(9).normal(size=(n, 6, 2))*noise
+        layers = len(centers)
+        if active is None:
+            active = list(range(layers))
+        scatter = np.random.default_rng(9).normal(size=(n, layers, 2))*noise
         x = np.asarray(centers) - np.mean(centers)
         if dx is None:
-            dx = np.zeros(6)
-        dy = np.zeros(6)
+            dx = np.zeros(layers)
+        dy = np.zeros(layers)
         dy[2] = shift
-        dy -= dy.mean() + x*(x@dy)/(x@x)
+        if not fixed:
+            u = x[active] - np.mean(x[active])
+            dy[active] -= dy[active].mean() + u*(u@dy[active])/(u@u)
         events, tracks = [], []
         with self.binary.open("wb") as stream:
             for i in range(n):
                 tf, event = divmod(i, children)
-                missing = [1 + i % 4 if vary_missing else 3] if i < partial else []
-                used = [j for j in range(6) if j not in missing]
+                missing = [active[1 + i % (len(active)-2)] if vary_missing else 3] if i < partial else []
+                used = [j for j in active if j not in missing]
                 entry = dict(track=0, record=i, used_layers=used, excluded_layers=missing,
                              cholesky_mm=[[.006, 0., .006] for _ in used])
                 events.append(dict(run=93, tf=tf, event=event, version=0, tracks=[entry]))
@@ -75,7 +80,8 @@ class SetFitTest(unittest.TestCase):
                         pairs.append((r/.006, 0))
                         pairs.extend((v/.006, k) for k, v in enumerate(local, 1) if v)
                         pairs.append((1., 0))
-                        pairs.extend((v/.006, k) for k, v in enumerate(cols, 800001+100*j) if v)
+                        if j not in fixed:
+                            pairs.extend((v/.006, k) for k, v in enumerate(cols, 800001+100*j) if v)
                 values, labels = zip(*pairs)
                 m = len(pairs)
                 stream.write(struct.pack(f"<i{m}d{m}i", -2*m, *values, *labels))
@@ -88,7 +94,7 @@ class SetFitTest(unittest.TestCase):
         self.assertEqual(sha, digest(binary))
         self.assertEqual(presigma, 0.)
         n = len(labels)
-        c = equalities(constraints, labels)
+        c = equalities(constraints, labels).reshape(-1, n)
         k = len(c)
         normal, rhs = np.zeros((n, n)), np.zeros(n)
         for block in mille.records(binary):
@@ -106,9 +112,9 @@ class SetFitTest(unittest.TestCase):
             f'{key} {v:.8g} 0 0 {e:.8g}\n' for key, v, e in zip(labels, fitted, errors)))
         return versioned_pede.read_pede(job/'millepede.res'), self.status, .01
 
-    def fit(self, **kwargs):
+    def fit(self, centers=X, **kwargs):
         with patch.object(versioned_pede, 'run_pede', side_effect=self.kkt):
-            result = set_fit.fit_set(self.root, X, self.root, **kwargs)
+            result = set_fit.fit_set(self.root, centers, self.root, **kwargs)
         self.assertFalse(list(self.root.glob('pede-*')))
         json.dumps(result, allow_nan=False)
         return result
@@ -201,6 +207,48 @@ class SetFitTest(unittest.TestCase):
             self.assertEqual(out["metrics"]["parent_tfs"], 10)
             self.assertEqual(out["status"], "unobservable")
             run.assert_not_called()
+
+    def test_four_to_seven_planes_free_and_fixed_references(self):
+        for count in (4, 5, 6, 7):
+            x = [250. + i*40 for i in range(count)]
+            for fixed in ([], [0, count-1]):
+                with self.subTest(count=count, fixed=fixed):
+                    active = list(range(count))
+                    config = dict(schema='mosaix-layer-rigid-v1', mode='xyzrxyz', active_layers=active,
+                                  fixed_layers=fixed, target_layers=[i for i in active if i not in fixed])
+                    if count > 4:
+                        config.update(min_layers=count-1, require_endpoints=True, max_outliers=1)
+                    (self.root/'alignment.json').write_text(json.dumps(config))
+                    dy = self.sample(centers=x, shift=.04, fixed=fixed, n=80, vary_missing=True,
+                                     partial=40 if count > 4 else 0)
+                    out = self.fit(centers=x)
+                    self.assertEqual(out['status'], 'update', out['reason'])
+                    self.assertEqual(out['metrics']['rank'], 4*(count-2) if fixed else 4*count-7)
+                    self.assertEqual(out['metrics']['common_tfs'], 40 if count > 4 else 80)
+                    np.testing.assert_allclose(np.array(out['delta'])[:, 1], dy, atol=1e-7)
+                    for i in fixed:
+                        self.assertEqual(out['delta'][i], [0.]*6)
+                        self.assertEqual(out['errors'][i], [None]*6)
+                        self.assertEqual(out['proposal'][i], [None]*6)
+                    self.sample(centers=x, fixed=fixed, n=80)
+                    self.assertEqual(self.fit(centers=x)['status'], 'stable')
+
+    def test_sparse_tracking_layers_keep_geometry_indices_and_holes(self):
+        active = [1, 2, 4, 5, 6]
+        config = dict(schema='mosaix-layer-rigid-v1', mode='xyzrxyz', active_layers=active,
+                      fixed_layers=[], min_layers=4, require_endpoints=True, max_outliers=1)
+        (self.root/'alignment.json').write_text(json.dumps(config))
+        x = [200. + i*40 for i in range(7)]
+        dy = self.sample(centers=x, shift=.025, active=active, n=100, partial=80, vary_missing=True)
+        out = self.fit(centers=x)
+        self.assertEqual(out['status'], 'update', out['reason'])
+        self.assertEqual(out['metrics']['common_tfs'], 20)
+        np.testing.assert_allclose(np.array(out['delta'])[:, 1], dy, atol=1e-7)
+        for i in (0, 3):
+            self.assertEqual(out['errors'][i], [None]*6)
+            self.assertEqual(out['proposal'][i], [None]*6)
+        with self.assertRaises(ValueError):
+            self.fit(centers=x[:-1])
 
     def test_single_large_track_does_not_drive_geometry(self):
         self.sample(n=100, bad_first=True)

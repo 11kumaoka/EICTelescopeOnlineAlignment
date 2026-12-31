@@ -2,6 +2,7 @@
 #include "MosaixRecovery.h"
 #include "../algorithms/tracking/MosaixCkfDiagnostics.h"
 #include <algorithm>
+#include <bit>
 #include <iostream>
 #include <stdexcept>
 #include <vector>
@@ -22,6 +23,26 @@ int main() {
     auto r=Finder::find(h,cfg);
     check(r.size()==1 && r[0].hitIds.size()==6 && r[0].commonHitIds.size()==6,"one track");
     pass("six layer inclined trajectory");
+  }
+  {
+    // Timeframe splitting, then seed search with physical layer IDs preserved.
+    for (unsigned mask : {0x0fu, 0x1fu, 0x3fu, 0x7fu, 0x77u, 0x55u}) {
+      auto c = cfg;
+      c.nLayers = std::bit_width(mask);
+      c.trackingLayers = std::popcount(mask);
+      c.minCoincidentLayers = c.minTrackHits = c.trackingLayers;
+      std::vector<Hit> hits;
+      for (size_t l = 0; l < c.nLayers; ++l)
+        if (mask & (1u << l))
+          hits.push_back(hit(l, l, 0.4*l, -0.15*l, l+1 == c.nLayers ? 50000 : 0));
+      const auto events = Finder::findTimeClusters(hits, c);
+      check(events.size() == 1 && events[0].nLayers == c.trackingLayers, "time cluster layer count");
+      const auto seeds = Finder::seedPaths(hits, c, true);
+      check(seeds.size() == 1 && seeds[0] == events[0].hitIds, "seed layer count");
+      hits.pop_back();
+      check(Finder::seedPaths(hits, c, true).empty(), "minimum seed layers");
+    }
+    pass("four through seven physical layers and sparse tracking masks");
   }
   {
     auto r=Finder::find({hit(0,0,0),hit(1,2,1),hit(2,5,2.5)},cfg);
@@ -238,9 +259,18 @@ int main() {
     std::vector<Hit> h{hit(0,0,0),hit(1,1,0),hit(2,2,0),hit(3,3,0),hit(4,1,-2.5)};
     const std::vector<std::vector<size_t>> want{{0,1,2,3},{0,2,3,4}};
     check(Finder::seedPaths(h,wide,true)==want, "four-point recovery in a small event");
-    wide.nLayers=5;
-    check(Finder::seedPaths(h,wide,true)==Finder::seedPaths(h,wide,false),
-          "other detector configurations unchanged");
+    for (size_t n = 4; n <= 7; ++n) {
+      wide.nLayers=n;
+      check(Finder::seedPaths(h,wide,true)==want, "variable geometry second choice");
+      wide.shortSeeds=false;
+      check(Finder::seedPaths(h,wide,true)==(n == 4 ? want : Finder::seedPaths(h,wide,false)),
+            "full-length alternatives follow layer count");
+      wide.shortSeeds=true;
+    }
+    wide.trackingLayers=4;
+    wide.shortSeeds=false;
+    for (auto& p : h) p.layer *= 2;
+    check(Finder::seedPaths(h,wide,true)==want, "sparse four-of-seven second choice");
     pass("short alternatives with fewer than six input hits");
   }
   {

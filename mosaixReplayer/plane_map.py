@@ -1,5 +1,6 @@
 """Translate DAQ input identities once, before decoding or synchronizing MXCR."""
 from geometry.mosaix.planes import plane_order
+from .mxcr_tf import layer_ids
 
 
 def logical_rows(config, key):
@@ -8,9 +9,11 @@ def logical_rows(config, key):
         if any('plane' in row for row in rows):
             raise ValueError('Physical plane inputs require daq_planes in beam order')
         return rows
-    order = plane_order(config['daq_planes'])
-    if 'plane_to_layer' in config or config.get('active_layers', list(range(6))) != list(range(6)):
-        raise ValueError('Use one six-plane assignment without a second mapping')
+    geometry = plane_order(config['daq_planes'])
+    active = layer_ids(config.get('active_layers', range(len(geometry))))
+    if 'plane_to_layer' in config or active[-1] >= len(geometry):
+        raise ValueError('Use one DAQ assignment covering all active geometry layers')
+    order = tuple(geometry[i] for i in active)
     physical = {}
     for row in rows:
         plane = row.get('plane')
@@ -28,7 +31,7 @@ def logical_rows(config, key):
         if len(pairs) != len(order) or set(pairs) != expected:
             raise ValueError('DAQ plane endpoints differ between sources and layers')
     # The endpoint, chip, raw file, GTA permutation and timing settings stay together.
-    return [dict(physical[p], layer=i) for i, p in enumerate(order)]
+    return [dict(physical[p], layer=i) for i, p in zip(active, order)]
 
 
 def check_chip(layer, header, expected):

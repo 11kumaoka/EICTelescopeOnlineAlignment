@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 
 from calibration.alignment.mosaix import model, unit
 from calibration.alignment.mosaix_approval import read
+from geometry.mosaix import LAYERS, MIN_LAYERS, MAX_LAYERS
 from research_common import digest
 
 
@@ -47,12 +48,13 @@ def history(box):
     return versions, applied, rollbacks
 
 
-def layers(result, output):
+def layers(result, output, layer_count=LAYERS):
     # Arrays are global XYZ. Fixed planes and unestimated axes remain null.
+    require(MIN_LAYERS <= layer_count <= MAX_LAYERS, 'geometry layer count')
     rows = [dict(layer=i, translation_mm=[None]*3, translation_error_mm=[None]*3,
                  rotation_rad=[None]*3, rotation_error_rad=[None]*3,
                  cumulative_mm=output['cumulative_mm'][str(i)] if output else None)
-            for i in range(6)]
+            for i in range(layer_count)]
     if result['status'] in ('fitted', 'fitted_with_warnings'):
         labels = model(result.get('identity', {}))
         estimates = result['estimates']
@@ -60,6 +62,7 @@ def layers(result, output):
                 'fit labels')
         for e in estimates:
             layer, axis = labels[e['label']]
+            require(layer < layer_count, 'fit outside geometry')
             require((layer, axis, unit(axis)) == (e['layer'], e['axis'], e['unit'])
                     and all(type(e[k]) in (int, float) and math.isfinite(e[k]) for k in ('value', 'error'))
                     and e['error'] > 0,
@@ -72,7 +75,7 @@ def layers(result, output):
     return rows
 
 
-def batch_summary(path, m, jobs, versions, applied, rollbacks):
+def batch_summary(path, m, jobs, versions, applied, rollbacks, layer_count=LAYERS):
     v, n = m['version'], m['batch_sequence']
     stem = f'v{v}-batch-{n}'
     count = len(m['events'])
@@ -106,13 +109,15 @@ def batch_summary(path, m, jobs, versions, applied, rollbacks):
                 snapshot_sha256=m['snapshot_sha256'], binary_sha256=m['binary_sha256'],
                 record_count=count, fit_tracks=count if full else 0, fit_status=result['status'],
                 pede_status=result.get('pede_status'), message=result.get('error') or result.get('warning'),
-                applied=bool(target), output_version=out_version, layers=layers(result, output),
+                applied=bool(target), output_version=out_version, layers=layers(result, output, layer_count),
                 rollback=rollbacks.get(out_version))
 
 
 def collect(root, *, fit_only=False):
     directory = root/'mille'
     box = root/'mailbox'
+    geometry = root/'geometry.json'
+    layer_count = len(read(geometry)['layer_x_mm']) if geometry.exists() else LAYERS
     if fit_only:
         require(not box.exists(), 'fit-only run with mailbox')
         versions, applied, rollbacks = {}, {}, {}
@@ -135,7 +140,7 @@ def collect(root, *, fit_only=False):
         require(m['schema'] == 'mosaix-versioned-mille-batch-v1' and
                 snapshots[m['version']] == m['snapshot_sha256'], path)
         counts[m['version']] -= m['accepted_tracks']
-        batch = batch_summary(path, m, jobs, versions, applied, rollbacks)
+        batch = batch_summary(path, m, jobs, versions, applied, rollbacks, layer_count)
         bid = batch['batch_id']
         require(bid and bid not in batches, path)
         batches[bid] = batch

@@ -1,5 +1,6 @@
 // MOSAIX-specific plugin; separate from the existing SVT tracking plugin.
 #include "TimeframeSplitter.h"
+#include "../MosaixLayout.h"
 #include "MosaixTimeframeSelectionFactory.h"
 #include "MosaixSeed_factory.h"
 #include "../alignment/AlignmentContextFactory.h"
@@ -35,6 +36,7 @@ class MosaixHitReconstructionFactory
   Output<mosaix::MosaixClusterLinks> m_links{this};
   Output<mosaix::MosaixMaskedHits> m_masked{this};
   std::shared_ptr<const mosaix::MosaixPixelMask> m_mask;
+  unsigned m_layerCount = mosaix_layers::legacyCount;
   Service<DD4hep_service> m_geoSvc{this};
   Service<AlgorithmsInit_service> m_algorithmsInit{this};
   std::unique_ptr<Algorithm> m_algorithm;
@@ -46,6 +48,7 @@ public:
 
   void Configure() {
     std::lock_guard lock(s_geometryMutex);
+    m_layerCount = mosaix_layers::configured(GetApplication()->GetJParameterManager());
     m_algorithm = std::make_unique<Algorithm>(GetPrefix());
     m_algorithm->level(static_cast<algorithms::LogLevel>(logger()->level()));
     m_algorithm->applyConfig(config());
@@ -79,6 +82,8 @@ public:
 
   void Process(int32_t, uint64_t) {
     if (m_selection().size() != 1) throw std::runtime_error("Expected one MOSAIX TF selection");
+    if (!m_timeframe().empty() && (m_timeframe().front()->activeLayerMask >> m_layerCount))
+      throw std::runtime_error("MXTF active layer outside the MOSAIX geometry");
     if (!m_selection().front()->accepted) {
       // JOmniFactory publishes the empty RecHit collection for this parent.
       if (config().enableClustering) m_links().push_back(new mosaix::MosaixClusterLinks);
@@ -134,7 +139,8 @@ public:
     std::string path;
     app->SetDefaultParameter("MosaixSplitting:MosaixHitReconstruction:pixel_mask_file", path,
                              "JSON array of masked MOSAIX pixel addresses");
-    m_mask = std::make_shared<const mosaix::MosaixPixelMask>(mosaix::loadPixelMask(path));
+    const auto layers = mosaix_layers::configured(app->GetJParameterManager());
+    m_mask = std::make_shared<const mosaix::MosaixPixelMask>(mosaix::loadPixelMask(path, layers));
   }
 
   void GenerateFactories(JFactorySet* factorySet) override {
@@ -172,6 +178,9 @@ extern "C" void InitPlugin(JApplication* app) {
   app->SetDefaultParameter("MosaixSplitting:reconstructOnly", reconstructOnly,
                            "Register parent hit reconstruction without unfolding PhysicsEvents");
   if (!reconstructOnly && !splitTimeframes) return;
+  unsigned layers = mosaix_layers::legacyCount;
+  app->SetDefaultParameter(mosaix_layers::parameter, layers, "Number of physical MOSAIX sensitive layers");
+  mosaix_layers::checkedCount(layers);
   mosaix::MosaixTimeframeSelectionFactory::install(app);
   if (reconstructOnly) {
     app->Add(new MosaixHitReconstructionGenerator(app));
@@ -191,6 +200,8 @@ extern "C" void InitPlugin(JApplication* app) {
   // Same wiring as JOmniUnfolderGeneratorT in the user's EICrecon
   // splitting.cc, without requiring that newer helper header in the image.
   auto* splitter=new eicrecon::telescope::splitting::TimeframeSplitter;
+  splitter->config().nLayers = layers;
+  if (layers == 4) splitter->config().minCoincidentLayers = 4;
   splitter->SetPrefix("MosaixTimeframeSplitter");
   splitter->WireInputs(JEventLevel::Timeslice, {},
                        {"EventHeader","MosaixRawHits","MosaixRecHits"},{},{});

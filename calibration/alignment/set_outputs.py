@@ -61,6 +61,9 @@ def verify(output, run, *, first_only=False, check_root=False):
     if progress["state"] != "COMPLETED" or progress["run_id"] != identity or not progress["sets"]:
         raise ValueError("Incomplete set alignment")
     initial = read(root/"initial.json")
+    layer_count = len(initial["geometry"]["layer_x_mm"])
+    if progress.get("layer_count", layer_count) != layer_count:
+        raise ValueError("Set progress layer count differs from geometry")
     if initial["calibration_id"] != "v0-"+geometry_hash(initial["geometry"]):
         raise ValueError("Initial geometry hash mismatch")
     known = {initial["calibration_id"]:geometry_hash(initial["geometry"])}
@@ -75,10 +78,11 @@ def verify(output, run, *, first_only=False, check_root=False):
                 or any(receipt[k] != v for k, v in row.items())
                 or receipt["root_sha256"] != digest(folder/"reconstructed.root")
                 or receipt["mask_sha256"] != initial["mask_sha256"]
+                or len(receipt["geometry"]["layer_x_mm"]) != layer_count
                 or receipt["geometry_hash"] != geometry_hash(receipt["geometry"])):
             raise ValueError(f"Inconsistent set output {index}")
         if progress.get("chi2_diagnostic_only"):
-            if (row["status"] == "STABLE" and not valid_residuals(row.get("stable_residuals"))
+            if (row["status"] == "STABLE" and not valid_residuals(row.get("stable_residuals"), layer_count)
                     or row["status"] != "STABLE" and "stable_residuals" in row
                     or any("stable_residuals" in step for step in row["history"])):
                 raise ValueError("Invalid final residual provenance")

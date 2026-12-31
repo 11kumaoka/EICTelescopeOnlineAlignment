@@ -48,7 +48,13 @@ void testRoundTrip() {
   require(deserializeMosaixCommonTimeframe(rawBuffer(0)).activeLayerMask == 63,
           "legacy TF lost six-layer default");
   requireRejected([] { serializeMosaixCommonTimeframe({0, {}, 0}); }, "zero mask accepted");
-  requireRejected([] { serializeMosaixCommonTimeframe({0, {}, 64}); }, "invalid mask accepted");
+  requireRejected([] { serializeMosaixCommonTimeframe({0, {}, 128}); }, "invalid mask accepted");
+  for (unsigned n = 4; n <= 7; ++n) {
+    const auto mask = static_cast<std::uint8_t>((1u << n) - 1);
+    const MosaixTimeframe frame{12, {{static_cast<std::uint8_t>(n - 1), 0, 0, 0, 0}}, mask};
+    require(deserializeMosaixCommonTimeframe(serializeMosaixCommonTimeframe(frame)) == frame,
+            "variable-plane MXTF round trip mismatch");
+  }
   requireRejected([] { serializeMosaixCommonTimeframe({0, {{3, 0, 0, 0, 0}}, 0x17}); },
                   "inactive hit accepted");
   MosaixTimeframe tf{0, {}};

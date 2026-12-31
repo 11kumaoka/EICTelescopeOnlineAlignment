@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 
 from calibration.alignment import mille, mosaix, mosaix_gauge, versioned_pede
+from geometry.mosaix import LAYERS, MAX_LAYERS, MIN_LAYERS
 from research_common import digest
 
 
@@ -100,7 +101,7 @@ def _sample(root, identity, mapping):
     for (tf, event), block in zip(selected, mille.records(path), strict=True):
         versioned_pede._check_rigid_rows(block, identity, mapping)
         if identity.get("max_outliers"):
-            mosaix.check_measurement_layers(event, block, mapping)
+            mosaix.check_measurement_layers(event, block, mapping, identity)
         if any(not all(math.isfinite(v) for v in (value, sigma, *local.values(), *cols.values()))
                or sigma <= 0 or not local.keys() <= {1, 2, 3, 4}
                for value, sigma, local, cols in block):
@@ -119,7 +120,7 @@ def _model(identity, x, mapping, stage):
     labels = [list(mapping)[i] for i in keys]
     q = mosaix_gauge.basis(identity, x)[keys]
     q = q[:, np.any(q != 0, axis=0)]
-    # Each constraint is specific to one axis. Never fix a reference sensor.
+    # Each constraint is specific to one axis. Fixed references need no extra gauge.
     equations = mosaix_gauge.steering(identity, x).split("Constraint 0.0\n")[1:]
     constraints = "".join("Constraint 0.0\n" + row for row in equations if int(row.split()[0]) in labels)
     if constraints.count("Constraint") != len(keys) - q.shape[1]:
@@ -155,7 +156,8 @@ def _pede(rows, labels, constraints, expected, errors, rank, build, timeout, sig
             constraints=constraints, presigma=0.)
         checked, reported = mosaix.parse_result(job/"millepede.res", {k: None for k in labels})
         log = (job/"millepede.log").read_text()
-        versioned_pede._check_multiplier_log(log, len(labels), rank)
+        if constraints:
+            versioned_pede._check_multiplier_log(log, len(labels), rank)
         if ("No rank defect of the symmetric matrix" not in log
                 or values != checked or digest(binary) != sha
                 or not np.allclose([reported[k]/sigma_scale for k in labels], errors, rtol=1.e-4, atol=0.)
@@ -275,15 +277,16 @@ def _sigma_scale(rows, keys, delta):
     return max(1., math.sqrt(worst/8.))
 
 
-def _result(stage, rows, rms):
+def _result(stage, rows, rms, n_geometry, n_tracking):
     parents = len({tf for tf, *_ in rows})
-    full_tfs = len({tf for tf, block, *_ in rows if len(block) == 12})
+    full_tfs = len({tf for tf, block, *_ in rows if len(block) == 2*n_tracking})
     dof = sum(len(block) - 4 for _, block, *_ in rows)
     metrics = dict(mille_ndf_sum=dof, chi2_ndf=sum(row[4] for row in rows)/dof if dof else None,
                    residual_rms_mm=rms, parent_tfs=parents, common_tfs=full_tfs, rank=None, condition_number=None,
                    cv_rms_gain_um=None, cv_rms_se_um=None, damping=None, pede_status=None, sigma_scale=None)
     return dict(status="unobservable", reason="", stage=stage, next_stage=stage, tracks=len(rows),
-                axes=[], labels=[], delta=[[0.]*6 for _ in range(6)], errors=[[None]*6 for _ in range(6)],
+                axes=[], labels=[], delta=[[0.]*6 for _ in range(n_geometry)],
+                errors=[[None]*6 for _ in range(n_geometry)],
                 covariance=[], metrics=metrics)
 
 
@@ -314,7 +317,8 @@ def _stage(rows, identity, mapping, x, build, timeout, rules, result):
         return np.array([rules[key][mapping[k][1]] for k in labels])
 
     metrics["max_error_by_axis"] = {
-        a: max(row[mosaix.AXES.index(a)] for row in result["errors"]) for a in result["axes"]}
+        a: float(max(error for key, error in zip(labels, errors) if mapping[key][1] == a))
+        for a in result["axes"]}
     weak = [a for a, error in metrics["max_error_by_axis"].items() if error > rules["max_error"][a]]
     if weak:
         raise _Weak("Unresolved parameter uncertainty for " + ", ".join(weak))
@@ -340,7 +344,7 @@ def _stage(rows, identity, mapping, x, build, timeout, rules, result):
         metrics["pede_status"] = status[0]
         # The proposal is the undamped fit, even for a small or rejected step.
         # Only delta below can move the geometry. Unfitted axes stay missing.
-        result["proposal"] = [[None]*6 for _ in range(6)]
+        result["proposal"] = [[None]*6 for _ in x]
         for k, value in zip(labels, delta):
             layer, axis = mapping[k]
             result["proposal"][layer][mosaix.AXES.index(axis)] = float(value)
@@ -378,17 +382,20 @@ def _evaluate(directory, layer_x_mm, build, stage, policy, timeout):
         raise ValueError("Invalid alignment stage")
     root = Path(directory).resolve()
     identity = mosaix.settings(root/"alignment.json")
-    if (identity.get("fixed_layers") != [] or identity.get("mode") != "xyzrxyz"
-            or identity["target_layers"] != list(range(6))):
-        raise ValueError("Set replay requires all six movable rigid layers")
     x = list(layer_x_mm)
+    active = identity.get("active_layers", list(range(LAYERS)))
+    fixed, targets = mosaix.layer_sets(identity)
+    if (identity.get("mode") != "xyzrxyz" or sorted(fixed + targets) != active
+            or not MIN_LAYERS <= len(x) <= MAX_LAYERS or max(active) >= len(x)
+            or any(not math.isfinite(v) for v in x) or not np.all(np.diff(x) > 0)):
+        raise ValueError("Set replay requires a rigid model covering the tracking layers in the geometry")
     mosaix_gauge.basis(identity, x)
     mapping = mosaix.model(identity)
     rows, rms = _sample(root, identity, mapping)
     trials = []
 
     def solve(level):
-        result = _result(level, rows, rms)
+        result = _result(level, rows, rms, len(x), len(active))
         try:
             _stage(rows, identity, mapping, x, build, timeout, rules, result)
         except _Weak as exc:
@@ -421,5 +428,5 @@ def diagnose_set(directory, layer_x_mm, *, stage=FOUR_AXIS, policy=None):
     """Exploratory linear prediction only. Never produce an applicable step."""
     out = _evaluate(directory, layer_x_mm, None, stage, policy, None)
     out["linear_status"] = out["status"]
-    out.update(status="diagnostic", delta=[[0.]*6 for _ in range(6)])
+    out.update(status="diagnostic", delta=[[0.]*6 for _ in out["delta"]])
     return out

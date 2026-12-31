@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../MosaixLayout.h"
+
 #include "MapChanges.h"
 #include "TrackStatistics.h"
 #include "TimeframeTracks.h"
@@ -24,6 +26,7 @@ struct SnapshotConfig {
   std::string runId;
   bool timing = false;
   int fullEvery = 1;
+  unsigned layerCount = mosaix_layers::legacyCount;
 };
 
 struct Snapshot {

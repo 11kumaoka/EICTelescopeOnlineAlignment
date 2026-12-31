@@ -14,7 +14,8 @@ namespace mosaix::monitoring {
 struct MonitoringState {
   std::mutex mutex;
   Snapshot totals;
-  std::array<std::unique_ptr<TH1D>, 6> x, y;
+  explicit MonitoringState(unsigned count = mosaix_layers::legacyCount) : x(count), y(count) {}
+  std::vector<std::unique_ptr<TH1D>> x, y;
   std::unique_ptr<TH1D> chi2, ratio, ndf, measurements, multiplicity;
 
   struct Pending {
@@ -32,6 +33,8 @@ struct MonitoringState {
   }
 
   void checkMask(unsigned mask) {
+    if (!mask || mask >> x.size())
+      throw std::runtime_error("MOSAIX monitoring mask exceeds detector layout");
     if (totals.activeLayerMask && totals.activeLayerMask != mask)
       throw std::runtime_error("MOSAIX active layer mask changed during monitoring");
     totals.activeLayerMask = mask;

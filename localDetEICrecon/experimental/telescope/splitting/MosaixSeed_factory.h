@@ -2,6 +2,7 @@
 
 #include "MosaixCandidatePaths.h"
 #include "MosaixRecovery.h"
+#include <bit>
 
 #include <edm4eic/TrackParametersCollection.h>
 #include <edm4eic/TrackSeedCollection.h>
@@ -96,7 +97,8 @@ public:
       HitGroup group;
       for (const auto i : path) {
         const auto layer = paths.layers.at(i);
-        if (layer >= 6 || !group.emplace(layer, hits->at(i)).second)
+        if (layer >= mosaix_layers::maxCount || !(paths.activeLayerMask & (1u << layer)) ||
+            !group.emplace(layer, hits->at(i)).second)
           throw std::runtime_error("MOSAIX seed path repeats a layer or has an invalid layer");
       }
       if (group.size() < 3) throw std::runtime_error("MOSAIX seed path has fewer than three layers");
@@ -121,7 +123,8 @@ public:
     auto search = *paths.seedSearch;
     bool recover = false;
 #ifdef MOSAIX_RUN93_FULL_SEARCH
-    if (paths.activeLayerMask==0x3f) {
+    search.trackingLayers = std::popcount(paths.activeLayerMask);
+    if (search.trackingLayers >= 4) {
       const auto recovery = MosaixRecovery::configured();
       recover = recovery.extraSeeds;
       search.shortSeeds = recovery.shortSeeds;

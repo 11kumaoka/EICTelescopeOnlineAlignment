@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../MosaixLayout.h"
+
 #include <algorithm>
 #include <array>
 #include <fstream>
@@ -38,7 +40,7 @@ inline std::vector<int> mosaixLayers(const nlohmann::json& values) {
   std::vector<int> result;
   if (!values.is_array() || values.empty()) throw std::invalid_argument("Missing MOSAIX layers");
   for (const auto& v : values) {
-    if (!v.is_number_integer() || v < 0 || v >= 6) throw std::invalid_argument("Invalid MOSAIX layer");
+    if (!v.is_number_integer() || v < 0 || v >= mosaix_layers::maxCount) throw std::invalid_argument("Invalid MOSAIX layer");
     result.push_back(v.get<int>());
   }
   std::sort(result.begin(),result.end());
@@ -106,19 +108,21 @@ inline nlohmann::json mosaixSettings(const std::string& path) {
     throw std::invalid_argument("Invalid MOSAIX alignment configuration");
   auto targets = mosaixTargets(config);
   auto fixed = mosaixFixedLayers(config);
+  const auto active = mosaixActiveLayers(config);
   Json fields = Json::object();
   if (config.contains("min_layers")) {
-    if (!config.at("min_layers").is_number_integer() || config.at("min_layers") != 5 ||
-        mosaixActiveLayers(config).size() != 6)
-      throw std::invalid_argument("min_layers requires five of six MOSAIX layers");
-    fields["min_layers"] = 5;
+    const auto& minimum = config.at("min_layers");
+    if (!minimum.is_number_integer() || minimum < 4 || minimum >= active.size())
+      throw std::invalid_argument("min_layers must be at least four and below the tracking layer count");
+    fields["min_layers"] = minimum;
   }
   if (config.contains("require_endpoints")) {
     if (!config.at("require_endpoints").is_boolean())
       throw std::invalid_argument("require_endpoints must be boolean");
     if (config.at("require_endpoints").get<bool>()) {
-      if (!fields.contains("min_layers") || (!fixed.empty() && fixed != std::vector<int>{0,5}))
-        throw std::invalid_argument("require_endpoints requires min_layers=5 and both endpoints as references or no fixed layer");
+      if (!fields.contains("min_layers") ||
+          (!fixed.empty() && fixed != std::vector<int>{active.front(),active.back()}))
+        throw std::invalid_argument("require_endpoints needs a minimum and both endpoints as references or no fixed layer");
       fields["require_endpoints"] = true;
     }
   }
@@ -126,12 +130,12 @@ inline nlohmann::json mosaixSettings(const std::string& path) {
     const auto& limit = config.at("max_outliers");
     if (!limit.is_number_integer() || (limit != 0 && limit != 1) ||
         (limit == 1 && !fields.contains("require_endpoints")))
-      throw std::invalid_argument("max_outliers=1 requires five of six layers including both endpoints");
+      throw std::invalid_argument("max_outliers=1 requires both endpoints and room for a missing layer");
     if (limit == 1) fields["max_outliers"] = 1;
   }
   if (mode!="yz" || fixed.empty()) fields["mode"]=mode;
   // Keep the historical identity byte-for-byte for existing runs.
-  if (config.contains("active_layers")) fields["active_layers"] = mosaixActiveLayers(config);
+  if (config.contains("active_layers")) fields["active_layers"] = active;
   if (fixed!=std::vector<int>{0,5} || config.contains("target_layers") || config.contains("active_layers")) {
     fields["fixed_layers"]=fixed;
     fields["target_layers"]=targets;

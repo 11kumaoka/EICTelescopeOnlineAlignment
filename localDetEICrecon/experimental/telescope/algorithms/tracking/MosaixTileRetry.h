@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LGPL-3.0-or-later
 #pragma once
 
+#include "../../MosaixLayout.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -43,8 +44,13 @@ struct MosaixTileRetry {
     return true;
   }
 
-  bool eligible() const {
-    return crossesEdge && (measurements.size() == 4 || measurements.size() == 5);
+  static bool retryLength(std::size_t size, unsigned physicalLayers) {
+    // Preserve the established four/five-point paths, plus six-of-seven seeds.
+    return size >= 4 && size <= physicalLayers && (size <= 5 || size < physicalLayers);
+  }
+
+  bool eligible(unsigned physicalLayers = mosaix_layers::legacyCount) const {
+    return crossesEdge && retryLength(measurements.size(), physicalLayers);
   }
 
   bool coveredBy(const std::vector<std::size_t>& used) const {

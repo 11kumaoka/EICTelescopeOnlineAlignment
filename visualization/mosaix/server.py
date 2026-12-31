@@ -68,7 +68,7 @@ def sensor_bounds(root):
         geometry = Geometry()
     width, height, _ = geometry.tile_size_mm
     bounds = []
-    for layer in range(LAYERS):
+    for layer in range(geometry.layer_count):
         tiles = [geometry.tile_pose(layer, i) for i in range(TILES)]
         corners = [tile.apply((sx * width / 2, sy * height / 2, 0))
                    for tile in tiles for sx, sy in product((-1, 1), repeat=2)]
@@ -152,7 +152,7 @@ def planes_script(planes, bounds, set_mode=False, intervals=None):
             f"window.mosaixIntervals = {json.dumps({**REFRESH_DEFAULTS, **(intervals or {})})};")
 
 
-def validate_mask(command):
+def validate_mask(command, layer_count=LAYERS):
     if not isinstance(command, dict) or set(command) != {"session", "revision", "pixels"}:
         raise ValueError
     if type(command["revision"]) is not int or not isinstance(command["session"], str):
@@ -160,7 +160,7 @@ def validate_mask(command):
     pixels = command["pixels"]
     if not isinstance(pixels, list) or len(pixels) > 2048:
         raise ValueError
-    limits = dict(layer=6, tile=12, column=156, row=444)
+    limits = dict(layer=layer_count, tile=12, column=156, row=444)
     seen = set()
     for pixel in pixels:
         if not isinstance(pixel, dict) or pixel.keys() != limits.keys():
@@ -310,7 +310,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_content_type() != "application/json" or not 0 < size <= 262144:
                 return self.send_error(400)
             command = json.loads(self.rfile.read(size))
-            validate_mask(command)
+            validate_mask(command, len(self.bounds) if self.bounds else LAYERS)
         except (ValueError, RecursionError):
             return self.send_error(400)
         try:
@@ -452,8 +452,9 @@ def main():
         mapping = args.window_log.parent / 'daq_planes.json'
         if mapping.exists() and plane_order(json.loads(mapping.read_text())['daq_planes']) != planes:
             parser.error("Window log and snapshots have different DAQ mappings")
-    handler = partial(Handler, planes=planes, intervals=dict(args.refresh), bounds=sensor_bounds(args.snapshots.resolve().parent),
-                      windows=WindowMonitor(args.window_log), directory=args.snapshots.resolve(),
+    bounds = sensor_bounds(args.snapshots.resolve().parent)
+    handler = partial(Handler, planes=planes, intervals=dict(args.refresh), bounds=bounds,
+                      windows=WindowMonitor(args.window_log, layer_count=len(bounds)), directory=args.snapshots.resolve(),
                       runs=[p.resolve() for p in args.alignment_run])
     with ThreadingHTTPServer(("127.0.0.1", args.port), handler) as http:
         print(f"http://127.0.0.1:{http.server_port}/", flush=True)

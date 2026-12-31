@@ -9,12 +9,13 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
+from calibration.alignment.mosaix import layer_sets
 from calibration.alignment.mosaix_envelope import fit_air_envelope
 from calibration.mosaix_tf_audit import unsigned
 from calibration.reconstruction.mosaix import alignment_selection, reconstruct, split_parameters
 from calibration.reconstruction.mosaix_podio import verify_frame
 from calibration.reconstruction.set_residuals import HIST_BINS, HIST_LIMIT_UM
-from geometry.mosaix import Geometry, LAYERS, TILES
+from geometry.mosaix import Geometry, LAYERS, MIN_LAYERS, TILES
 from geometry.mosaix.model import finite_vector
 from geometry.transforms import multiply, rotation_exp, rotation_log, transpose
 from research_common import REPO, digest, write_json
@@ -40,31 +41,60 @@ def _center(model, layer):
 
 def layer_x_mm(geometry):
     model = _corrected(geometry)
-    return [_center(model, i)[0] for i in range(LAYERS)]
+    return [_center(model, i)[0] for i in range(model.layer_count)]
 
 
-def compose(geometry, delta):
-    """Apply six global [dx,dy,dz,rx,ry,rz] increments in mm and radians."""
-    if len(delta) != LAYERS:
-        raise ValueError('Expected a correction for each of the six MOSAIX layers')
+def compose(geometry, delta, *, target_layers=None):
+    """Apply a global [dx,dy,dz,rx,ry,rz] increment to each installed layer."""
+    if len(delta) != len(geometry['layer_x_mm']):
+        raise ValueError('Expected one correction per MOSAIX geometry layer')
     current, nominal = _corrected(geometry), Geometry(geometry)
     result = deepcopy(geometry)
-    updates = {}
+    updates = (result.get('updates') or [{}])[0]
     result['updates'] = [updates]
-    result['layer_x_mm'] = []
     for i, change in enumerate(delta):
         finite_vector(change, 6, 'global layer correction')
+        if target_layers is not None and i not in target_layers:
+            if any(change):
+                raise ValueError('Attempted to move a fixed or inactive MOSAIX layer')
+            # Preserve the exact stored pose, including any initial survey correction.
+            continue
         frame = current.layer_pose(i).updated(rotation_exp(change[3:]), change[:3], _center(current, i))
         # Move the Air module along X too, so even large longitudinal changes
         # do not inflate the module or cross into the next bounding tube.
         x, y, z = frame.translation
-        result['layer_x_mm'].append(x)
+        result['layer_x_mm'][i] = x
         relative = multiply(frame.rotation, transpose(nominal.layer_pose(i).rotation))
         updates[str(i)] = dict(translation_mm=[0., y, z], rotation_vector_rad=list(rotation_log(relative)))
     return fit_air_envelope(result)
 
 
-def _rebase(stream, target, first_tf, count):
+def alignment_layout(config, layer_count):
+    """Keep the original MXTF mask distinct from the tracking and fit masks."""
+    readout = config.get('active_layers', list(range(layer_count)))
+    tracking = config.get('tracking', {}).get('layers', readout)
+    for values, allowed in ((readout, range(layer_count)), (tracking, readout)):
+        if (not isinstance(values, list) or len(values) < MIN_LAYERS
+                or any(type(i) is not int or i not in allowed for i in values)
+                or len(set(values)) != len(values)):
+            raise ValueError('Set replay needs distinct tracking layers present in readout and geometry')
+    tracking = sorted(tracking)
+    count = len(tracking)
+    # Preserve historical stand-alone replays without an acquisition config.
+    selection = config.get('alignment', dict(min_layers=max(MIN_LAYERS, count - 1),
+                                             require_endpoints=count > MIN_LAYERS,
+                                             max_outliers=int(count > MIN_LAYERS)))
+    fixed = selection.get('fixed_layers', [])
+    if selection.get('mode', 'xyzrxyz') != 'xyzrxyz' or not isinstance(fixed, list):
+        raise ValueError('Track Set replay requires rigid xyzrxyz alignment and a reference list')
+    alignment = dict(schema='mosaix-layer-rigid-v1', active_layers=tracking,
+                     target_layers=[i for i in tracking if i not in fixed], fixed_layers=fixed,
+                     mode='xyzrxyz', **alignment_selection(selection, layer_count=count))
+    layer_sets(alignment)
+    return sum(1 << i for i in readout), sum(1 << i for i in tracking), alignment
+
+
+def _rebase(stream, target, first_tf, count, readout_mask=(1 << LAYERS) - 1):
     """Copy a complete slice, changing only the sender's local TF number."""
     n = 0
     with stream.open('rb') as rows, target.open('x') as out:
@@ -72,8 +102,9 @@ def _rebase(stream, target, first_tf, count):
             row = json.loads(raw)
             if n >= count or unsigned(row['timeframe_id']) != first_tf + n:
                 raise ValueError('Non-contiguous or extra MOSAIX parent in track set')
-            if row.get('active_layer_mask', 63) != 63 or not isinstance(row['hits'], list):
-                raise ValueError('Set replay requires six active layers and an MXTF hit array')
+            if (row.get('active_layer_mask', (1 << LAYERS) - 1) != readout_mask
+                    or not isinstance(row['hits'], list)):
+                raise ValueError('Set replay requires the original readout mask and an MXTF hit array')
             row['timeframe_id'] = n
             out.write(json.dumps(row, allow_nan=False, separators=(',', ':')) + '\n')
             n += 1
@@ -113,21 +144,26 @@ def _accumulate_residuals(histograms, surfaces, tracks):
                 _fill_residual(histograms[axis][layer], 1000 * (direction[0] * u + direction[1] * v))
 
 
-def _statistics(directory, count, run_number, *, stable_model=None):
+def _statistics(directory, count, run_number, *, stable_model=None, layer_count=LAYERS, alignment=None):
     """Check the ACTS and Mille journals, including children with no selected tracks."""
     accepted = resolved = acts_ndf_sum = 0
     chi2, ratios, squares, fingerprints = [], [], [], []
     surface_map = directory / 'mille/surfaces.json'
     mapping = json.loads(surface_map.read_bytes()) if surface_map.exists() else []
     layers = {s['surface']: s['layer'] for s in mapping}
+    if any(type(i) is not int or not 0 <= i < layer_count for i in layers.values()):
+        raise ValueError('Track surface outside MOSAIX geometry')
+    alignment = alignment or dict(active_layers=list(range(layer_count)), min_layers=max(MIN_LAYERS, layer_count-1))
+    maximum = len(alignment['active_layers'])
+    minimum = alignment.get('min_layers', maximum)
     if stable_model is not None:
         if not mapping or len(layers) != len(mapping):
             raise ValueError('Missing or duplicate stable track surface mapping')
         surfaces = {s['surface']: (s['layer'], stable_model.tile_pose(s['layer'], s['tile']).rotation)
                     for s in mapping}
         histograms = {axis: [dict(count=0, sum=0., sum_squares=0., bins=[0] * (HIST_BINS + 2))
-                             for _ in range(LAYERS)] for axis in 'xy'}
-    layer_chi2 = [[] for _ in range(LAYERS)]
+                             for _ in range(layer_count)] for axis in 'xy'}
+    layer_chi2 = [[] for _ in range(layer_count)]
     decisions = Counter()
     events = {}
     track_path = directory / 'tracks.jsonl'
@@ -148,7 +184,7 @@ def _statistics(directory, count, run_number, *, stable_model=None):
                 _accumulate_residuals(histograms, surfaces, row['resolvedTracks'])
             accepted += len(tracks)
             for i, track in enumerate(tracks):
-                if track['chi2'] < 0 or len(track['states']) not in (5, 6):
+                if track['chi2'] < 0 or not minimum <= len(track['states']) <= maximum:
                     raise ValueError('Invalid selected ACTS track')
                 # Worker scheduling can change event order, never the selected
                 # measurements, fitted states, outliers or per-track statistics.
@@ -317,16 +353,12 @@ def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, fir
     unfolder = dict(config.get('unfolder', dict(event_identification='time', min_track_hits=3,
                                                 search_time_ns=50000, search_window_range=1)))
     unfolder.update(max_residual=seed_mm, preferred_seed_residual_mm=preferred_mm)
-    selection = config.get('alignment', dict(min_layers=5, require_endpoints=True, max_outliers=1))
-    alignment = dict(schema='mosaix-layer-rigid-v1', active_layers=list(range(LAYERS)),
-                     target_layers=list(range(LAYERS)), fixed_layers=[], mode='xyzrxyz',
-                     **alignment_selection(selection))
+    readout_mask, tracking_mask, alignment = alignment_layout(config, model.layer_count)
     write_json(directory / 'alignment.json', alignment)
-    # Replay always selects the six layers, with a single local geometry version.
     replay_config = dict(unfolder=unfolder, tracking=tracking, clustering=config.get('clustering', True),
                          integration_window_ps=width, max_raw_hits_per_tf=hit_limit)
     params = split_parameters(replay_config, pixel_mask=mask, alignment_file=directory / 'alignment.json',
-                              layer_mask=(1 << LAYERS) - 1)
+                              layer_mask=tracking_mask, layer_count=model.layer_count)
     params['MosaixMille:versioned'] = 0
     options = [f'-P{k}={v}' for k, v in params.items()]
     # Omit the unused branch dump only for ephemeral trials. Final replay
@@ -349,13 +381,13 @@ def replay(directory, stream, geometry, mask, *, run_id, run_number, set_id, fir
                         f'-PMosaixTimeframeSplitter:parent_audit={directory}/parents.jsonl'])
     with TemporaryDirectory(dir=directory) as temp:
         local = Path(temp) / 'wire.jsonl'
-        _rebase(Path(stream), local, first_tf, count)
+        _rebase(Path(stream), local, first_tf, count, readout_mask)
         reconstruct(build, provider, directory, local, count, cut, workers=workers, extra=options,
                     mxtf=True, run_id=run_id, run_number=run_number, recovery=recovery,
-                    integration_window_ps=width,
+                    integration_window_ps=width, layer_count=model.layer_count,
                     write_podio=final, child_audit=final or tracking_variant is not None,
                     enhanced_tracking=True if tracking_variant is None else tracking_variant)
-    stats = _statistics(directory, count, run_number,
+    stats = _statistics(directory, count, run_number, layer_count=model.layer_count, alignment=alignment,
                         stable_model=model if final and status == 'STABLE' else None)
     if final:
         examples = config.get('monitoring', {}).get('example_events', [])

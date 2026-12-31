@@ -30,7 +30,8 @@ public:
   }
 
   // Called by the snapshot writer under the same lock as histogram updates.
-  bool update(const std::filesystem::path& directory, std::uint64_t frames) {
+  bool update(const std::filesystem::path& directory, std::uint64_t frames,
+              unsigned layers = mosaix_layers::legacyCount) {
     try {
       const auto path = directory / "monitoring_pixel_mask.json";
       if (!std::filesystem::is_regular_file(std::filesystem::symlink_status(path)) ||
@@ -45,6 +46,7 @@ public:
         if (!p.is_object() || p.size() != 4) return false;
         for (auto key : {"layer", "tile", "column", "row"})
           if (!p.at(key).is_number_unsigned()) return false;
+        if (p.at("layer") >= layers) return false;
         selected.insert(eic::telescope::streaming::mosaixCellID(
             p.at("layer"), p.at("tile"), p.at("column"), p.at("row")));
       }

@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 
+from geometry.mosaix.cellid import MAX_LAYERS
 from .mxcr import FormatError, Record, ReadoutStatusRecord, decode
 
 
@@ -31,7 +32,7 @@ class LocalClock:
 
     def __init__(self, layer, audit, *, lag=4, max_records=300_000,
                  max_bytes=32 << 20, profile='plane0-20261217'):
-        if (type(layer) is not int or not 0 <= layer < 6 or type(lag) is not int
+        if (type(layer) is not int or not 0 <= layer < MAX_LAYERS or type(lag) is not int
                 or not 0 <= lag < 128 or any(type(v) is not int or v <= 0
                                              for v in (max_records, max_bytes))):
             raise ValueError('Invalid plane, reorder bound or buffer limit')

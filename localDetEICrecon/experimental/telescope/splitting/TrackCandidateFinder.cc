@@ -252,7 +252,10 @@ std::vector<std::vector<size_t>> TrackCandidateFinder::seedPaths(
   std::vector<std::vector<size_t>> seeds;
   std::vector<std::vector<size_t>> deferred;
   std::set<std::vector<size_t>> seen;
-  const size_t minAlternative = cfg.shortSeeds ? 4 : 6;
+  const size_t fullLength = cfg.trackingLayers ? cfg.trackingLayers : cfg.nLayers;
+  if (fullLength > cfg.nLayers)
+    throw std::invalid_argument("MOSAIX tracking layer count exceeds geometry");
+  const size_t minAlternative = cfg.shortSeeds ? 4 : fullLength;
   auto collect = [&](const ConfigT& pass, bool secondChoice) {
     // Deduplicate independently in each search. Replacing the original
     // search would lose good paths during the shared-core suppression.
@@ -261,7 +264,7 @@ std::vector<std::vector<size_t>> TrackCandidateFinder::seedPaths(
         if (secondChoice && path->size()<minAlternative) continue;
         // A short alternative at the preferred radius can be an original
         // seed at full radius. Let all original paths claim their IDs first.
-        if (secondChoice && path->size()<6) {
+        if (secondChoice && path->size()<fullLength) {
           deferred.push_back(*path);
           continue;
         }
@@ -271,7 +274,7 @@ std::vector<std::vector<size_t>> TrackCandidateFinder::seedPaths(
   };
   auto searchRadius = [&](const ConfigT& pass) {
     collect(pass, false);
-    if (recover && pass.nLayers==6 && hits.size()>=minAlternative) collect(pass, true);
+    if (recover && fullLength>=4 && hits.size()>=minAlternative) collect(pass, true);
   };
   if (cfg.preferredSeedResidual != 0.) {
     if (!(cfg.preferredSeedResidual > 0. && cfg.preferredSeedResidual < cfg.maxResidual))

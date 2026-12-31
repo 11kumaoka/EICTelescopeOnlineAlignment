@@ -30,6 +30,8 @@ ConvertedMosaixTimeframe convertMosaixTimeframe(
   validateMosaixConversionOptions(options);
   constexpr std::uint64_t psPerSecond = 1'000'000'000'000ULL;
   ConvertedMosaixTimeframe result;
+  if (!input.activeLayerMask || input.activeLayerMask > mosaix_layers::maxMask)
+    throw std::runtime_error("invalid MOSAIX active layer mask");
   result.info.index = input.timeframeId;
   result.info.activeLayerMask = input.activeLayerMask;
   result.info.timeBasis = MosaixTimeframeInfo::TimeBasis::TfRelativeWindow;
@@ -45,6 +47,8 @@ ConvertedMosaixTimeframe convertMosaixTimeframe(
 
   edm4eic::RawTrackerHitCollection hits;
   for (const auto& source : input.hits) {
+    if (source.layer >= mosaix_layers::maxCount || !(input.activeLayerMask & (1u << source.layer)))
+      throw std::runtime_error("MOSAIX hit outside active layer mask");
     const auto startPs = std::uint64_t(source.window) * options.integrationWindowPs;
     auto hit = hits.create();
     hit.setCellID(mosaixCellID(source.layer, source.tile, source.column, source.row));
@@ -62,7 +66,7 @@ ConvertedMosaixTimeframe convertMosaixTimeframe(
   nlohmann::json audit = {
       {"schema", "mosaix-common-tf-v1"}, {"time_basis", "tf_relative_window"},
       {"timeframe_id", input.timeframeId}, {"integration_window_ps", options.integrationWindowPs}};
-  if (input.activeLayerMask != 0x3f)
+  if (input.activeLayerMask != mosaix_layers::legacyMask)
     audit["active_layer_mask"] = input.activeLayerMask;
   result.frame.putParameter("MosaixTimeframe", audit.dump());
   return result;

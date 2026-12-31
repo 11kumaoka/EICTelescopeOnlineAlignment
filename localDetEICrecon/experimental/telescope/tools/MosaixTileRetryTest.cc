@@ -68,6 +68,7 @@ int main() {
   check(matches.covers(r), "already reconstructed path would be retried");
   check(matches.duplicate({1,2,3,4,5}, {}, true), "retry duplicated original");
   check(r.add(6, 106, true, true) && !r.eligible(), "six-point retry");
+  check(r.eligible(7) && !r.eligible(5), "six-point retry requires a seven-plane geometry");
   MosaixTileRetry shortPath;
   for (unsigned i=1; i<=3; ++i) check(shortPath.add(i, 100+i, i!=1, true), "short seed hit");
   check(!shortPath.eligible(), "three-point retry");

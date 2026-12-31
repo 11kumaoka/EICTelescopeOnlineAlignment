@@ -8,13 +8,14 @@ from math import floor, isfinite, sqrt
 from statistics import median
 from time import monotonic
 
+from geometry.mosaix.cellid import LAYERS, MAX_LAYERS, MIN_LAYERS
 from .mxcr import decode
 from .mxcr_local_time import LocalClock
 
 
 @dataclass(frozen=True)
 class CalibrationConfig:
-    layers: tuple = tuple(range(6))
+    layers: tuple = tuple(range(LAYERS))
     reference: int = 0
     radius: int = 512
     window_ps: int = 50_000_000
@@ -30,10 +31,10 @@ class CalibrationConfig:
     def __post_init__(self):
         if self.phase_tolerance is not None and not 0 < self.phase_tolerance < .5:
             raise ValueError('Phase tolerance must be smaller than half a Window')
-        if (len(self.layers) not in (4, 5, 6) or len(set(self.layers)) != len(self.layers)
-                or any(type(i) is not int or not 0 <= i < 6 for i in self.layers)
+        if (not MIN_LAYERS <= len(self.layers) <= MAX_LAYERS or len(set(self.layers)) != len(self.layers)
+                or any(type(i) is not int or not 0 <= i < MAX_LAYERS for i in self.layers)
                 or type(self.reference) is not int or self.reference not in self.layers):
-            raise ValueError('Expected four to six distinct planes including the reference')
+            raise ValueError(f'Expected {MIN_LAYERS} to {MAX_LAYERS} distinct planes including the reference')
         if (any(type(k) is not int or k <= 0 for k in
                 (self.radius, self.window_ps, self.calibration_ms, self.min_pairs, self.min_margin))
                 or not 0 < self.hot_fraction <= 1 or not isfinite(self.timeout_s)

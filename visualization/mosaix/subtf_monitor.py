@@ -7,10 +7,14 @@ import threading
 
 from mosaixReplayer.subtf_windows import FORMAT, interval
 from .journal import JournalCheckpoint
+from geometry.mosaix.cellid import LAYERS, MAX_LAYERS, MIN_LAYERS
 
 
 class WindowMonitor:
-    def __init__(self, path, history=512):
+    def __init__(self, path, history=512, *, layer_count=LAYERS):
+        if type(layer_count) is not int or not MIN_LAYERS <= layer_count <= MAX_LAYERS:
+            raise ValueError("Invalid window monitor layer count")
+        self.layer_count = layer_count
         self.path = path
         self.limit = history
         self.lock = threading.Lock()
@@ -21,24 +25,24 @@ class WindowMonitor:
         self.offset = self.total = 0
         self.run = None
         self.recent = deque(maxlen=self.limit)
-        self.bins = [Counter() for _ in range(6)]
-        self.unknown = [0] * 6
+        self.bins = [Counter() for _ in range(self.layer_count)]
+        self.unknown = [0] * self.layer_count
 
     def add(self, row):
         mask = row['active_layer_mask']
         tf = row['timeframe_id']
         if (row['schema'] != FORMAT or type(tf) is not int or tf != self.total
-                or type(mask) is not int or not 0 < mask < 64
+                or type(mask) is not int or not 0 < mask < (1 << self.layer_count)
                 or row['mode'] not in ('periodic-trigger', 'hit-correlation')):
             raise ValueError('Inconsistent TF journal')
         key = {k: row[k] for k in ('run_number', 'run_id', 'active_layer_mask', 'mode')}
         if self.run is not None and self.run != key:
             raise ValueError('Mixed runs or geometry masks')
-        values = [None] * 6
+        values = [None] * self.layer_count
         seen = set()
         for layer in row['layers']:
             i = layer['layer_id']
-            if type(i) is not int or not 0 <= i < 6 or not mask & (1 << i) or i in seen:
+            if type(i) is not int or not 0 <= i < self.layer_count or not mask & (1 << i) or i in seen:
                 raise ValueError('Wrong or duplicate layer')
             seen.add(i)
             n = interval(layer.get('window_begin'), layer.get('window_end'))

@@ -101,7 +101,7 @@ public:
           throw std::runtime_error("Invalid MOSAIX track hit");
         const auto hit = hits->at(id.index);
         const auto layer = static_cast<unsigned>((hit.getCellID() >> 11) & 0x3f);
-        if (layer >= 6 || !(mask & (1u << layer)))
+        if (layer >= data->x.size() || !(mask & (1u << layer)))
           throw std::runtime_error("Invalid MOSAIX track layer");
 
         // The fitted state includes this measurement. Project the bound
@@ -124,7 +124,8 @@ public:
     if (!pending.children.insert(event->GetEventNumber()).second)
       throw std::runtime_error("Duplicate MOSAIX child in track monitoring");
     pending.tracks += fits.size();
-    auto& stats = (*data->totals.tracks)[std::to_string(event->GetRunNumber())][version];
+    auto& groups = (*data->totals.tracks)[std::to_string(event->GetRunNumber())];
+    auto& stats = groups.try_emplace(version, data->x.size()).first->second;
     ++stats.events;
     data->multiplicity->Fill(fits.size());
     for (const auto& fit : fits) {
@@ -163,7 +164,7 @@ void configureTracks(JApplication* app, const std::shared_ptr<MonitoringState>& 
   ndf.configure(app, "trackNdf");
   measurements.configure(app, "trackMeasurements");
   multiplicity.configure(app, "tracksPerEvent");
-  for (unsigned i = 0; i < 6; ++i) {
+  for (unsigned i = 0; i < data->x.size(); ++i) {
     const auto layer = std::to_string(i);
     data->x[i] = residualX.book("residual_x_l" + layer, "Layer " + layer + ";Biased X residual [#mum];Measurements");
     data->y[i] = residualY.book("residual_y_l" + layer, "Layer " + layer + ";Biased Y residual [#mum];Measurements");

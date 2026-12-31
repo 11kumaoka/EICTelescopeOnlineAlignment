@@ -51,8 +51,13 @@ class PipelineTests(unittest.TestCase):
                                 for _, wire in self.sent for layer, tile, x, y, w in wire['hits']),
                          [(i, t, 11, t % 150, 1) for i in self.layers for t in times])
 
-    def test_five_planes_need_no_sixth_stream(self):
-        self.layers = tuple(range(5))
+    def test_hit_sync_varies_layer_count_and_mask(self):
+        for active in (tuple(range(5)), tuple(range(6)), tuple(range(7)), (0, 1, 2, 3, 4, 6)):
+            with self.subTest(active=active):
+                self.check_active_layers(active)
+
+    def check_active_layers(self, active):
+        self.layers = active
         self.setUp()
         pipeline = self.make()
         rng = random.Random(812)
@@ -63,7 +68,8 @@ class PipelineTests(unittest.TestCase):
             pipeline.feed(time.monotonic_ns(), i, b'', self.publish)
         pipeline.finish(time.monotonic_ns(), self.publish)
         self.assertTrue(self.sent)
-        self.assertTrue(all(wire['active_layer_mask'] == 31 for _, wire in self.sent))
+        mask = sum(1 << i for i in active)
+        self.assertTrue(all(wire.get('active_layer_mask', 63) == mask for _, wire in self.sent))
         self.assertEqual(sorted((layer, wire['timeframe_id']*12+w)
                                 for _, wire in self.sent for layer, _, _, _, w in wire['hits']),
                          [(i, t) for i in self.layers for t in times])

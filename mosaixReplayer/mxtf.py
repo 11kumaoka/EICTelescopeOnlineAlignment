@@ -1,6 +1,15 @@
 """Project one published DirectTFBuilder parent onto the common MXTF coordinates."""
 
-from .mxcr_tf import SCHEMA, layer_ids
+from .mxcr_tf import LEGACY_LAYERS, SCHEMA, layer_ids
+
+
+def wire_frame(index, hits, active):
+    """The MXTF schema omits the mask only for the original logical layers 0..5."""
+    result = dict(timeframe_id=index, hits=hits)
+    mask = sum(1 << layer for layer in active)
+    if mask != (1 << len(LEGACY_LAYERS)) - 1:
+        result['active_layer_mask'] = mask
+    return result
 
 
 def receiver_width(ready, endpoint, run):
@@ -28,7 +37,7 @@ def project(parent, width_ps):
         raise ValueError('Expected direct MXCR nominal-window parent')
     frame = parent['frame']
     layers = frame['layers']
-    active = layer_ids(frame.get('active_layers', range(6)))
+    active = layer_ids(frame.get('active_layers', LEGACY_LAYERS))
     if set(layers) != {f'layer{i}' for i in active}:
         raise ValueError('MXTF requires exactly the configured layer boundaries')
     origin = min(info['window_begin'] - info['first_trigger_window'] for info in layers.values())
@@ -52,7 +61,4 @@ def project(parent, width_ps):
             for field in ('hits', 'late_hits'):
                 for hit in window[field]:
                     hits.append([layer, hit['tile'], hit['pixel_x'], hit['pixel_z'], index])
-    result = dict(timeframe_id=frame['index'], hits=hits)
-    if len(active) != 6:
-        result['active_layer_mask'] = sum(1 << layer for layer in active)
-    return result
+    return wire_frame(frame['index'], hits, active)

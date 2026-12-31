@@ -1,5 +1,7 @@
 #pragma once
 
+#include "MosaixLayers.h"
+
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -19,7 +21,7 @@ struct MosaixHit {
 struct MosaixTimeframe {
   std::uint64_t timeframeId;
   std::vector<MosaixHit> hits;
-  std::uint8_t activeLayerMask{0x3f};
+  std::uint8_t activeLayerMask{mosaix_layers::legacyMask};
 
   bool operator==(const MosaixTimeframe&) const = default;
 };

@@ -26,6 +26,45 @@ class CommonGeometryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             volume_id(cell | (1 << 31))
 
+    def test_configured_layer_count(self):
+        for n in range(4, 8):
+            with self.subTest(n=n):
+                config = dict(load_config(), layer_x_mm=[250 + 40*i for i in range(n)],
+                              daq_planes=list(reversed(range(n))), flip_layers_x=[n-1],
+                              updates=[{str(n-1): dict(translation_mm=[0.1, 0., 0.],
+                                                       rotation_vector_rad=[0., 0., 0.])}])
+                geo = Geometry(config, pose="corrected")
+                self.assertEqual(geo.layer_count, n)
+                self.assertAlmostEqual(geo.layer_pose(n-1).translation[0], 250 + 40*(n-1) + .1)
+                cell = geo.encode(n-1, 11, 155, 443)
+                self.assertEqual(geo.decode(cell), (n-1, 11, 155, 443))
+                self.assertEqual(geo.volume_id(cell), encode(n-1, 11, 0, 0))
+                tree = geo.compact(acts_metadata=True)
+                self.assertEqual(len(tree.findall(".//module_component[@sensitive='true']")), 12*n)
+                args = [node.get("value") for node in tree.findall("./plugins/plugin/argument")]
+                self.assertIn(f"layer_pattern: str=^layer[0-{n-1}]$", args)
+                with self.assertRaises(ValueError):
+                    geo.encode(n, 0, 0, 0)
+                with self.assertRaises(ValueError):
+                    geo.decode(encode(0, 0, 0, 0) | n << 11)
+                with self.assertRaises(ValueError):
+                    Geometry(dict(config, daq_planes=list(range(n-1))))
+                with self.assertRaises(ValueError):
+                    Geometry(dict(config, flip_layers_x=[n]))
+                with self.assertRaises(ValueError):
+                    Geometry(dict(config, updates=[{str(n): config["updates"][0][str(n-1)]}]))
+        for invalid in (None, [], [250, 300, 350], [250 + 40*i for i in range(8)]):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "layer_x_mm"):
+                Geometry(dict(load_config(), layer_x_mm=invalid))
+
+    def test_passive_plane_is_not_an_extra_tracking_layer(self):
+        config = dict(load_config(), layer_x_mm=[250, 300, 350, 400, 450], passive_plane05_x_mm=500)
+        tree = Geometry(config).compact(acts_metadata=True)
+        self.assertEqual(len(tree.findall(".//module_component[@sensitive='true']")), 60)
+        self.assertEqual(len(tree.findall(".//module_component[@sensitive='false']")), 12)
+        self.assertIn("layer_pattern: str=^layer[0-4]$",
+                      [node.get("value") for node in tree.findall("./plugins/plugin/argument")])
+
     def test_standard_and_legacy_rows(self):
         standard = Geometry()
         config = standard.config

@@ -45,7 +45,6 @@
 namespace {
 using Info = eic::telescope::streaming::MosaixTimeframeInfo;
 using Time = boost::multiprecision::cpp_rational;
-constexpr unsigned layers = 6;
 // Keep the existing reference and adjacent names for archived viewers. Extra
 // unordered pairs allow changing the spatial reference without another replay.
 struct CorrelationPair {
@@ -53,7 +52,7 @@ struct CorrelationPair {
   std::string suffix;
   bool timing; // Signed ΔWindow uses the acquisition reference only.
 };
-std::vector<CorrelationPair> correlationPairs(unsigned reference) {
+std::vector<CorrelationPair> correlationPairs(unsigned reference, unsigned layers) {
   std::vector<CorrelationPair> result;
   for (unsigned i = 0; i < layers; ++i)
     if (i != reference)
@@ -135,8 +134,9 @@ struct SpatialMap {
 class MosaixMonitoring final : public JEventProcessor {
 public:
   MosaixMonitoring(Configuration config, std::shared_ptr<mosaix::monitoring::MonitoringState> state)
-      : cfg(std::move(config)), pairs(correlationPairs(cfg.reference)), windowsByLayer(pairs.size()),
-        data(std::move(state)), xx(pairs.size()), yy(pairs.size()) {
+      : cfg(std::move(config)), layers(cfg.snapshots.layerCount), pairs(correlationPairs(cfg.reference, layers)),
+        windowsByLayer(pairs.size()), data(std::move(state)), rawHitsByLayer(layers), maps(layers),
+        xx(pairs.size()), yy(pairs.size()) {
     SetLevel(JEventLevel::Timeslice);
     SetTypeName("MosaixMonitoring");
     if (cfg.reference >= layers || cfg.output.empty() || cfg.xBins < 1 || cfg.yBins < 1 ||
@@ -174,7 +174,7 @@ public:
     maskCounts->GetYaxis()->SetBinLabel(1, "Before");
     maskCounts->GetYaxis()->SetBinLabel(2, "Masked");
     maskCounts->GetYaxis()->SetBinLabel(3, "After");
-    layerQuality = histogram<TH2D>("layer_quality", "Readout counts;Layer;Category", 6, 0., 6., 5, 0., 5.);
+    layerQuality = histogram<TH2D>("layer_quality", "Readout counts;Layer;Category", layers, 0., layers, 5, 0., 5.);
     const char* categories[] = {"no_raw_hits", "coverage_issue", "late_hit", "incomplete_window_hit", "unknown_time_hit"};
     for (int index = 0; index < 5; ++index)
       layerQuality->GetYaxis()->SetBinLabel(index + 1, categories[index]);
@@ -229,10 +229,12 @@ public:
         selection->nRawHits != raw->size())
       throw std::runtime_error("MOSAIX parent identity or raw-hit metadata mismatch");
 
-    std::array<std::vector<Hit>, layers> hits;
-    std::array<std::array<unsigned, 5>, layers> counts{};
-    std::array<std::size_t, layers> before{}, removed{};
+    std::array<std::vector<Hit>, mosaix_layers::maxCount> hits;
+    std::array<std::array<unsigned, 5>, mosaix_layers::maxCount> counts{};
+    std::array<std::size_t, mosaix_layers::maxCount> before{}, removed{};
     const unsigned mask = tf->activeLayerMask;
+    if (mask >> layers)
+      throw std::runtime_error("MOSAIX readout mask exceeds physical layer count");
     if (!(mask & (1u << cfg.reference)))
       throw std::runtime_error("MOSAIX monitoring reference layer is inactive");
     for (unsigned layer = 0; layer < layers; ++layer)
@@ -242,7 +244,9 @@ public:
     std::unordered_map<std::uint64_t, unsigned> occupied;
     bool nominal = tf->timeBasis != Info::TimeBasis::BoardTicks;
     for (const auto& meta : tf->hits) {
-      auto& count = counts.at(meta.layer);
+      if (meta.layer >= layers || !(mask & (1u << meta.layer)))
+        throw std::runtime_error("MOSAIX monitoring hit outside the readout mask");
+      auto& count = counts[meta.layer];
       ++before[meta.layer];
       if (statistics && nominal) {
         if (meta.nominal) occupied[meta.nominal->relativeWindow] |= 1u << meta.layer;
@@ -415,7 +419,7 @@ public:
     const auto& totals = data->totals;
     if (totals.tracks && TObjString(nlohmann::json(*totals.tracks).dump().c_str()).Write("track_summary") <= 0)
       throw std::runtime_error("Cannot write MOSAIX track summary");
-    if (totals.activeLayerMask && totals.activeLayerMask != 0x3f &&
+    if (totals.activeLayerMask && totals.activeLayerMask != mosaix_layers::legacyMask &&
         TObjString(std::to_string(totals.activeLayerMask).c_str()).Write("active_layer_mask") <= 0)
       throw std::runtime_error("Cannot write active layer mask");
     file.Close();
@@ -461,7 +465,7 @@ private:
     std::lock_guard lock(data->mutex);
     const auto locked = std::chrono::steady_clock::now();
     const auto& totals = data->totals;
-    if (!finished && displayMask.update(cfg.snapshots.directory, totals.timeframes)) {
+    if (!finished && displayMask.update(cfg.snapshots.directory, totals.timeframes, layers)) {
       visitMaps([](SpatialMap& map) { map.hist->Reset(); });
       requireCheckpoint = true;
       ++data->totals.revision;
@@ -518,7 +522,7 @@ private:
   // absent windows from hit metadata. Never infer a missing window as an error.
   void logRejected(const Info& tf,
                    const eicrecon::telescope::splitting::MosaixTimeframeSelection& selection,
-                   int run, const std::array<std::size_t, layers>& before,
+                   int run, const std::array<std::size_t, mosaix_layers::maxCount>& before,
                    std::optional<std::uint64_t> offset) const {
     using Json = nlohmann::json;
     namespace splitting = eicrecon::telescope::splitting;
@@ -533,7 +537,8 @@ private:
         {"processing_unix_ms", now}, {"reason",
         selection.reason == splitting::MosaixTimeframeSelection::Reason::MaxRawHitsExceeded ?
             "MaxRawHitsExceeded" : "Unknown"}, {"raw_hits", selection.nRawHits},
-        {"raw_hits_by_layer", before}, {"max_raw_hits_per_tf", cfg.maxRawHitsPerTF},
+        {"raw_hits_by_layer", std::vector<std::size_t>(before.begin(), before.begin() + layers)},
+        {"max_raw_hits_per_tf", cfg.maxRawHitsPerTF},
         {"active_layer_mask", tf.activeLayerMask},
         {"time_basis", basis}, {"acquisition_window_offset", nullptr}};
     if (offset) row["acquisition_window_offset"] = *offset;
@@ -543,7 +548,7 @@ private:
       row["tf_end_board_ticks"] = tf.end;
       row["board_hz"] = tf.boardHz;
     }
-    std::array<std::set<Json>, layers> observed;
+    std::vector<std::set<Json>> observed(layers);
     for (const auto& hit : tf.hits) {
       Json w;
       if (hit.nominal) {
@@ -579,6 +584,7 @@ private:
     std::unique_ptr<TH2D> trend;
   };
   Configuration cfg;
+  const unsigned layers;
   const std::vector<CorrelationPair> pairs;
   std::vector<WindowPlots> windowsByLayer;
   // MXTF carries only TF-local IDs. Read a monotonic log once, retaining only
@@ -693,13 +699,13 @@ private:
   bool finished = false;
   std::shared_ptr<mosaix::monitoring::MonitoringState> data;
   std::unique_ptr<TH1D> quality, rawHitsPerTF;
-  std::array<std::unique_ptr<TH1D>, layers> rawHitsByLayer;
+  std::vector<std::unique_ptr<TH1D>> rawHitsByLayer;
   std::unique_ptr<TH2D> layerQuality, maskCounts;
   bool recordChanges = false, requireCheckpoint = true;
   std::uint64_t lastCapture = 0;
   std::size_t patchBytes = 0;
   int sinceFull = 0;
-  std::array<SpatialMap, layers> maps;
+  std::vector<SpatialMap> maps;
   std::vector<SpatialMap> xx, yy;
   // Destroy first, so the capture callback cannot outlive any of its inputs.
   std::shared_ptr<mosaix::monitoring::RunStatistics> statistics;
@@ -739,13 +745,14 @@ void routeParentTimeslices(JTopologyBuilder& topology) {
 extern "C" void InitPlugin(JApplication* app) {
   InitJANAPlugin(app);
   Configuration cfg;
+  cfg.snapshots.layerCount = mosaix_layers::configured(app->GetJParameterManager());
   app->SetDefaultParameter("MosaixMonitoring:audit", cfg.auditPath, "Optional run, TF ID and alignment log");
   app->SetDefaultParameter("MosaixMonitoring:output", cfg.output, "New ROOT output file");
   app->SetDefaultParameter("MosaixMonitoring:windowsPerTF", cfg.windowsPerTF,
                            "Known fixed MXTF stride in windows (zero disables)");
   app->SetDefaultParameter("MosaixMonitoring:acquisitionLog", cfg.acquisitionLog,
                            "MXTF acquisition window offsets from the matching sender");
-  app->SetDefaultParameter("MosaixMonitoring:referenceLayer", cfg.reference, "Correlation reference layer (0–5)");
+  app->SetDefaultParameter("MosaixMonitoring:referenceLayer", cfg.reference, "Correlation reference layer (zero-based)");
   app->SetDefaultParameter("MosaixMonitoring:xBins", cfg.xBins, "Number of transverse X bins");
   app->SetDefaultParameter("MosaixMonitoring:xMin", cfg.xMin, "Lower transverse X bound in mm");
   app->SetDefaultParameter("MosaixMonitoring:xMax", cfg.xMax, "Upper transverse X bound in mm");
@@ -766,7 +773,7 @@ extern "C" void InitPlugin(JApplication* app) {
   bool statistics = cfg.snapshots.enabled;
   app->SetDefaultParameter("MosaixMonitoring:statisticsEnabled", statistics, "Sample per-run statistics");
   if (statistics) app->ProvideService(std::make_shared<mosaix::monitoring::RunStatistics>());
-  auto state = std::make_shared<mosaix::monitoring::MonitoringState>();
+  auto state = std::make_shared<mosaix::monitoring::MonitoringState>(cfg.snapshots.layerCount);
   app->Add(new MosaixMonitoring(std::move(cfg), state));
   mosaix::monitoring::configureTracks(app, state);
   auto topology = app->GetService<JTopologyBuilder>();

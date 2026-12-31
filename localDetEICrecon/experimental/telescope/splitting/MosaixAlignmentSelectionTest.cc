@@ -49,7 +49,7 @@ int main() {
   auto broken = full;
   broken.states.front().layer = -1;
   auto outside = full;
-  outside.states.front().layer = 6;
+  outside.states.front().layer = 7;
   auto inconsistent = five;
   inconsistent.measurements = 6;
   check({}, {});
@@ -81,6 +81,26 @@ int main() {
     check({recovered}, {D::InvalidState}, 63, 5, true, 1);
   }
   const Track four{{{0}, {1}, {2}, {3}}, 4};
+  check({four}, {D::Accepted}, 0x0f);
+  const Track sparse{{{1},{3},{4},{6}}, 4};
+  const Track sparseRecovered{{{1},{2,true,false},{3},{4},{6}}, 4, 1};
+  const Track sparseWrong{{{1},{0,true,false},{3},{4},{6}}, 4, 1};
+  const Track sparseNoEnd{{{1},{2},{3},{4}}, 4};
+  check({sparse, sparseRecovered, sparseWrong, sparseNoEnd},
+        {D::Accepted, D::Accepted, D::InvalidState, D::MissingEndpoint}, 0x5e, 4, true, 1);
+  check({sparseRecovered}, {D::Accepted}, 0x7e, 4, true, 1);
+  const Track sparseSix{{{0}, {1}, {2}, {4}, {5}, {6}}};
+  const Track sparseFive{{{0}, {1}, {2}, {4}, {5}}, 5};
+  auto sparseMiddle = sparseSix;
+  sparseMiddle.measurements = 5;
+  sparseMiddle.outliers = 1;
+  sparseMiddle.states[2] = {2, true, false};
+  check({sparseSix, sparseFive, full}, {D::Accepted, D::MeasurementCount, D::DuplicateLayer}, 0x77);
+  check({sparseSix, sparseFive, sparseMiddle},
+        {D::Accepted, D::MissingEndpoint, D::Accepted}, 0x77, 5, true, 1);
+  const Track seven{{{0},{1},{2},{3},{4},{5},{6}}, 7};
+  check({seven,full}, {D::Accepted, D::MissingEndpoint}, 0x7f, 6, true);
+  check({seven,full}, {D::Accepted, D::MeasurementCount}, 0x7f);
   auto fourTwo = four;
   fourTwo.outliers = 2;
   fourTwo.states.push_back({4, true, false});

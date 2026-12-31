@@ -1,5 +1,7 @@
 #pragma once
 
+#include "MosaixLayers.h"
+
 #include <array>
 #include <cstdint>
 #include <optional>
@@ -34,8 +36,8 @@ struct MosaixTimeframeInfo {
   std::optional<std::array<std::uint64_t, 2>> triggerIds;
   std::string publication;
   std::vector<std::string> missingWatermarks, unresolvedLayers, boardIssues;
-  std::array<std::vector<std::string>, 6> layerIssues;
-  std::uint8_t activeLayerMask{0x3f}; // ETFB and legacy MXTF use all six layers.
+  std::array<std::vector<std::string>, mosaix_layers::maxCount> layerIssues;
+  std::uint8_t activeLayerMask{mosaix_layers::legacyMask}; // ETFB and legacy MXTF use all six layers.
   std::vector<Hit> hits; // same index as MosaixRawHits, including repeated cells
 };
 

@@ -199,9 +199,9 @@ void inspectBranch(const ActsExamples::TrackContainer::TrackProxy& track,
 std::optional<eicrecon::telescope::MosaixTileRetry> edgeSeed(
     std::size_t index, const edm4eic::TrackSeed& seed,
     const ActsExamples::TrackParameters& initial, const edm4eic::Measurement2DCollection& measurements,
-    const Acts::TrackingGeometry& geometry, const Acts::GeometryContext& gctx) {
+    const Acts::TrackingGeometry& geometry, const Acts::GeometryContext& gctx, unsigned physicalLayers) {
   using eicrecon::telescope::MosaixTileRetry;
-  if (seed.getHits().size() != 4 && seed.getHits().size() != 5) return std::nullopt;
+  if (!MosaixTileRetry::retryLength(seed.getHits().size(), physicalLayers)) return std::nullopt;
   const auto start = initial.position(gctx);
   const auto direction = initial.direction();
   const auto edge = Acts::BoundaryTolerance::AbsoluteEuclidean(MosaixTileRetry::edgeMM);
@@ -224,7 +224,7 @@ std::optional<eicrecon::telescope::MosaixTileRetry> edgeSeed(
     const bool inside = crosses(Acts::BoundaryTolerance::None());
     if (!retry.add(id.index, m.getSurface(), inside, inside || crosses(edge))) return std::nullopt;
   }
-  if (!retry.eligible()) return std::nullopt;
+  if (!retry.eligible(physicalLayers)) return std::nullopt;
   return retry;
 }
 #endif
@@ -238,7 +238,7 @@ using namespace Acts::UnitLiterals;
 #ifdef MOSAIX_RUN93_FULL_SEARCH
 std::shared_ptr<::eicrecon::CKFTracking::CKFTrackingFunction> makeMosaixAllSurfaces(
     std::shared_ptr<const Acts::TrackingGeometry>,
-    std::shared_ptr<const Acts::MagneticFieldProvider>, const Acts::Logger&);
+    std::shared_ptr<const Acts::MagneticFieldProvider>, const Acts::Logger&, unsigned);
 std::shared_ptr<::eicrecon::CKFTracking::CKFTrackingFunction> makeMosaixTileRetry(
     std::shared_ptr<const Acts::TrackingGeometry>,
     std::shared_ptr<const Acts::MagneticFieldProvider>, const Acts::Logger&,
@@ -259,7 +259,7 @@ void CKFTracking::init() {
   };
 #ifdef MOSAIX_RUN93_FULL_SEARCH
   m_trackFinderFunc = makeMosaixAllSurfaces(
-      m_geoSvc->trackingGeometry(), m_geoSvc->getFieldProvider(), acts_logger());
+      m_geoSvc->trackingGeometry(), m_geoSvc->getFieldProvider(), acts_logger(), m_cfg.physicalLayers);
 #else
   m_trackFinderFunc = eicrecon::CKFTracking::makeCKFTrackingFunction(
       m_geoSvc->trackingGeometry(), m_geoSvc->getFieldProvider(), acts_logger());
@@ -527,13 +527,13 @@ void CKFTracking::process(const Input& input, const Output& output,
   runPass(acts_init_trk_params, false, *m_trackFinderFunc);
   if (!backwardSeeds.empty()) runPass(backwardSeeds, true, *m_trackFinderFunc);
 #ifdef MOSAIX_RUN93_FULL_SEARCH
-  // Only retry missing 4/5-hit paths after both original passes. Keep the
+  // Only retry missing paths near a tile boundary after both original passes. Keep the
   // original seed, cuts, covariance, field, reference and ambiguity resolution.
   if (tryTiles) {
     const auto geometry = m_geoSvc->trackingGeometry();
     for (std::size_t i = 0; i < acts_init_trk_params.size(); ++i) {
       auto retry = edgeSeed(i, init_trk_seeds->at(i), acts_init_trk_params.at(i),
-                            *meas2Ds, *geometry, gctx);
+                            *meas2Ds, *geometry, gctx, m_cfg.physicalLayers);
       if (!retry || matches.covers(*retry)) continue;
       ++audit->tileRetrySeeds;
       const auto finder = makeMosaixTileRetry(geometry, m_BField, acts_logger(), *retry);

@@ -11,7 +11,7 @@ function alignmentMoments(row) {
   return {n, mean, sigma: Math.sqrt(variance), error: n > 1 ? Math.sqrt(variance / (n - 1)) : undefined};
 }
 
-const layerColors = ['#007976', '#6551bc', '#c15a14', '#2872c1', '#b33573', '#617c16'];
+const layerColors = ['#007976', '#6551bc', '#c15a14', '#2872c1', '#b33573', '#617c16', '#225e8c'];
 
 let alignmentSelection = {};
 function alignmentView(meta, enabled) {

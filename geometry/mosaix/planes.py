@@ -3,25 +3,26 @@ import argparse
 import json
 from pathlib import Path
 
-from .cellid import LAYERS
+from .cellid import MAX_LAYERS, MIN_LAYERS
 
 PLANE06 = (0, 1, 2, 6, 3, 4)
 
 
-def plane_order(values):
-    if (not isinstance(values, (list, tuple)) or len(values) != 6
+def plane_order(values, *, count=None):
+    if (not isinstance(values, (list, tuple)) or not MIN_LAYERS <= len(values) <= MAX_LAYERS
+            or (count is not None and len(values) != count)
             or any(type(i) is not int or not 0 <= i <= 255 for i in values)
-            or len(set(values)) != 6):
-        raise ValueError("Expected six distinct DAQ plane numbers in beam order")
+            or len(set(values)) != len(values)):
+        raise ValueError("Expected one distinct DAQ plane number per geometry layer in beam order")
     return tuple(values)
 
 
 def add_flip_arguments(parser):
     parser.add_argument('--flip-layer-x', dest='flip_layers_x', action='append',
-                        type=int, choices=range(LAYERS), metavar='LAYER',
+                        type=int, choices=range(MAX_LAYERS), metavar='LAYER',
                         help='Flip monitoring X for a zero-based geometry layer (repeatable)')
     parser.add_argument('--flip-tile-row-layer', dest='flip_tile_row_layers', action='append',
-                        type=int, choices=range(LAYERS), metavar='LAYER',
+                        type=int, choices=range(MAX_LAYERS), metavar='LAYER',
                         help='Reverse rows within each tile of a zero-based geometry layer (repeatable)')
 
 

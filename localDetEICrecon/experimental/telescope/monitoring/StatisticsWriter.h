@@ -53,7 +53,7 @@ inline std::jthread startStatistics(JApplication* app, const SnapshotConfig& cfg
             }
           }
           Json layers = Json::array();
-          for (unsigned i = 0; i < 6; ++i)
+          for (unsigned i = 0; i < cfg.layerCount; ++i)
             layers.push_back(r.windows && (r.mask & (1u << i)) ? Json(r.layers[i]) : Json(nullptr));
           Json row = {{"run_id", cfg.runId}, {"run_number", number}, {"final", final},
             {"elapsed", std::chrono::duration<double>(now - r.start).count()},

@@ -1,6 +1,7 @@
 """Run Pede for sealed versioned Mille files in a separate, serial worker."""
 
 import argparse
+from itertools import combinations
 import json
 import math
 import os
@@ -17,6 +18,7 @@ from calibration.alignment.pede import read_pede
 from calibration.alignment.mosaix import LABELS as LABELS, parse_result, model, estimates
 from calibration.alignment import mosaix_gauge
 from calibration.reconstruction.operations import environment
+from geometry.mosaix import LAYERS, MAX_LAYERS, MIN_LAYERS
 from research_common import digest, prefix, write_json
 
 
@@ -34,9 +36,9 @@ def _check_rigid_rows(block, identity, mapping):
     Mille omits zero coefficients. An individual track parallel to the beam
     can carry no X derivative even when other tracks determine that axis.
     """
-    active = sorted(identity.get("active_layers", range(6)))
+    active = sorted(identity.get("active_layers", range(LAYERS)))
     n = len(block)//2
-    if len(block) != 2*n or n not in (len(active), identity.get("min_layers")):
+    if len(block) != 2*n or not identity.get("min_layers", len(active)) <= n <= len(active):
         raise ValueError("Invalid MOSAIX measurement count")
     targets = {layer for layer, _ in mapping.values()}
     pairs = []
@@ -50,11 +52,10 @@ def _check_rigid_rows(block, identity, mapping):
         pairs.append(next(iter(pair), None))
     # For a fixed reference both rows have only local derivatives. A movable
     # layer has at least the transverse translation derivatives.
-    missing = [None] if n == len(active) else active
-    for skipped in missing:
-        if identity.get("require_endpoints") and skipped in (0, 5):
+    for used in combinations(active, n):
+        if identity.get("require_endpoints") and (used[0], used[-1]) != (active[0], active[-1]):
             continue
-        if pairs == [i if i in targets else None for i in active if i != skipped]:
+        if pairs == [i if i in targets else None for i in used]:
             return
     raise ValueError("MOSAIX measurement order or required endpoint mismatch")
 
@@ -63,7 +64,7 @@ class UnobservableSet(ValueError):
     """Well-formed tracks with insufficient information for the specified model."""
 
 
-def independent_solution(binary, labels, count, mosaix, layer_count=6, min_layers=None,
+def independent_solution(binary, labels, count, mosaix, layer_count=LAYERS, min_layers=None,
                          require_endpoints=False, *, identity=None, projection=None):
     """Return physical parameters and the normal matrix in *independent* coordinates."""
     normal = np.zeros((len(labels), len(labels)))
@@ -83,20 +84,23 @@ def independent_solution(binary, labels, count, mosaix, layer_count=6, min_layer
         elif mosaix:
             expected = set(labels)
             # The writer sorts by layer. The two measurements at each fixed
-            # endpoint have local derivatives only, even in five-layer tracks.
+            # endpoint have local derivatives only, even in partial tracks.
             if require_endpoints and any(row[3] for row in block[:2] + block[-2:]):
                 raise ValueError("Missing fixed MOSAIX endpoint in Mille record")
-            if layer_count == 6 and min_layers == 5 and len(block) == 10:
-                # A missing fixed layer removes no labels. A missing target
-                # must remove its entire parameter group, never just one axis.
-                missing = expected - keys
-                groups = {k // 100 for k in missing}
-                if require_endpoints and not missing and len({k // 100 for k in expected}) == 4:
-                    raise ValueError("Five-layer record includes every target but lacks a fixed endpoint")
-                if len(groups) == 1:
-                    expected = {k for k in expected if k // 100 not in groups}
-            elif len(block) != 2 * layer_count:
+            n, remainder = divmod(len(block), 2)
+            minimum = layer_count if min_layers is None else min_layers
+            if remainder or not MIN_LAYERS <= minimum <= n <= layer_count:
                 raise ValueError("Invalid MOSAIX measurement count or labels")
+            if n < layer_count:
+                # Each omitted target removes its complete group of labels.
+                # Unlabelled layers can be absent only if they are not required.
+                groups = {key // 100 for key in expected - keys}
+                missing = layer_count - n
+                if len(groups) > missing:
+                    raise ValueError("Too many missing MOSAIX target layers")
+                if require_endpoints and len({key // 100 for key in keys}) > n - 2:
+                    raise ValueError("Partial record lacks a fixed MOSAIX endpoint")
+                expected = {key for key in expected if key // 100 not in groups}
             if keys != expected:
                 raise ValueError("Invalid MOSAIX measurement count or labels")
         observed.update(keys)
@@ -231,21 +235,21 @@ def solve_batch(receipt, job, labels, count, build, timeout, *, mosaix=False, ma
     if mosaix and identity.get("max_outliers"):
         from calibration.alignment.mosaix import check_measurement_layers
         for block, event in zip(records(binary), events, strict=True):
-            check_measurement_layers(event, block, mapping)
+            check_measurement_layers(event, block, mapping, identity)
     free = mosaix and identity.get("fixed_layers") == []
     projection = None
     options = {}
     if free:
         x = metadata["layer_x_mm"]
-        if not isinstance(x, list) or len(x) != 6 or any(type(v) not in (int, float)
-                                                       or not math.isfinite(v) for v in x):
+        if (not isinstance(x, list) or not MIN_LAYERS <= len(x) <= MAX_LAYERS
+                or any(type(v) not in (int, float) or not math.isfinite(v) for v in x)):
             raise ValueError("Invalid MOSAIX layer centers")
         projection = mosaix_gauge.basis(identity, x)
         options["constraints"] = mosaix_gauge.steering(identity, x)
     if free or (mosaix and identity.get("mode") == "xyzrxyz"):
         options["presigma"] = 0.0
     expected, normal = independent_solution(
-        binary, labels, count, mosaix, len(metadata.get("identity", {}).get("active_layers", range(6))),
+        binary, labels, count, mosaix, len(metadata.get("identity", {}).get("active_layers", range(LAYERS))),
         identity.get("min_layers"), identity.get("require_endpoints", False),
         identity=identity if mosaix else None, projection=projection)
 

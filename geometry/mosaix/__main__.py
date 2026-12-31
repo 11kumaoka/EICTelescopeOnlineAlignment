@@ -1,4 +1,4 @@
-"""Generate the six-plane development MOSAIX DD4hep compact XML."""
+"""Generate the configured MOSAIX DD4hep compact XML."""
 import argparse
 from pathlib import Path
 

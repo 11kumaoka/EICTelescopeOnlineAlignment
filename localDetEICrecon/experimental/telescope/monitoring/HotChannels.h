@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../MosaixLayout.h"
+
 #include <array>
 #include <cstdint>
 #include <set>
@@ -18,7 +20,7 @@ class HotChannels {
   };
   static constexpr unsigned limit = 50;
   using Rank = std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>;
-  std::array<std::set<Rank>, 6> leaders;
+  std::array<std::set<Rank>, mosaix_layers::maxCount> leaders;
   std::unordered_map<std::uint64_t, Counts> counts;
   std::uint64_t accepted = 0;
 

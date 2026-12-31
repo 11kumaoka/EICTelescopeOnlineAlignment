@@ -1,6 +1,8 @@
 // MOSAIX timeframe splitting: dependency-free event identification.
 #pragma once
 
+#include "../MosaixLayout.h"
+
 #include <cstddef>
 #include <vector>
 
@@ -8,7 +10,7 @@ namespace eicrecon::telescope::splitting {
 
 struct TrackCandidateFinder {
   struct ConfigT {
-    size_t nLayers = 6;
+    size_t nLayers = mosaix_layers::legacyCount;
     double searchTimeNs = 50000.;  // inclusive half-width about a RecHit window start
     size_t minCoincidentLayers = 5;
     size_t recoveryMinLayers = 4;
@@ -20,7 +22,8 @@ struct TrackCandidateFinder {
     double maxInitialSlope = 0.10;        // transverse mm / beam-axis mm
     double maxResidual = 1.;              // mm, deliberately configurable
     double preferredSeedResidual = 0.;    // mm, optional narrower first pass for time-selected seeds
-    bool shortSeeds = true;              // allow 4/5-layer alternatives when recovery is enabled
+    bool shortSeeds = true;              // allow alternatives with at least four measurements
+    size_t trackingLayers = 0;           // 0 uses all physical layers, otherwise popcount of tracking mask
   };
   struct Hit {
     size_t hitId;                // index in parent RecHit collection
@@ -47,7 +50,7 @@ struct TrackCandidateFinder {
 
   // Spatial search for one time-selected child. Keep the preferred pass
   // first, followed by unseen paths from the full radius. Both include
-  // six-layer alternatives in recovery mode. Append shorter alternatives
+  // full-length alternatives in recovery mode. Append shorter alternatives
   // last so enabling them does not renumber any existing seeds.
   static std::vector<std::vector<size_t>> seedPaths(const std::vector<Hit>& hits,
                                                     const ConfigT& config, bool recover);

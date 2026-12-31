@@ -72,6 +72,14 @@ class ProgressTest(unittest.TestCase):
         for i in (0, 5):
             self.assertEqual(rows[i]['translation_mm'], [None]*3)
 
+    def test_seven_layers_with_inactive_planes_are_not_renumbered(self):
+        (self.root/'geometry.json').write_text(json.dumps(dict(layer_x_mm=list(range(7)))))
+        result = fit(dict(active_layers=[1, 2, 4, 5, 6], fixed_layers=[], mode="xyzrxyz"))
+        _, batches = self.collect(result)
+        rows = batches['batch-a']['layers']
+        self.assertEqual(len(rows), 7)
+        self.assertEqual([r['layer'] for r in rows if r['translation_mm'][1] is not None], [1, 2, 4, 5, 6])
+
     def test_five_layers_without_plane06(self):
         result = fit(dict(active_layers=[0, 1, 2, 4, 5], fixed_layers=[0, 5], target_layers=[1, 2, 4]))
         result['status'] = 'fitted_with_warnings'

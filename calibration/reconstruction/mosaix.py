@@ -23,13 +23,17 @@ def tracking_parameters(cut):
             'MosaixTracking:MosaixCKF:Chi2CutOff': cut}
 
 
-def split_parameters(config, *, pixel_mask=None, alignment_file=None, layer_mask=None):
+def split_parameters(config, *, pixel_mask=None, alignment_file=None, layer_mask=None, layer_count=6):
     """Translate resolved reconstruction settings to JANA without changing the manifest."""
     params = {
         'mosaix_split_timeframes': 1,
         'MosaixSplitting:MosaixHitReconstruction:enableClustering': int(config['clustering']),
         **{'MosaixTimeframeSplitter:' + key: value for key, value in config['unfolder'].items()},
     }
+    if layer_count != 6:
+        params['MosaixSplitting:layerCount'] = layer_count
+    if 'min_track_layers' in config['tracking']:
+        params['MosaixTracking:MosaixCKF:NumMeasurementsMin'] = config['tracking']['min_track_layers']
     if layer_mask is not None:
         params['MosaixTimeframeSplitter:tracking_layer_mask'] = layer_mask
         params['MosaixTracking:MosaixAlignmentTrackSelection:requiredLayerMask'] = layer_mask
@@ -48,9 +52,9 @@ def split_parameters(config, *, pixel_mask=None, alignment_file=None, layer_mask
     return params
 
 
-def alignment_selection(selection):
-    """Native alignment.json omits default values, including the six-hit requirement."""
-    if selection.get('min_layers') != 5:
+def alignment_selection(selection, layer_count=6):
+    """Omit the native default of measuring every selected tracking layer."""
+    if selection.get('min_layers', layer_count) == layer_count:
         return {}
     return {key: selection[key] for key in ('min_layers', 'require_endpoints', 'max_outliers')
             if selection.get(key)}
@@ -65,7 +69,7 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
                 source_plugin='TelescopeStreaming', frames_per_second=0, monitor=False, mxtf=False,
                 stage_timer=False, child_audit=False, run_number=42, run_id='closure',
                 write_podio=True, recovery=None, enhanced_tracking=None,
-                integration_window_ps=50_000_000):
+                integration_window_ps=50_000_000, layer_count=6):
     ready = directory/'ready.json'
     env = environment(build)
     env['LD_PRELOAD'] = str(provider)
@@ -83,7 +87,7 @@ def reconstruct(build, provider, directory, stream, count, cut, *, workers=4, ex
                    f'-Pdd4hep:xml_files={directory}/reconstruction.xml', '-Pacts:MaterialMap=',
                    *(f'-P{k}={v}' for k, v in tracking_parameters(cut).items()),
                    f'-Ptelescope_zmq_source:alignment_first_sequence={count}',
-                   f'-Ptelescope_zmq_source:alignment_volume={encode(4, 0, 0, 0)}',
+                   f'-Ptelescope_zmq_source:alignment_volume={encode(min(4, layer_count-1), 0, 0, 0)}',
                    f'-Ptelescope_zmq_source:run_id={run_id}', f'-Ptelescope_zmq_source:ready_file={ready}',
                    f'-Ptelescope_zmq_source:eos_file={directory}/eos.json',
                    f'-Pmosaix_tracking_audit:output={directory}/tracks.jsonl',

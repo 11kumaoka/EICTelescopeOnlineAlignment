@@ -119,24 +119,28 @@ class DirectBuilderTests(unittest.TestCase):
         del parent['frame']['active_layers']
         with self.assertRaises(ValueError):
             project(parent, 50_000_000)
-        for ids in [[], [1, 1], [0, 6], [1, 0], [True]]:
+        for ids in [[], [1, 1], [0, 7], [1, 0], [True]]:
             with self.assertRaises(ValueError):
                 DirectTFBuilder(self.policy, [range(12)] * len(ids), self.audit.append, active_layers=ids)
 
-    def test_five_planes_need_no_sixth_trigger(self):
-        active = list(range(5))
-        b = DirectTFBuilder(self.policy, [range(12)] * 5, self.audit.append, active_layers=active)
+    def test_periodic_active_layers_preserve_logical_ids(self):
         decoder = MixedStreamDecoder()
         list(decoder.feed(HEADER))
-        for i in active:
-            b.header(i, decoder.header)
-            self.observer(b, i, trigger(1, 100 + i))
-            self.observer(b, i, packet(101 + i))
-            self.observer(b, i, trigger(2, 102 + i))
-        (parent, _), = b.ready(0, eos=True)
-        wire = project(parent, 50_000_000)
-        self.assertEqual(wire['active_layer_mask'], 31)
-        self.assertEqual([h[0] for h in wire['hits']], active)
+        # The last case has six streams but is not the historical 0x3f assignment.
+        for active in [list(range(n)) for n in range(4, 8)] + [[0, 1, 2, 3, 4, 6]]:
+            with self.subTest(active=active):
+                b = DirectTFBuilder(self.policy, [range(12)] * len(active), self.audit.append,
+                                    active_layers=active)
+                for i in active:
+                    b.header(i, decoder.header)
+                    self.observer(b, i, trigger(1, 100 + i))
+                    self.observer(b, i, packet(101 + i))
+                    self.observer(b, i, trigger(2, 102 + i))
+                (parent, _), = b.ready(0, eos=True)
+                wire = project(parent, 50_000_000)
+                self.assertEqual(wire.get('active_layer_mask', 63), sum(1 << i for i in active))
+                self.assertEqual('active_layer_mask' in wire, active != list(range(6)))
+                self.assertEqual([h[0] for h in wire['hits']], active)
 
     def test_fragmented_decode_and_offsets(self):
         records = [trigger(1, 65535, 32), packet(65535), trigger(2, 65536),

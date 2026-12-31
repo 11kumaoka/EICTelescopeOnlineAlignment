@@ -76,7 +76,7 @@ test('saved report selects iterations, rejection reasons and stable calibrations
   assert.doesNotMatch(history, /#1/);
 });
 
-test('accepted parent TFs and six-layer TFs are distinct and old reports still render', () => {
+test('accepted parent TFs and full-track TFs are distinct and old reports still render', () => {
   const root = panel(false);
   const feed = JSON.parse(source.textContent);
   const step = feed.runs[0].sets.at(-1).history[0];
@@ -84,10 +84,10 @@ test('accepted parent TFs and six-layer TFs are distinct and old reports still r
   step.quality = {parent_tfs:100, common_tfs:2};
   root.update(feed);
   assert.doesNotMatch(root.text(), /RMS|12345\.67/);
-  assert.match(root.text(), /Accepted parent TFs 100 · Six-layer TFs 2/);
+  assert.match(root.text(), /Accepted parent TFs 100 · TFs with all tracking layers 2/);
   delete step.quality.parent_tfs;
   root.update(feed);
-  assert.match(root.text(), /Six-layer TFs 2/);
+  assert.match(root.text(), /TFs with all tracking layers 2/);
   assert.doesNotMatch(root.text(), /Accepted parent TFs/);
   feed.runs[0].sets = feed.runs[0].sets.filter(s => s.status !== 'STABLE');
   root.update(feed);
@@ -151,6 +151,28 @@ test('legacy report plots only the available mean ratios and limited moves, neve
   assert.equal(graph(root, 'ΔZ (µm)').length, 6);
   assert.equal(graph(root, 'ΔRx (mrad)').length, 0);
   assert.ok(graph(root, 'ΔY (µm)').every(p => p['data-set'] === 0 && p['data-iteration'] === 1));
+});
+
+test('changing physical layouts redraws all layer corrections and resets a missing selection', () => {
+  const root = panel(false);
+  for (const n of [7, 4, 5, 6]) {
+    const feed = JSON.parse(source.textContent), run = feed.runs[0];
+    run.layer_count = n;
+    const resize = rows => Array.from({length:n}, (_, i) => rows[i] ?? rows[0]);
+    for (const set of run.sets) {
+      if (set.positions) set.positions = resize(set.positions);
+      for (const step of set.history) {
+        if (step.delta) step.delta = resize(step.delta);
+      }
+    }
+    root.update(feed);
+    assert.equal(graph(root, 'ΔY (µm)').length, n);
+    const field = root.all().find(el => el.tag === 'select' && el['aria-label'] === 'Layer');
+    assert.equal(field.childElementCount, n);
+    if (n === 4) assert.equal(field.selectedIndex, 0);
+    select(root, 'Layer', n - 1);
+    assert.match(root.table('Stable geometry history').text(), /example-2/);
+  }
 });
 
 test('track set scatter shows raw, normalized or layer means, iterations, stable and provisional results', () => {

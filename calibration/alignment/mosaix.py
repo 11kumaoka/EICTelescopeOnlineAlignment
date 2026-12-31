@@ -6,7 +6,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from calibration.alignment.pede import read_pede
-from geometry.mosaix import Geometry
+from geometry.mosaix import Geometry, LAYERS, MAX_LAYERS, MIN_LAYERS
 from research_common import digest
 
 AXES = ('X', 'Y', 'Z', 'Rx', 'Ry', 'Rz')
@@ -18,28 +18,32 @@ def layer_sets(identity):
     """Canonical order for model columns, sensor groups and reference orientation."""
     def checked(items):
         if (not isinstance(items, list) or not items
-                or any(type(i) is not int or not 0 <= i < 6 for i in items)
+                or any(type(i) is not int or not 0 <= i < MAX_LAYERS for i in items)
                 or len(set(items)) != len(items)):
             raise ValueError('Invalid MOSAIX layer list')
         return tuple(sorted(items))
 
-    active = checked(identity.get('active_layers', list(range(6))))
+    active = checked(identity.get('active_layers', list(range(LAYERS))))
     free = identity.get('fixed_layers') == [] and identity.get('mode') in ('yz', 'yzrx', 'xyzrxyz')
-    fixed = () if free else checked(identity.get('fixed_layers', [0, 5]))
+    ends = (active[0], active[-1])
+    fixed = () if free else checked(identity.get('fixed_layers', list(ends)))
     targets = checked(identity.get('target_layers', [i for i in active if i not in fixed]))
     if free and targets != active:
         raise ValueError('All-layer alignment requires all active targets')
-    if (len(active) < 4 or (not free and len(fixed) != 2) or set(fixed).intersection(targets)
+    if (len(active) < MIN_LAYERS or (not free and len(fixed) != 2) or set(fixed).intersection(targets)
             or not set(fixed + targets).issubset(active)):
         raise ValueError('Need two active reference layers disjoint from active targets')
     if type(identity.get('require_endpoints', False)) is not bool:
         raise ValueError('require_endpoints must be boolean')
-    if identity.get('require_endpoints') and (type(identity.get('min_layers')) is not int
-            or identity['min_layers'] != 5 or len(active) != 6 or fixed not in ((), (0, 5))):
-        raise ValueError('require_endpoints requires min_layers=5 and both endpoints as references or no fixed layer')
+    # The native file omits min_layers when every tracking layer is required.
+    if 'min_layers' in identity and (type(identity['min_layers']) is not int
+            or not MIN_LAYERS <= identity['min_layers'] < len(active)):
+        raise ValueError('min_layers must be at least four and below the active layer count')
+    if identity.get('require_endpoints') and ('min_layers' not in identity or fixed not in ((), ends)):
+        raise ValueError('require_endpoints requires a partial track and both endpoints as references or no fixed layer')
     limit = identity.get('max_outliers', 0)
     if type(limit) is not int or limit not in (0, 1) or (limit and not identity.get('require_endpoints')):
-        raise ValueError('max_outliers=1 requires five of six layers including both endpoints')
+        raise ValueError('max_outliers=1 requires both tracking endpoints')
     return fixed, targets
 
 
@@ -55,10 +59,7 @@ def settings(path):
     fixed, targets = layer_sets(config)
     fields = {} if config['mode'] == 'yz' and fixed else dict(mode=config['mode'])
     if 'min_layers' in config:
-        if (type(config['min_layers']) is not int or config['min_layers'] != 5
-                or len(config.get('active_layers', range(6))) != 6):
-            raise ValueError('min_layers requires five of six MOSAIX layers')
-        fields['min_layers'] = 5
+        fields['min_layers'] = config['min_layers']
     if config.get('require_endpoints'):
         fields['require_endpoints'] = True
     if config.get('max_outliers'):
@@ -76,13 +77,19 @@ def model(identity):
             for layer in layer_sets(identity)[1] for axis in axes}
 
 
-def check_measurement_layers(event, block, mapping):
+def check_measurement_layers(event, block, mapping, identity=None):
     """Bind the recovery-mode journal to the physical layers in the sealed binary."""
+    # Older six-layer journals did not carry the selection policy separately.
+    if identity is None:
+        identity = dict(min_layers=5, require_endpoints=True, max_outliers=1)
+    active = sorted(identity.get('active_layers', range(LAYERS)))
     used, excluded = event.get('used_layers'), event.get('excluded_layers')
     if (not isinstance(used, list) or not isinstance(excluded, list)
-            or any(type(i) is not int or not 0 <= i < 6 for i in used + excluded)
-            or len(used) not in (5, 6) or used != sorted(set(used)) or used[0] != 0 or used[-1] != 5
-            or len(excluded) > 1 or set(used).intersection(excluded) or len(block) != 2*len(used)):
+            or any(type(i) is not int or i not in active for i in used + excluded)
+            or len(used) < identity.get('min_layers', len(active)) or used != sorted(set(used))
+            or (identity.get('require_endpoints') and (used[0], used[-1]) != (active[0], active[-1]))
+            or len(excluded) > identity.get('max_outliers', 0)
+            or set(used).intersection(excluded) or len(block) != 2*len(used)):
         raise ValueError('Invalid MOSAIX measurement or outlier layers')
     for value, sigma, local, columns in block:
         if (not all(math.isfinite(x) for x in (value, sigma, *local.values(), *columns.values()))

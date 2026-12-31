@@ -5,6 +5,9 @@
 #pragma once
 
 #include <vector>
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+#include "../../MosaixLayout.h"
+#endif
 
 namespace eicrecon::telescope {
 struct CKFTrackingConfig {
@@ -14,5 +17,8 @@ struct CKFTrackingConfig {
   std::vector<std::size_t> numMeasurementsCutOff = {10};
 
   std::size_t numMeasurementsMin = 4;
+#ifdef MOSAIX_RUN93_FULL_SEARCH
+  unsigned physicalLayers = mosaix_layers::legacyCount;
+#endif
 };
 } // namespace eicrecon::telescope

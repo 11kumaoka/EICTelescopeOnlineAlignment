@@ -38,7 +38,8 @@ function startTrackingDiagnostics() {
   let data;
   const sum = a=>a.reduce((s,n)=>s+n,0);
   const percent = (a,b)=>b ? (100*a/b).toFixed(1)+'%' : '—';
-  for (let i=0;i<6;i++) layer.add(new Option(layerLabel(i),String(i)));
+  const layerCount = typeof sensorBounds === 'undefined' ? 6 : sensorBounds.length;
+  for (let i=0;i<layerCount;i++) layer.add(new Option(layerLabel(i),String(i)));
 
   function distribution(layers, metric, title) {
     const edges = data.edges[metric], counts = Array(edges.length+1).fill(0);

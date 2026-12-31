@@ -19,7 +19,7 @@ from .hit_pipeline import HitPipeline, incoming
 from .mxcr import FormatError, MixedStreamDecoder
 from .mxcr_filesink import MAX_CHUNK
 from .acquisition_log import AcquisitionLog
-from .mxcr_tf import DirectTFBuilder, Policy, layer_ids
+from .mxcr_tf import DirectTFBuilder, LEGACY_LAYERS, Policy, layer_ids
 
 
 def stop_sender(process):
@@ -31,7 +31,7 @@ def stop_sender(process):
 
 
 def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Policy(),
-            idle_ms=10000, mxtf_ready=None, active_layers=range(6), hit_options=None, profile_stream=False,
+            idle_ms=10000, mxtf_ready=None, active_layers=LEGACY_LAYERS, hit_options=None, profile_stream=False,
             daq_planes=None, skip_reversed_stf=False, compact_stream=False, expected_chips=None):
     if skip_reversed_stf and hit_options is not None:
         raise ValueError('Skipping reversed STF requires periodic-trigger synchronization')
@@ -41,8 +41,8 @@ def receive(endpoints, mappings, output, *, sender, downstream, run=0, policy=Po
         width_ps = mxtf.receiver_width(ready, downstream, run)
     encoding = 'MXTF' if width_ps is not None else 'ETFB'
     active = layer_ids(active_layers)
-    if len(active) < 6 and mxtf_ready is None:
-        raise ValueError('Sparse inputs require MXTF output')
+    if active != LEGACY_LAYERS and mxtf_ready is None:
+        raise ValueError('ETFB requires layers 0..5. Use MXTF for other layer configurations')
     if len(endpoints) != len(active) or len(set(endpoints)) != len(active) or idle_ms <= 0:
         raise ValueError('Expected distinct receiver endpoints per active layer and a positive idle timeout')
     output.mkdir(parents=True)
@@ -257,7 +257,8 @@ def main():
     try:
         config = json.loads(args.input_config.read_text())
         rows = logical_rows(config, 'layers')
-        active = layer_ids(config.get('active_layers', range(6)))
+        default = range(len(config['daq_planes'])) if 'daq_planes' in config else LEGACY_LAYERS
+        active = layer_ids(config.get('active_layers', default))
         if layer_ids(row['layer'] for row in rows) != active:
             raise ValueError('Receiver layers must match active_layers')
         if args.mxtf_sender and any(row.get('calibration_offset_ps', 0) != 0 for row in rows):

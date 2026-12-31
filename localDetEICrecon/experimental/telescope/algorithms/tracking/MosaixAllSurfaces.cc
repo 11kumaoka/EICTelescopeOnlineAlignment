@@ -59,7 +59,8 @@ std::shared_ptr<::eicrecon::CKFTracking::CKFTrackingFunction> makeMosaixTileRetr
 
 std::shared_ptr<::eicrecon::CKFTracking::CKFTrackingFunction> makeMosaixAllSurfaces(
     std::shared_ptr<const Acts::TrackingGeometry> geo,
-    std::shared_ptr<const Acts::MagneticFieldProvider> field, const Acts::Logger& log) {
+    std::shared_ptr<const Acts::MagneticFieldProvider> field, const Acts::Logger& log,
+    unsigned physicalLayers) {
   // NavigationHelpers in ACTS 45.3.0 expects confinedLayers() on leaf volumes.
   // Fail closed on an unexpected arrangement, before any event is processed.
   std::set<const Acts::Surface*> sensors;
@@ -79,9 +80,9 @@ std::shared_ptr<::eicrecon::CKFTracking::CKFTrackingFunction> makeMosaixAllSurfa
       }
     }
   });
-  if (layers != 6 || sensors.size() != 72)
-    throw std::runtime_error("MOSAIX navigator expected six planes with 72 distinct tile surfaces");
-  std::clog << "MOSAIX CKF: TryAllNavigator, 6 x 12 finite tile surfaces" << std::endl;
+  if (layers != physicalLayers || sensors.size() != layers * 12)
+    throw std::runtime_error("MOSAIX navigator tile surfaces disagree with the configured layer count");
+  std::clog << "MOSAIX CKF: TryAllNavigator, " << layers << " x 12 finite tile surfaces" << std::endl;
   return makeFinder(std::move(geo), std::move(field), log, {});
 }
 } // namespace eicrecon::telescope

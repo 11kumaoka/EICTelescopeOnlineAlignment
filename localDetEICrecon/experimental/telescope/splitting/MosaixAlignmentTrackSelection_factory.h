@@ -28,7 +28,7 @@
 namespace eicrecon::telescope {
 
 struct MosaixAlignmentSelectionConfig {
-  unsigned requiredLayerMask = 0x3f;
+  unsigned requiredLayerMask = mosaix_layers::legacyMask;
 };
 
 class MosaixAlignmentTrackSelection_factory
@@ -95,7 +95,7 @@ class MosaixAlignmentTrackSelection_factory
       throw std::runtime_error("Missing MOSAIX measurement or alignment context");
     const auto geometry = m_acts().actsGeoProvider();
     if (!geometry) throw std::runtime_error("Missing MOSAIX ACTS geometry");
-    const auto reference = mosaixFitReference(track, states, m_alignment().front()->geometry);
+    const auto reference = mosaixFitReference(track, states, m_alignment().front()->geometry, m_requiredLayerMask());
     for (const auto& entry : states) {
       try {
         (void)nativeEquation(*geometry, reference, entry.second.referenceSurface(),
@@ -120,11 +120,16 @@ public:
       m_minLayers = settings.value("min_layers", 0u);
       m_requireEndpoints = settings.value("require_endpoints", false);
       m_maxOutliers = settings.value("max_outliers", 0u);
-      if (m_minLayers && m_requiredLayerMask() != 0x3f)
-        throw std::invalid_argument("Five-of-six alignment requires six tracking layers");
+      if (settings.contains("active_layers") || m_minLayers) {
+        unsigned configuredMask = 0;
+        for (int i : ::telescope::mosaixActiveLayers(settings)) configuredMask |= 1u << i;
+        if (m_requiredLayerMask() != configuredMask)
+          throw std::invalid_argument("Alignment tracking mask disagrees with active_layers");
+      }
     }
     m_decoder = m_geometry().detector()->readout("MosaixHits").idSpec().decoder();
-    if (m_requiredLayerMask() > 0x3f || std::bitset<6>(m_requiredLayerMask()).count() < 4)
+    if ((m_requiredLayerMask() >> mosaix_layers::configured(manager)) ||
+        std::popcount(m_requiredLayerMask()) < 4)
       throw std::invalid_argument("MOSAIX alignment requires at least four valid layers");
   }
 
@@ -136,7 +141,7 @@ public:
     if (m_paths().size() != 1 || !m_paths().front())
       throw std::runtime_error("Missing MOSAIX alignment layer mask");
     const auto actualMask = m_paths().front()->activeLayerMask;
-    if ((m_minLayers || m_requiredLayerMask() != 0x3f) && actualMask != m_requiredLayerMask())
+    if (actualMask != m_requiredLayerMask())
       throw std::runtime_error("MOSAIX alignment selection mask differs from MXTF active layer mask");
 
     const Acts::TrackContainer input(*m_tracks().front(), *m_states().front());

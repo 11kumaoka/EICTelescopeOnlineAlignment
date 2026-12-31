@@ -36,7 +36,8 @@ def snapshot(path, digest, stamp):
     if not digest or doc.get('snapshot_sha256') != digest:
         return MISSING
     poses = []
-    for layer in range(LAYERS):
+    count = (len(doc.get("positions", ())) + TILES - 1) // TILES
+    for layer in range(count if 4 <= count <= 7 else LAYERS):
         try:
             poses.append(layer_pose((p for p in doc['positions'] if p['layer'] == layer), layer))
         except (KeyError, TypeError, ValueError, OverflowError):
@@ -78,7 +79,7 @@ def motion(before, after):
 
 def restore_match(target, actual):
     """Check the restored poses themselves. Snapshot hashes include the version."""
-    if None in target or None in actual:
+    if len(target) != len(actual) or None in target or None in actual:
         return None
     for (_, old), (_, new) in zip(target, actual):
         for a, b in zip(old, new):
@@ -108,8 +109,12 @@ def history(root):
         poses[v] = load_snapshot(directory, state)
         parent = state.get('parent_version')
         restored = state.get('restore_version')
-        before = MISSING
-        if (parent in poses and parent < v and
+        missing = (None,) * len(poses[v])
+        before = missing
+        original = poses.get(0, missing)
+        if len(original) != len(poses[v]):
+            original = missing
+        if (parent in poses and parent < v and len(poses[parent]) == len(poses[v]) and
                 states[parent].get('snapshot_sha256') == state.get('parent_snapshot_sha256')):
             before = poses[parent]
         matched = None
@@ -126,7 +131,7 @@ def history(root):
                          batch_id=state.get('fit_id') if restored is None else None,
                          source=state.get('schema'), time_utc=utc, sequence=state.get('first_sequence'),
                          applied=list(map(motion, before, poses[v])),
-                         cumulative=list(map(motion, poses.get(0, MISSING), poses[v]))))
+                         cumulative=list(map(motion, original, poses[v]))))
     return dict(id=first['run_id'], number=first['run_number'], updates=rows)
 
 

@@ -61,7 +61,7 @@ def parameters(estimates):
         if axis in ('X', 'Y', 'Z', 'Rx', 'Ry', 'Rz'):
             require((unit == 'mrad') == axis.startswith('R'))
         key = e['layer'], axis
-        require(key not in seen and type(e['layer']) is int and e['layer'] in range(6) and
+        require(key not in seen and type(e['layer']) is int and e['layer'] in range(7) and
                 math.isfinite(e['value']) and math.isfinite(e['error']) and e['error'] >= 0)
         seen.add(key)
         values.append(dict(layer=e['layer'], parameter=axis, unit=unit,

@@ -30,8 +30,9 @@ function renderStableResiduals(panel, run) {
     Array.isArray(hist.bins) && hist.bins.length === 402 &&
     hist.bins.every(v => Number.isSafeInteger(v) && v >= 0) &&
     hist.bins.reduce((a,b) => a+b, 0) === hist.count;
+  const count = run?.layer_count ?? 6;
   const validLayers = data =>
-    [data?.x, data?.y].every(h => Array.isArray(h) && h.length === 6 && h.every(valid)) &&
+    [data?.x, data?.y].every(h => Array.isArray(h) && h.length === count && h.every(valid)) &&
     data.x.every((hist, i) => hist.count === data.y[i].count);
   const ready = [];
   if (summary) {
@@ -58,7 +59,7 @@ function renderStableResiduals(panel, run) {
   const grid = setNode('div', null, 'set-residual-grid');
   box.append(grid);
   for (const [key, name, color] of [['x', 'Global Y', '#008061'], ['y', 'Global Z', '#3864bf']]) {
-    for (let layer = 0; layer < 6; layer++) {
+    for (let layer = 0; layer < count; layer++) {
       const bins = Array(402).fill(0);
       let n = 0, sum = 0, squares = 0;
       for (const data of ready) {
@@ -177,7 +178,8 @@ function setAlignmentView(panel, standalone) {
   }
 
   // SVG percentages keep circles round and ticks legible even when the tab starts hidden.
-  const colors = ['#007976', '#6551bc', '#c15a14', '#2872c1', '#b33573', '#617c16'];
+  const palette = ['#007976', '#6551bc', '#c15a14', '#2872c1', '#b33573', '#617c16', '#225e8c'];
+  let colors = palette.slice(0, 6);
   const stableColor = '#0959ec';
   function key(text, color, solid = false) {
     const label = node('span', text, solid ? 'set-key set-filled' : 'set-key');
@@ -224,7 +226,7 @@ function setAlignmentView(panel, standalone) {
     for (const pt of points) {
       const {set, step, color, layerIndex, stable} = pt;
       // Separate layers slightly inside each set. All iterations share one x position.
-      const offset = signed ? (layerIndex - 2.5) * Math.min(.14, .025 * span) : 0;
+      const offset = signed ? (layerIndex - (colors.length - 1) / 2) * Math.min(.14, .025 * span) : 0;
       const label = 'Set #' + set.set_id + ' · v' + step.iteration +
         (signed ? ' · L' + layerIndex : '') + ' · ' + title + ' ' + decimal(pt.y) +
         (stable ? ' · Stable' : ' · ' + (fitStatus(set, step) ?? missing).replaceAll('_', ' ')) +
@@ -373,6 +375,8 @@ function setAlignmentView(panel, standalone) {
     const selectSet = id => { pinned = id; iterationIndex = undefined; display(); };
     function display() {
       const run = feed.runs.find(r => r.run_id === selectedRun) ?? feed.runs[0];
+      colors = palette.slice(0, run.layer_count ?? 6);
+      if (layer >= colors.length) layer = 0;
       if (run.run_id !== selectedRun) {
         selectedRun = run.run_id;
         pinned = iterationIndex = selectedVersion = selectedMetric = undefined;
@@ -485,7 +489,7 @@ function setAlignmentView(panel, standalone) {
               : 'Validation gain ' + decimal(q.cv_gain) + ' ± ' + decimal(q.cv_gain_se);
             selected.append(node('small', 'Mille χ²/NDF ' + decimal(q.chi2_ndf) +
               (q.parent_tfs == null ? '' : ' · Accepted parent TFs ' + count(q.parent_tfs)) +
-              ' · Six-layer TFs ' + count(q.common_tfs) + ' · Rank ' + count(q.rank) + ' · ' + validation));
+              ' · TFs with all tracking layers ' + count(q.common_tfs) + ' · Rank ' + count(q.rank) + ' · ' + validation));
             const scaling = run.chi2_diagnostic_only ? 'Solver error scale ×' : 'Trial only · Error scale ×';
             selected.append(node('small', 'Pede status ' + (q.pede_status ?? 'unavailable') +
               (q.warning ? ' · ' + q.warning : '') +
@@ -532,7 +536,7 @@ function setAlignmentView(panel, standalone) {
         if (stable.length) {
           const historyTitle = node('div', null, 'set-line');
           historyTitle.append(node('strong', 'Stable geometry history'),
-            choice('Layer', ['L0','L1','L2','L3','L4','L5'], layer, i => { layer = i; display(); }));
+            choice('Layer', colors.map((_, i) => 'L' + i), layer, i => { layer = i; display(); }));
           parts.push(historyTitle, setTable('Stable geometry history', ['Set', ...poseHeaders, 'Calibration ID'],
             stable, s => [...pose(s.positions?.[layer] ?? Array(6).fill(null)), node('code', s.calibration_id || missing)]));
         }

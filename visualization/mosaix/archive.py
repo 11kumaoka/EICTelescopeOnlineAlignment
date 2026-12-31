@@ -41,7 +41,7 @@ def collect(run):
     payload = {"/latest.json": raw, "/" + name: path.read_bytes()}
     if not payload["/" + name].startswith(b"root"):
         raise ValueError("Invalid ROOT file")
-    windows = server.WindowMonitor(run / "builder/subtf-windows.jsonl")
+    windows = server.WindowMonitor(run / "builder/subtf-windows.jsonl", layer_count=meta.get("layer_count", 6))
     for route in server.FEEDS:
         try:
             value = server.feed(route, directory, [run], windows)

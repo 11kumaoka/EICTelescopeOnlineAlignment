@@ -1,5 +1,8 @@
 #pragma once
 
+#include "../MosaixLayout.h"
+
+#include <bit>
 #include <bitset>
 #include <cstddef>
 #include <vector>
@@ -27,22 +30,25 @@ struct MosaixAlignmentDecisions {
 // Layer lookup returns an empty optional for an invalid measurement association.
 template <typename Track, typename LayerLookup>
 AlignmentDecision alignmentDecision(const Track& track, LayerLookup layerOf,
-                                    unsigned requiredMask = 0x3f, unsigned minimum = 0,
+                                    unsigned requiredMask = mosaix_layers::legacyMask, unsigned minimum = 0,
                                     bool requireEndpoints = false, unsigned maxOutliers = 0) {
-  const std::bitset<6> required(requiredMask);
-  // Only the otherwise complete five-of-six sample may recover one
-  // excluded middle layer. Never reinterpret the excluded hit as a measurement.
-  const bool recovery = maxOutliers == 1 && minimum == 5 && requiredMask == 0x3f && requireEndpoints;
-  if (track.nOutliers() && (!recovery || track.nOutliers() != 1 || track.nMeasurements() != 5))
+  const std::bitset<mosaix_layers::maxCount> required(requiredMask);
+  if (requiredMask > mosaix_layers::maxMask || required.count() < 4)
+    return AlignmentDecision::InvalidState;
+  // Excluded points never count as measurements. Both endpoints of the
+  // tracking mask must remain measured when recovering a middle outlier.
+  const bool recovery = maxOutliers == 1 && minimum >= 4 && minimum < required.count() && requireEndpoints;
+  if (track.nOutliers() && (!recovery || track.nOutliers() != 1 ||
+                           track.nMeasurements() < minimum || track.nMeasurements() >= required.count()))
     return AlignmentDecision::Outlier;
-  std::bitset<6> layers, excluded;
+  std::bitset<mosaix_layers::maxCount> layers, excluded;
   unsigned count = 0, outliers = 0;
   bool invalid = false;
   for (const auto state : track.trackStatesReversed()) {
     if (state.typeFlags().isOutlier()) {
       if (!recovery || ++outliers > 1) return AlignmentDecision::Outlier;
       const auto layer = layerOf(state);
-      if (!layer || *layer >= excluded.size()) invalid = true;
+      if (!layer || *layer >= excluded.size() || !required.test(*layer)) invalid = true;
       else excluded.set(*layer);
       continue;
     }
@@ -57,7 +63,9 @@ AlignmentDecision alignmentDecision(const Track& track, LayerLookup layerOf,
   if (count < (minimum ? minimum : required.count()) || count > required.count()) return AlignmentDecision::MeasurementCount;
   if (layers.count() != count || (layers & ~required).any() || (layers & excluded).any())
     return AlignmentDecision::DuplicateLayer;
-  if (requireEndpoints && (!layers.test(0) || !layers.test(5))) return AlignmentDecision::MissingEndpoint;
+  if (requireEndpoints && (!layers.test(std::countr_zero(requiredMask)) ||
+                           !layers.test(std::bit_width(requiredMask) - 1)))
+    return AlignmentDecision::MissingEndpoint;
   return AlignmentDecision::Accepted;
 }
 

@@ -1,5 +1,5 @@
 #include "../monitoring/RunStatistics.h"
-// Six-plane MOSAIX alignment, one official double precision record per selected track.
+// MOSAIX alignment, one official double precision record per selected track.
 #include "AlignmentContextFactory.h"
 #include "VersionedMille.h"
 #include "MosaixParameters.h"
@@ -65,7 +65,7 @@ struct Batch {
   versioned::VersionBatch current;
   MosaixSetSpan span;
   std::string snapshotHash;
-  std::array<double,6> layerXmm{};
+  std::vector<double> layerXmm;
   uint64_t resolved = 0;
   std::map<std::string, uint64_t> rejected{{"outlier",0}, {"invalidState",0},
                                            {"measurementCount",0}, {"duplicateLayer",0}};
@@ -161,7 +161,10 @@ class MosaixMilleProcessor final : public JEventProcessor {
     const auto converter = geo.cellIDPositionConverter();
     std::set<uint64_t> surfaces;
     Json mapping = Json::array();
-    for (int layer = 0; layer < 6; ++layer) {
+    const auto physicalLayers = mosaix_layers::configured(manager);
+    if (static_cast<unsigned>(activeLayers.back()) >= physicalLayers)
+      throw std::runtime_error("MOSAIX alignment layer outside geometry");
+    for (int layer = 0; layer < static_cast<int>(physicalLayers); ++layer) {
       for (int tile = 0; tile < 12; ++tile) {
         const auto id = eic::telescope::streaming::mosaixCellID(layer, tile, 0, 0);
         const auto* volume = converter->findContext(id);
@@ -231,7 +234,7 @@ class MosaixMilleProcessor final : public JEventProcessor {
       report["excluded_layers"] = excluded;
     }
     // Keep the Eigen expressions below independent of the Track template argument.
-    const Acts::BoundTrackParameters reference = mosaixFitReference(track, states, gctx);
+    const Acts::BoundTrackParameters reference = mosaixFitReference(track, states, gctx, requiredMask);
     if (diagnostics) report["reference"] = matrix(reference.parameters().head<4>());
     std::vector<Row> rows;
     for (const auto& [layer, state] : states) {
@@ -386,7 +389,7 @@ public:
     }
 #endif
     if (sensors.empty()) initializeSensors(*geometry);
-    if (activeLayers.size() != 6) {
+    {
       unsigned expectedMask = 0;
       for (int layer : activeLayers) expectedMask |= 1u << layer;
       const auto* paths = event->GetSingle<splitting::MosaixCandidatePaths>("MosaixCandidatePaths");
@@ -396,6 +399,7 @@ public:
 #ifdef TELESCOPE_MILLE_ZMQ
     if (batchSize && state.snapshotHash.empty()) {
       state.snapshotHash = ::telescope::mosaixSnapshot(identity, context->version, (*snapshot)->correction);
+      state.layerXmm.assign(sensors.size() / 12, 0.);
       Json positions = Json::array();
       for (const auto& [volume, sensor] : sensors) {
         const auto center = sensor.surface->center(context->geometry);

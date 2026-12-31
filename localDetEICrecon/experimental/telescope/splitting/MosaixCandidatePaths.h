@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../MosaixLayout.h"
+
 #include "TrackCandidateFinder.h"
 #include <optional>
 #include <cstddef>
@@ -9,7 +11,7 @@ namespace eicrecon::telescope::splitting {
 
 // In-memory seed input. Indices refer to MosaixRecHits in the child event.
 struct MosaixCandidatePaths {
-  unsigned activeLayerMask = 0x3f;
+  unsigned activeLayerMask = mosaix_layers::legacyMask;
   std::vector<unsigned> layers;
   std::vector<std::size_t> forward, backward;
   // Time-selected children have no privileged direction or track. Search

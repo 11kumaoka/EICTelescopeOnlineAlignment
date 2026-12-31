@@ -9,8 +9,9 @@ from mosaixReplayer.mxcr_tf import layer_ids
 from mosaixReplayer.mxtf import check_width
 
 
-def _per_plane(value, planes, key):
-    """Lists follow beam order. JSON maps explicitly name the physical planes."""
+def _per_plane(value, order, active, key):
+    """Accept the complete wiring table or just its active rows, in beam order."""
+    planes = tuple(order[i] for i in active)
     if key in ('active_gta', 'gta_to_logical_tile') and isinstance(value, list) and all(
             type(i) is int for i in value):
         return [value] * len(planes)
@@ -20,10 +21,13 @@ def _per_plane(value, planes, key):
         if any(not str(k).isascii() or not str(k).isdigit() for k in value):
             raise ValueError(f'Invalid DAQ plane in inputs.{key}')
         mapped = {int(k): v for k, v in value.items()}
-        if len(mapped) == len(value) and set(mapped) == set(planes):
+        if len(mapped) == len(value) and set(mapped) in (set(planes), set(order)):
             return [mapped[p] for p in planes]
-    elif isinstance(value, list) and len(value) == len(planes):
-        return value
+    elif isinstance(value, list):
+        if len(value) == len(order):
+            return [value[i] for i in active]
+        if len(value) == len(planes):
+            return value
     elif isinstance(value, str) and key in ('files', 'endpoint'):
         return [value] * len(planes)
     raise ValueError(f'Expected inputs.{key} for DAQ planes {list(planes)}')
@@ -66,30 +70,40 @@ def resolve_inputs(config: dict, base: Path, geometry: dict, run_number: int, *,
         raise ValueError('Expected a positive uint32 run number')
     if type(integration_window_ps) is not int or integration_window_ps <= 0:
         raise ValueError('Expected a positive integration_window_ps')
-    active = layer_ids(range(LAYERS) if active_layers is None else active_layers)
-    if len(active) < LAYERS and 'daq_planes' in geometry:
-        raise ValueError('Mapped geometry requires all six active layers')
-    mapped = len(active) == LAYERS
-    planes = plane_order(geometry.get('daq_planes', list(active))) if mapped else active
+    # Standalone wiring checks may provide only the DAQ labels or no geometry.
+    roster = geometry.get('layer_x_mm', geometry.get('daq_planes', list(range(LAYERS))))
+    if not isinstance(roster, (list, tuple)):
+        raise ValueError('Expected an array of layer_x_mm or daq_planes')
+    count = len(roster)
+    order = plane_order(geometry.get('daq_planes', list(range(count))), count=count)
+    active = layer_ids(range(count) if active_layers is None else active_layers)
+    if active[-1] >= count:
+        raise ValueError('Active layer outside configured MOSAIX geometry')
+    mapped = 'daq_planes' in geometry or len(active) == count
+    planes = tuple(order[i] for i in active)
+
+    def settings(key, default=None):
+        return _per_plane(config.get(key, default), order, active, key)
+
     port = config.get('first_port', 5600)
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError('Invalid inputs.first_port')
-    endpoints = _per_plane(config.get('endpoint', 'tcp://127.0.0.1:{port}'), planes, 'endpoint')
+    endpoints = settings('endpoint', 'tcp://127.0.0.1:{port}')
     identity = list(range(TILES))
     unset = [None] * len(planes)
-    tiles = _per_plane(config.get('gta_to_logical_tile', identity), planes, 'gta_to_logical_tile')
-    active_gta = _per_plane(config.get('active_gta', unset), planes, 'active_gta')
-    suppressed = _per_plane(config.get('zero_suppression', unset), planes, 'zero_suppression')
+    tiles = settings('gta_to_logical_tile', identity)
+    active_gta = settings('active_gta', unset)
+    suppressed = settings('zero_suppression', unset)
     result = dict(active_layers=list(active), layers=[])
     if mapped:
-        result['daq_planes'] = list(planes)
-    chips = _per_plane(config.get('chips', unset), planes, 'chips')
+        result['daq_planes'] = list(order)
+    chips = settings('chips', unset)
     expected = [chip for chip in chips if chip is not None]
     if (any(not isinstance(chip, str) or not chip.strip() for chip in expected)
             or len(set(expected)) != len(expected)):
         raise ValueError('Expected distinct nonempty chip names')
     if not live:
-        files = _per_plane(config.get('files'), planes, 'files')
+        files = settings('files')
         result['sources'] = []
 
     sockets, paths, names = set(), set(), set()

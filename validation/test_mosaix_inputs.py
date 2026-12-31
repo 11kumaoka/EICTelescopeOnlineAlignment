@@ -65,8 +65,8 @@ class InputTest(unittest.TestCase):
         plan = resolve_inputs({'files': self.pattern}, self.base, {}, 127, active_layers=active)
         self.assertEqual([s['layer'] for s in logical_rows(plan, 'sources')], active)
         self.assertNotIn('daq_planes', plan)
-        with self.assertRaisesRegex(ValueError, 'six'):
-            resolve_inputs({}, self.base, self.geometry, 127, active_layers=active, live=True)
+        mapped = resolve_inputs({}, self.base, self.geometry, 127, active_layers=active, live=True)
+        self.assertEqual([s['plane'] for s in logical_rows(mapped, 'layers')], self.planes[:5])
         live = resolve_inputs(dict(endpoint='tcp://*:{port}', first_port=6100,
                                    active_gta=[2, 7], zero_suppression=True,
                                    gta_to_logical_tile=list(reversed(range(12)))),
@@ -77,6 +77,37 @@ class InputTest(unittest.TestCase):
         self.assertEqual(layer['active_gta'], [2, 7])
         self.assertTrue(layer['zero_suppression'])
         self.assertEqual(layer['gta_to_logical_tile'][0], 11)
+
+    def test_variable_geometry_and_sparse_wiring(self):
+        order = self.planes + [5]
+        (self.base / '05_run000127.mxcr').write_bytes(header(dict(
+            source=dict(chip_name='Sensor5'), acquisition=dict(clock_hz=40_000_000, sync_interval_cycles=2000))))
+        for n, active in [(n, list(range(n))) for n in range(4, 8)] + [(7, [0, 2, 4, 6]), (7, [1, 2, 3, 4, 5, 6])]:
+            with self.subTest(n=n, active=active):
+                geometry = dict(layer_x_mm=[250+40*i for i in range(n)], daq_planes=order[:n])
+                files = {str(p): self.pattern for p in order[:n]}
+                chips = [f'Sensor{p}' for p in order[:n]]
+                plan = resolve_inputs(dict(files=files, chips=chips), self.base, geometry, 127,
+                                      active_layers=active if len(active) < n else None)
+                self.assertEqual(plan['daq_planes'], order[:n])
+                self.assertEqual(plan['active_layers'], active)
+                cfg = self.base / 'planes.json'
+                cfg.write_text(json.dumps(plan))
+                rows = load_sources(cfg)
+                self.assertEqual([s['chip'] for s in rows], [chips[i] for i in active])
+                self.assertEqual([s['layer'] for s in rows], active)
+                self.assertEqual([s['plane'] for s in rows], [order[i] for i in active])
+                self.assertEqual([s['endpoint'] for s in rows], [f'tcp://127.0.0.1:{5600+i}' for i in active])
+                self.assertEqual([s['layer'] for s in logical_rows(plan, 'layers')], active)
+                subset = resolve_inputs(dict(files={str(order[i]): self.pattern for i in active},
+                                             chips=[chips[i] for i in active]), self.base, geometry, 127,
+                                        active_layers=active)
+                self.assertEqual(plan, subset)
+        with self.assertRaisesRegex(ValueError, 'outside configured'):
+            resolve_inputs({}, self.base, dict(layer_x_mm=[250,300,350,400]), 127,
+                           live=True, active_layers=[0,1,2,4])
+        with self.assertRaisesRegex(ValueError, 'per geometry layer'):
+            resolve_inputs({}, self.base, dict(layer_x_mm=[250,300,350,400], daq_planes=order), 127, live=True)
 
     def test_timing_and_readout_follow_header(self):
         for p, path in zip(self.planes, self.files):

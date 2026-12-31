@@ -2,7 +2,8 @@
 
 const $ = selector => document.querySelector(selector);
 const format = n => n.toLocaleString('en-US');
-const layers = [0, 1, 2, 3, 4, 5];
+const layerCount = typeof sensorBounds === 'undefined' ? 6 : sensorBounds.length;
+const layers = Array.from({length: layerCount}, (_, i) => i);
 function layerLabel(i, full = false) {
   if (!daqPlanes) return (full ? 'Layer ' : 'L') + i;
   const plane = String(daqPlanes[i]).padStart(2, '0');
@@ -362,7 +363,7 @@ function summary(meta, reference) {
     const label = key === 'unassigned' ? 'Unassigned' : 'v' + key;
     versions.append(element('span', label + ' · ' + format(count)));
   }
-  const disabled = layers.filter(i => !((meta.active_layer_mask ?? 63) & (1 << i)));
+  const disabled = layers.filter(i => !((meta.active_layer_mask ?? ((1 << layers.length) - 1)) & (1 << i)));
   if (disabled.length) item('Inactive', disabled.map(i => layerLabel(i)).join(', '));
   if (daqPlanes) {
     const row = element('div', 'Beam →', 'beam-order');
@@ -522,8 +523,8 @@ async function load(action, target, generation, retry = true) {
       previous.meta.monitoring_mask?.session === meta.monitoring_mask?.session &&
       meta.snapshot_id < previous.meta.snapshot_id)
     throw new Error('Waiting for the next complete snapshot. Keeping the current display.');
-  const mask = meta.active_layer_mask ?? 63;
-  if (!Number.isInteger(mask) || mask < 1 || mask > 63 || !(mask & (1 << meta.reference_layer)))
+  const mask = meta.active_layer_mask ?? ((1 << layers.length) - 1);
+  if (!Number.isInteger(mask) || mask < 1 || mask >= (1 << layers.length) || !(mask & (1 << meta.reference_layer)))
     throw new Error('Invalid active layer mask or inactive reference');
   const active = $('#active');
   if (!action && !target && !localSnapshots.size && sameSnapshot(meta, current) &&
@@ -567,13 +568,13 @@ async function load(action, target, generation, retry = true) {
       throw new Error('Incomplete raw hit distribution');
     const layerRawNames = layers.map(i => 'raw_hits_per_tf_l' + i);
     const hasLayerRawHits = layerRawNames.some(name => Object.hasOwn(meta.entries, name));
-    const activeMask = meta.active_layer_mask ?? 63;
+    const activeMask = meta.active_layer_mask ?? ((1 << layers.length) - 1);
     if (hasLayerRawHits && layerRawNames.some((name, i) =>
       meta.entries[name] !== ((activeMask & (1 << i)) ? meta.timeframes : 0)))
       throw new Error('Inconsistent per-layer raw hit distribution');
     const timeframePlots = Object.hasOwn(meta, 'mean_tracks_window');
-    const expected = (enabled ? (timeframePlots ? 36 : 35) : 18) + Number(hasSelection) + Number(hasMaskCounts)
-      + extraPairs + (hasLayerRawHits ? layers.length : 0) + (hasWindows ? 40 : 0) + (adjacent ? (hasWindows ? 40 : 10) : 0);
+    const expected = (enabled ? 5 * layers.length + 5 + Number(timeframePlots) : 3 * layers.length) + Number(hasSelection) + Number(hasMaskCounts)
+      + extraPairs + (hasLayerRawHits ? layers.length : 0) + (hasWindows ? 8 * (layers.length - 1) : 0) + (adjacent ? (hasWindows ? 8 : 2) * (layers.length - 1) : 0);
     if (Object.keys(meta.entries).length !== expected)
       throw new Error('Incomplete histogram set');
     const sheets = [], retained = [], paints = [], nextMaps = new Map();

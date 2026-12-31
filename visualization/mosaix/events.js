@@ -109,7 +109,8 @@ function residualPlot(svg, tracks, axis, limit) {
     parent.append(n);
     return n;
   };
-  const X = layer=>90+layer*100, Y = v=>100-66*Math.max(-1,Math.min(1,v/limit));
+  const count = typeof sensorBounds === 'undefined' ? 6 : sensorBounds.length;
+  const X = layer=>90+layer*500/(count-1), Y = v=>100-66*Math.max(-1,Math.min(1,v/limit));
   const label = 'Δ'+(axis ? 'Z' : 'Y')+' [µm]';
   svg.setAttribute('aria-label',label+' by layer, range ±'+limit);
   shape('text',{x:74,y:19,class:'strong'},label);
@@ -117,7 +118,7 @@ function residualPlot(svg, tracks, axis, limit) {
     shape('line',{x1:62,y1:Y(value),x2:615,y2:Y(value),stroke:value?'#e1e8ef':'#869eb0'});
     shape('text',{x:31,y:Y(value)+5},value);
   }
-  for (let l=0;l<6;++l) shape('text',{x:X(l),y:190},'L'+l);
+  for (let l=0;l<count;++l) shape('text',{x:X(l),y:190},'L'+l);
   tracks.forEach((track,i)=>{
     for (const row of clusterRows(track)) {
       const d = row.residualUm?.[axis];

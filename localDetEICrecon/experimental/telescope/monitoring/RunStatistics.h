@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../MosaixLayout.h"
+
 #include <JANA/JApplication.h>
 #include <array>
 #include <chrono>
@@ -20,7 +22,7 @@ struct RunStatistics final : JService {
     Count updates{}, rollbacks{}, version{};
     unsigned mask{};
     bool windows = true;
-    std::array<Count, 6> layers{};
+    std::array<Count, mosaix_layers::maxCount> layers{};
     std::map<Count, Count> committed;
   };
   std::mutex mutex;

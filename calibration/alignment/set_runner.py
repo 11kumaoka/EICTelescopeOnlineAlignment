@@ -36,7 +36,7 @@ def _positions(geometry):
     model = Geometry(geometry, pose="corrected")
     return [list(model.layer_pose(i).translation) +
             geometry["updates"][0].get(str(i), {}).get("rotation_vector_rad", [0.]*3)
-            for i in range(6)]
+            for i in range(model.layer_count)]
 
 
 def _bytes(root):
@@ -104,10 +104,6 @@ class Coordinator:
         config = manifest["config"]
         self.number = config["run_number"]
         tracking = config.get("tracking", {})
-        layers = list(range(6))
-        if (sorted(config.get("active_layers", layers)) != layers
-                or sorted(tracking.get("layers", layers)) != layers):
-            raise ValueError("Set replay requires all six MOSAIX readout and tracking layers")
         alignment = config.get("alignment", {})
         if tracks is None:
             tracks = alignment.get("accepted_tracks_per_batch", 100)
@@ -131,7 +127,14 @@ class Coordinator:
         if not (1 <= jobs <= 32 and 1 <= iterations <= 1000 and tracks > 0
                 and 0 < search_cut < math.inf and 0 <= preferred_mm < seed_mm < math.inf):
             raise ValueError("Invalid set, iteration, search radius or CKF limits")
-        self.start = read(nominal if nominal else self.run/"geometry.json")
+        original = read(self.run/"geometry.json")
+        self.start = read(nominal) if nominal else original
+        if len(self.start["layer_x_mm"]) != len(original["layer_x_mm"]):
+            raise ValueError("Nominal geometry changed the number of MOSAIX layers")
+        readout_mask, _, model = set_replay.alignment_layout(config, len(self.start["layer_x_mm"]))
+        self.targets = model["target_layers"]
+        if manifest.get("expected_active_layer_mask", readout_mask) != readout_mask:
+            raise ValueError("Set replay readout mask differs from acquisition")
         if not self.start.get("updates") or (not nominal and config.get("geometry", {}).get("pose") == "nominal"):
             self.start["updates"] = [{}]
         _positions(self.start)
@@ -145,6 +148,7 @@ class Coordinator:
         self.latest = (-1, self.v0, self.start)
         self.display = dict(run_id=self.rid, cutoff=search_cut, events=[], planes={})
         self.progress = dict(schema="mosaix-set-alignment-v1", run_id=self.rid, run_number=self.number,
+                             layer_count=len(self.start["layer_x_mm"]),
                              state="RUNNING", track_limit=tracks, chi2_diagnostic_only=True,
                              sets=[], peak_scratch_bytes=0)
         self.root.mkdir(parents=True)
@@ -266,7 +270,7 @@ class Coordinator:
                           accepted_digest=stats["accepted_digest"])
             if status == "STABLE":
                 histograms = stats.pop("stable_residuals", None)
-                if not valid_residuals(histograms):
+                if not valid_residuals(histograms, len(geometry["layer_x_mm"])):
                     raise ValueError("Missing or invalid final residual histograms")
                 record["stable_residuals"] = histograms
             if status == "GEOMETRY_CONVERGED" or (status == "NOT_CONVERGED" and iteration > 0):
@@ -325,7 +329,7 @@ class Coordinator:
                 raise ValueError("ACTS and Mille track counts differ")
             if previous_tracks is not None and stats["tracks"] < .8*previous_tracks:
                 fit.update(status="rejected", reason="More than 20% of selected tracks lost",
-                           delta=[[0.]*6 for _ in range(6)])
+                           delta=[[0.]*6 for _ in geometry["layer_x_mm"]])
             if fit["status"] == "stable" and fit["stage"] < highest_update:
                 fit.update(status="rejected", reason="Previously fitted axes no longer observable")
             poses.append(geometry)
@@ -346,7 +350,7 @@ class Coordinator:
             previous_tracks = stats["tracks"]
             highest_update = max(highest_update, fit["stage"])
             try:
-                geometry = set_replay.compose(geometry, fit["delta"])
+                geometry = set_replay.compose(geometry, fit["delta"], target_layers=self.targets)
             except ValueError as error:
                 reason = f"Invalid proposed geometry: {error}"
                 break

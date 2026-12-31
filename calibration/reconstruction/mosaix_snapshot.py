@@ -3,17 +3,21 @@ import json
 
 
 def compare_snapshot(final, snap, meta):
-    expected = 75 if any(k.startswith("delta_window_") for k in meta["entries"]) else 35
+    count = meta.get("layer_count", 6)
+    if type(count) is not int or not 4 <= count <= 7:
+        raise ValueError("Invalid snapshot layer count")
+    windows = any(k.startswith("delta_window_") for k in meta["entries"])
+    expected = 5 * count + 5 + (8 * (count - 1) if windows else 0)
     if "corr_x_adj0_l1" in meta["entries"]:
-        tags = ("", "_w0", "_w1", "_w2") if expected == 75 else ("",)
-        pairs = {f"corr_{axis}{tag}_adj{i}_l{i+1}" for axis in "xy" for tag in tags for i in range(5)}
+        tags = ("", "_w0", "_w1", "_w2") if windows else ("",)
+        pairs = {f"corr_{axis}{tag}_adj{i}_l{i+1}" for axis in "xy" for tag in tags for i in range(count - 1)}
         if not pairs <= meta["entries"].keys():
             raise ValueError("Incomplete adjacent correlations")
         expected += len(pairs)
         # Older snapshots contain only a run reference and adjacent pairs.
         if any("_pair" in key for key in meta["entries"]):
             other = {f"corr_{axis}{tag}_pair{i}_l{j}" for axis in "xy" for tag in tags
-                     for i in range(6) for j in range(i+2, 6) if meta["reference_layer"] not in (i, j)}
+                     for i in range(count) for j in range(i+2, count) if meta["reference_layer"] not in (i, j)}
             if not other <= meta["entries"].keys():
                 raise ValueError("Incomplete selectable reference correlations")
             expected += len(other)
@@ -21,7 +25,7 @@ def compare_snapshot(final, snap, meta):
         expected += 1
         if meta["entries"]["raw_hits_per_tf"] != meta["timeframes"]:
             raise ValueError("Invalid raw hit distribution count")
-    names = [f"raw_hits_per_tf_l{i}" for i in range(6)]
+    names = [f"raw_hits_per_tf_l{i}" for i in range(count)]
     if any(name in meta["entries"] for name in names):
         expected += len(names)
         mask = meta.get("active_layer_mask", 63)

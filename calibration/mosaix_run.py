@@ -122,22 +122,32 @@ def prepare(args, folder):
         raise ValueError("tf_width_us must cover a whole number of integration windows")
 
     tracking = {"chi2_cut_off": 10000., **cfg.get("tracking", {})}
-    full = len(tracking.get("layers", layers)) == 6
-    if full:
+    physical = len(geometry["layer_x_mm"])
+    count = len(tracking.get("layers", layers))
+    # Preserve acquisition-only defaults for existing four/five-plane profiles.
+    default_sets = count == physical and count >= 6
+    if default_sets:
         tracking.setdefault("recovery", "1")
-    elif len(layers) < 6:
+    if physical != 6 or len(layers) < physical:
         tracking.setdefault("layers", layers)
     unfolder = dict(event_identification="time", min_track_hits=3, search_window_range=1)
+    if physical == 4:
+        unfolder["min_coincident_layers"] = 4
     unfolder.update(cfg.get("unfolder", {}))
+    if "min_seed_layers" in tracking:
+        seed_min = tracking.pop("min_seed_layers")
+        rc._integer(seed_min, 3, count)
+        if "min_track_hits" in cfg.get("unfolder", {}) and seed_min != unfolder["min_track_hits"]:
+            raise ValueError("tracking.min_seed_layers conflicts with unfolder.min_track_hits")
+        unfolder["min_track_hits"] = seed_min
     if unfolder["event_identification"] == "time":
         unfolder.setdefault("search_time_ns", width / 1000)
         unfolder.setdefault("max_residual", 5.)
-    options = cfg.get("sets", {} if full else False)
+    options = cfg.get("sets", {} if default_sets else False)
     if options is not False:
-        fields(options, "tracks seconds jobs iterations policy min_layers require_endpoints max_outliers", "sets")
+        fields(options, "tracks seconds jobs iterations policy min_layers require_endpoints max_outliers "
+               "fixed_layers mode", "sets")
     selected = options is not False and not args.no_sets
-    if selected and not full:
-        raise ValueError("Iterative alignment requires six tracking layers. Use sets=false or --no-sets.")
     overrides = dict(tracks=args.tracks, seconds=args.set_seconds, iterations=args.iterations, jobs=args.jobs)
     if not selected and any(x is not None for x in overrides.values()):
         raise ValueError("Track set options require enabled sets")
@@ -152,11 +162,19 @@ def prepare(args, folder):
         rc._integer(sets["iterations"], 1, 1000)
         if sets["seconds"] is not None:
             set_windows(sets["seconds"], width)
-        minimum = options.get("min_layers", 5)
-        endpoints = options.get("require_endpoints", minimum == 5)
-        alignment.update(accepted_tracks_per_batch=sets["tracks"], mode="xyzrxyz", fixed_layers=[],
+        minimum = options.get("min_layers", max(4, count - 1))
+        rc._integer(minimum, 4, count)
+        endpoints = options.get("require_endpoints", minimum < count)
+        if type(endpoints) is not bool:
+            raise ValueError("sets.require_endpoints must be boolean")
+        if minimum == count:
+            endpoints = False
+        if options.get("mode", "xyzrxyz") != "xyzrxyz":
+            raise ValueError("Iterative Track Sets use staged mode xyzrxyz")
+        alignment.update(accepted_tracks_per_batch=sets["tracks"], mode="xyzrxyz",
+                         fixed_layers=options.get("fixed_layers", []),
                          min_layers=minimum, require_endpoints=endpoints,
-                         max_outliers=options.get("max_outliers", int(bool(endpoints))))
+                         max_outliers=options.get("max_outliers", int(bool(endpoints) and minimum < count)))
         write_json(folder/"policy.json", options.get("policy", {}))
 
     same_run = cfg.get("run", number) == number
@@ -224,7 +242,14 @@ def preflight(args):
         print("Run", config["run_number"], "·", workflow["sync_mode"],
               "·", config["integration_window_ps"]/1_000_000, "µs/window",
               "·", f"{sets['tracks']} tracks/set" if sets else "acquisition only")
+        tracking = config["tracking"]
+        print("Geometry layers", len(read(folder/"geometry.json")["layer_x_mm"]),
+              "· tracking", tracking.get("layers", config["active_layers"]),
+              "· recovery", tracking.get("recovery", "0"))
         if sets:
+            a = config["alignment"]
+            print("Minimum alignment layers", a["min_layers"], "· endpoints", a["require_endpoints"],
+                  "· max outliers", a["max_outliers"], "· fixed", a["fixed_layers"])
             print("Set duration", "unlimited" if sets["seconds"] is None else f'{sets["seconds"]} s',
                   "· iterations", sets["iterations"], "· concurrent sets", sets["jobs"])
         print("Masked pixels", len(read(folder/"pixel_mask.json")),

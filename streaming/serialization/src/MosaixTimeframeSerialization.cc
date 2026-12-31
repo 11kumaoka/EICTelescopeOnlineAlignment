@@ -13,12 +13,12 @@ namespace {
 static_assert(sizeof(mosaix_fb::Hit) == 12);
 
 void validateMask(std::uint8_t mask) {
-  if (!mask || mask > 0x3f)
+  if (!mask || mask > mosaix_layers::maxMask)
     throw std::runtime_error("invalid MOSAIX active layer mask");
 }
 
 void validateHit(const MosaixHit& hit, std::uint8_t mask) {
-  if (hit.layer > 5 || !(mask & (1u << hit.layer)) || hit.tile > 11 || hit.column > 155 || hit.row > 443) {
+  if (hit.layer >= mosaix_layers::maxCount || !(mask & (1u << hit.layer)) || hit.tile > 11 || hit.column > 155 || hit.row > 443) {
     throw std::runtime_error("MOSAIX hit coordinate out of range");
   }
 }

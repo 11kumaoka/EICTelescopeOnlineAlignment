@@ -20,7 +20,7 @@ bash run.sh --config configs/run93.json
 | [configs/run93.json](../configs/run93.json) | 上記の装置設定に Run 番号、マスク3ピクセル、表示イベント14件を加えます。Run 93 の再現に使用します。 |
 | [configs/run70.json](../configs/run70.json) | 実測5層の入力例。L0〜4 の取得、Tracking、Monitoring、ROOT 出力を行う構成です。 |
 
-時間による Event Identification では `unfolder.recovery_min_layers` が Tracking 対象の層数を超えると、起動前にエラーになります。例えば4層で通常5層・救済4層の設定は使用できます。通常の再構成と各 Set の再 Tracking では、イベント識別、クラスタリング、Seed、CKF、採用条件の設定を共通の処理で生成します。再 Tracking は Set ごとの Geometry と出力先を使用します。
+時間による Event Identification では `unfolder.recovery_min_layers` が Tracking 対象の層数を超えると、起動前にエラーになります。例えば6層設置でTracking対象が4層なら、通常5層・救済4層の設定を使用できます。通常の再構成と各 Set の再 Tracking では、イベント識別、クラスタリング、Seed、CKF、採用条件の設定を共通の処理で生成します。再 Tracking は Set ごとの Geometry と出力先を使用します。
 
 ## Monitoring の負荷と更新間隔
 
@@ -92,16 +92,44 @@ bash run.sh --config configs/beam.json --run 123 \
 | 変更したい内容 | 指定場所 |
 |---|---|
 | 取得番号、入力ファイル | `run`、`inputs.files` または `--run`、`--input`。パターンに `{run}`、`{plane}`、`{layer}` を使用できます。 |
-| 層と配線 | `active_layers` は読み出す論理層番号の昇順。6層で配線が異なる場合は Geometry の `daq_planes` をビーム順に設定します。ファイル名が規則的でない場合は Run 93 のように `inputs.files` を DAQ 番号ごとの辞書にします。 |
+| 層と配線 | `active_layers` は読み出す論理層番号の昇順。配線が異なる場合は Geometry の `daq_planes` をビーム順に設定します。ファイル名が規則的でない場合は Run 93 のように `inputs.files` を DAQ 番号ごとの辞書にします。 |
 | 位置・向き、マスク | `geometry`、`mask` または `--geometry`、`--mask`。マスク省略時は空です。Geometry の `layer_x_mm`、`tile_poses`、反転、初期補正を確認してください。初期補正 `updates` は 0 件または 1 件です。 |
 | 取得条件 | `integration_window_ps` は既定で 50000000 ps（50 µs）。全入力のヘッダーと一致させます。`max_raw_hits_per_tf` は 0 で上限なし。`clustering` は真偽値です。 |
 | イベント識別・Seed | `unfolder` 内の `search_window_range`、`search_time_ns`、`min_track_hits`、`max_initial_slope`、`max_residual`（mm）、`preferred_seed_residual_mm`。 |
-| Tracking | `tracking` 内の `chi2_cut_off` は CKF の判定値です。`beam_q_over_p` は符号付き電荷と運動量の比（GeV⁻¹）。`recovery` は文字列の `"0"`、`"seeds"`、`"backward"`、`"1"`。拡張探索は6層用です。 |
+| Tracking | `tracking` 内の `chi2_cut_off` は CKF の判定値です。`beam_q_over_p` は符号付き電荷と運動量の比（GeV⁻¹）。`recovery` は文字列の `"0"`、`"seeds"`、`"backward"`、`"1"`。対応層数と各モードは下記を参照してください。 |
 | Track Set | `sets.tracks` または `--tracks` は Alignment に採用した本数の目安です。既定は 100 本、時間上限なし。親 TF を分割しないので実際の本数は超える場合があります。`sets.seconds` または `--set-seconds` を指定すると取得時間でも区切ります。 |
 | 反復・並列数 | `sets.iterations`、`sets.jobs`、`workers` または `--iterations`、`--jobs`、`--workers`。順に Set 内の反復上限、同時処理する Set 数、取得側のワーカー数です。 |
-| 採用条件 | `sets.min_layers` は 5 または 6。5 の既定値は `require_endpoints=true`、`max_outliers=1`。6 を指定すると全6層が必要になります。収束判定を個別に変更する場合は `sets.policy` に [既存の判定項目](../calibration/alignment/set_fit.py) を指定します。 |
+| 採用条件 | `sets.min_layers`、`sets.require_endpoints`、`sets.max_outliers`。収束条件は `sets.policy` に [既存の判定項目](../calibration/alignment/set_fit.py) を指定します。 |
 
-検出器モデルは6層、各12タイル、ビーム軸は Global +X です。5層読み出しでは Geometry に6層を記述したまま `daq_planes` を省き、`active_layers` で読み出し範囲を指定します。6層を読み出してそのうち5層以上の測定点を使う設定と、5層しか読み出さない構成は異なります。反復 Alignment には6層の読み出しと Tracking が必要です。`"sets": false` または `--no-sets` で取得と再構成だけを実行できます。
+## 層数と採用条件を変更する
+
+`run.sh` の MXTF 経路では、Geometry の `layer_x_mm` の要素数が物理層数です。4〜7層、各層12タイル、ビーム方向は Global +X です。以下の例は等間隔の仮想配置です。実機では層位置、向き、配線、マスクを測定条件に合わせてください。
+
+| 設定例 | 物理層数 | Alignment の最低測定点数 | 中間層の Outlier 上限 |
+|---|---:|---:|---:|
+| [layers4.json](../configs/examples/layers4.json) | 4 | 4 | 0 |
+| [layers5.json](../configs/examples/layers5.json) | 5 | 4 | 1 |
+| [layers6.json](../configs/examples/layers6.json) | 6 | 5 | 1 |
+| [layers7.json](../configs/examples/layers7.json) | 7 | 6 | 1 |
+
+例の Run 番号は 105 です。ファイルなしで設定、配線、Geometry の生成と Track Set の初期化を確認できます。以下のコマンドは受信を開始しません。
+
+```bash
+for n in 4 5 6 7; do
+  bash run.sh --config "configs/examples/layers${n}.json" --run 105 --live --check || break
+done
+```
+
+- **物理層と配線**　`layer_x_mm` をビーム順に並べ、必要なら同じ長さの `daq_planes` に実際のDAQ番号を指定します。DAQ番号が06でも、論理層はこの配列内の位置で決まります。
+- **読み出し**　`active_layers` は実際にデータを受け取る論理層です。省略時は全物理層を使います。例えば6層設置して最後が読めない場合、Geometry は6層を保ち `"active_layers": [0, 1, 2, 3, 4]` を指定します。
+- **Tracking**　`tracking.layers` は読み出し層から選ぶ4層以上のリストです。省略時は読み出し層をすべて使います。Seed の最低層数は `tracking.min_seed_layers`（既定3）、CKF の最低測定点数は `tracking.min_track_layers`（既定4）です。`unfolder.min_track_hits` は Seed 用の従来表記で、異なる値を同時に指定すると停止します。
+- **Recovery**　4〜7層で `tracking.recovery` に文字列を指定します。`"0"` は通常探索、`"seeds"` は追加Seed、`"backward"` は逆向きCKF、`"1"` は両方とタイル境界での再試行です。時間クラスタリングの `unfolder.recovery_min_layers` は別の条件です。
+- **反復Alignment**　上の例のように `sets` にオブジェクトを指定すると有効になります。従来の4・5層設定で Recovery と Track Set の指定がなければ、どちらも無効です。`"sets": false` または `--no-sets` で反復を止められます。Run 70 の既存設定は取得と再構成のみです。
+- **Track選別**　Tracking対象を N 層とすると、`sets.min_layers` は 4〜N、既定は max(4, N−1) です。部分Trackを許す場合は `require_endpoints` が既定で有効になり、Tracking対象の最上流と最下流の測定が必要です。`max_outliers` は0または1です。1にするには両端必須かつ最低測定点数が N 未満である必要があります。除外点は測定点数に加えません。
+- **基準層と補正**　`sets.fixed_layers` は既定の `[]` で全Tracking層を可動とし、座標系の拘束を使います。2層を昇順に指定するとその層を固定します。両端必須の場合は両端の2層を指定します。Tracking対象外の層は動かしません。反復方式の `sets.mode` は `"xyzrxyz"` で、X・Y・Z・Rx の段階から始め、品質を満たす場合に Ry・Rz を試します。情報が足りない場合、層数の変更だけでは収束しません。
+
+従来の ETFB と、Run Control から直接使う旧式の `alignment.online`（mailbox 更新）は6層用です。上記の設定例は Track Set ごとの再Tracking・反復Alignmentを行う `run.sh` 用です。
+
 
 ### Event display に残すイベント
 

@@ -12,7 +12,7 @@ from urllib.parse import parse_qs
 
 _MAX_RESPONSE = 64 * 1024 * 1024
 _MAX_HEADER = 256 * 1024
-_MAP = re.compile(r'hit_xy_l[0-5]|corr_[xy](?:_w[012])?_(?:adj|ref|pair)[0-5]_l[0-5]')
+_MAP = re.compile(r'hit_xy_l[0-6]|corr_[xy](?:_w[012])?_(?:adj|ref|pair)[0-6]_l[0-6]')
 _PAIR_SIZE = 12  # uint32 bin index, float64 cumulative content
 
 
@@ -33,7 +33,7 @@ def _query(path):
     keys = params['maps'][0].split(',')
     if keys == ['all']:
         return base, after, end, None
-    _check(len(set(keys)) == len(keys) <= 160 and all(_MAP.fullmatch(k) for k in keys))
+    _check(len(set(keys)) == len(keys) <= 192 and all(_MAP.fullmatch(k) for k in keys))
     return base, after, end, keys
 
 
@@ -57,7 +57,7 @@ def _header(stream, base, number):
            type(header['snapshot_id']) is int and header['snapshot_id'] == number and
            isinstance(header['run_id'], str))
     maps = header['maps']
-    _check(isinstance(maps, dict) and 0 < len(maps) <= 160)
+    _check(isinstance(maps, dict) and 0 < len(maps) <= 192)
     spans = []
     for key, row in maps.items():
         _check(_MAP.fullmatch(key) and isinstance(row, list) and len(row) == 4)

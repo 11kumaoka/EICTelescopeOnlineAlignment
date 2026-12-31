@@ -100,7 +100,7 @@ function startGeometry() {
       version(selected.parent) + ' → restore ' + version(selected.restore) + ' as ' + version(selected.version), 'restore-key'));
     if (selected.restore != null) {
       const check = selected.restore_match == null ? 'Restore check N/A'
-        : selected.restore_match ? '72 tiles matched' : 'Restore mismatch';
+        : selected.restore_match ? (layers.length * 12) + ' tiles matched' : 'Restore mismatch';
       caption.append(element('span', check, selected.restore_match === false ? 'restore-key' : 'track-note'));
     }
     if (selected.batch_id) caption.append(element('code', selected.batch_id));

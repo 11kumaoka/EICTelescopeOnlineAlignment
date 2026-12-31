@@ -72,7 +72,7 @@ class CellIdSixTest(unittest.TestCase):
                          (5, 11, 155, 443))
 
     def test_encoder_rejects_invalid_coordinates(self):
-        for coordinate, upper_bound in enumerate((6, 12, 156, 444)):
+        for coordinate, upper_bound in enumerate((7, 12, 156, 444)):
             for invalid in (-1, upper_bound, True, 1.0):
                 values = [0, 0, 0, 0]
                 values[coordinate] = invalid
@@ -82,7 +82,7 @@ class CellIdSixTest(unittest.TestCase):
     def test_decoder_rejects_invalid_codes(self):
         base = cellid_six.encode(0, 0, 0, 0)
         invalid_codes = [
-            -1, True, base | (6 << 11), base & ~(0xF << 23),
+            -1, True, base | (7 << 11), base & ~(0xF << 23),
             base | (13 << 23), base | (156 << 32), base | (444 << 40),
             base ^ 1, base | (1 << 8), base ^ (1 << 17), base | (1 << 27), base | (1 << 49),
         ]

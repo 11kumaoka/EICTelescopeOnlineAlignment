@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../MosaixLayout.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -9,7 +11,7 @@
 namespace eicrecon::telescope::splitting {
 
 using MosaixPixelMask = std::unordered_set<std::uint64_t>;
-MosaixPixelMask loadPixelMask(const std::string& path);
+MosaixPixelMask loadPixelMask(const std::string& path, unsigned layers = mosaix_layers::legacyCount);
 
 // Indices refer to the original Timeslice collection, including repeated hits.
 struct MosaixMaskedHits {

@@ -7,11 +7,13 @@ from collections import Counter, deque
 from dataclasses import dataclass, field
 from heapq import heappop, heappush
 
+from geometry.mosaix.cellid import LAYERS, MAX_LAYERS
 from .mxcr import decode
 from .mxcr_local_time import unwrap_candidates
 
 MODULUS = 65536
 SCHEMA = 'mosaix-parent-mxcr-v1'
+LEGACY_LAYERS = tuple(range(LAYERS))
 
 
 @dataclass(frozen=True)
@@ -106,14 +108,14 @@ class _Layer:
 
 def layer_ids(values):
     ids = tuple(values)
-    if (not ids or any(type(i) is not int or not 0 <= i < 6 for i in ids)
+    if (not ids or any(type(i) is not int or not 0 <= i < MAX_LAYERS for i in ids)
             or ids != tuple(sorted(set(ids)))):
-        raise ValueError('Expected distinct active layers in increasing order within 0..5')
+        raise ValueError(f'Expected distinct active layers in increasing order within 0..{MAX_LAYERS - 1}')
     return ids
 
 
 class DirectTFBuilder:
-    def __init__(self, policy, mappings, audit, run=0, *, active_layers=range(6),
+    def __init__(self, policy, mappings, audit, run=0, *, active_layers=LEGACY_LAYERS,
                  skip_reversed_stf=False):
         if type(run) is not int or not 0 <= run < 2**32:
             raise ValueError('run must be uint32')
@@ -433,7 +435,7 @@ class DirectTFBuilder:
                      has_late_data=any_late, occupancy='nonempty' if any_hits else
                      'empty' if all_explicit and reason == 'grace' else 'unknown',
                      publication=dict(reason=reason, pending_layers=pending))
-        if len(self.active) != 6:
+        if self.active != LEGACY_LAYERS:
             frame['active_layers'] = list(self.active)
         self.stats[f'publication_{reason}'] += 1
         self.count += 1

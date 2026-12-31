@@ -10,7 +10,7 @@ from .hit_buffer import HitSynchronizer
 from .hit_tf import FixedTFBuilder
 from .hit_time import CalibrationConfig
 from .mxcr import MixedStreamDecoder, decode
-from .mxtf import check_width
+from .mxtf import check_width, wire_frame
 from .plane_map import check_chip
 
 
@@ -86,9 +86,7 @@ def project(frame, mapping):
         records.append(dict(layer=obs.layer, kind=r.kind, gta=r.tile_raw, offset=r.offset,
                             local=obs.window, corrected=row.window, late=obs.late,
                             first_hit=first, hits=len(hits)-first))
-    wire = dict(timeframe_id=frame.tf_id, hits=hits)
-    if len(mapping) != 6:
-        wire['active_layer_mask'] = sum(1 << i for i in mapping)
+    wire = wire_frame(frame.tf_id, hits, mapping)
     audit = dict(index=frame.tf_id, begin=frame.begin, end=frame.end,
                  calibration_id=frame.calibration_id, partial=frame.partial,
                  coverage=[dict(vars(c)) for c in frame.coverage], records=records)

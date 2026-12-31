@@ -145,6 +145,10 @@ if(TELESCOPE_BUILD_STREAMING_SERIALIZATION)
       DD4hep::DDCore DD4hep::DDRec Acts::Core Acts::PluginDD4hep
       EDM4EIC::edm4eic EDM4HEP::edm4hep podio::podio nlohmann_json::nlohmann_json)
     add_test(NAME MosaixMxtfUnfolderTest COMMAND MosaixMxtfUnfolderTest)
+    foreach(layers IN ITEMS 4 5 7)
+      add_test(NAME MosaixMxtfUnfolderTest${layers}Layers COMMAND MosaixMxtfUnfolderTest ${layers})
+    endforeach()
+    add_test(NAME MosaixMxtfUnfolderTestSparse6of7 COMMAND MosaixMxtfUnfolderTest 7 0x77)
   endif()
 endif()
 

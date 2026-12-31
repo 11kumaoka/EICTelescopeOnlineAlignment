@@ -61,7 +61,8 @@ int main() {
     writer.join();
     const auto meta = nlohmann::json::parse(std::ifstream(index));
     const auto& stats = meta.at("track_summary").at("42").at("0");
-    if (meta.at("snapshot_id") != 2 || meta.at("timeframes") != 4 ||
+    if (meta.contains("layer_count") || stats.at("residual_x_um").size() != 6 ||
+        meta.at("snapshot_id") != 2 || meta.at("timeframes") != 4 ||
         meta.at("entries").at("tracks_per_event") != 2 || stats.at("invalid_ndf") != 2 ||
         stats.at("tracks") != 3 || stats.at("chi2_ndf").at("count") != 1 ||
         stats.at("chi2_ndf").at("sum") != 2 || stats.at("chi2_ndf").at("sum_squares") != 4)
@@ -78,6 +79,7 @@ int main() {
 
     // A live update must leave the last standalone ROOT readable. Stopping
     // the writer must supersede it with a full map, even at unchanged TF count.
+    config.layerCount = 7;
     config.fullEvery = 10;
     std::atomic<bool> finish{false};
     auto stream = startWriter(config, 0, [&](std::uint64_t previous) {
@@ -85,7 +87,7 @@ int main() {
       if (previous == 3 || (previous == 2 && !finish.load())) return copy;
       copy.revision = previous + 1;
       copy.timeframes = previous ? 2 : 1;
-      copy.activeLayerMask = 63;
+      copy.activeLayerMask = 127;
       copy.runs[42] = copy.timeframes;
       TDirectory::TContext context(nullptr);
       copy.histograms.push_back(std::make_unique<TH1D>("counter", "", 2, 0, 2));
@@ -106,7 +108,8 @@ int main() {
     while (!fs::exists(live) && std::chrono::steady_clock::now() < timeout)
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     const auto tick = nlohmann::json::parse(std::ifstream(live));
-    if (tick.at("snapshot_id") != 4 || tick.at("map_base") != 3 ||
+    if (tick.at("layer_count") != 7 || tick.at("active_layer_mask") != 127 ||
+        tick.at("snapshot_id") != 4 || tick.at("map_base") != 3 ||
         tick.at("entries").at("hit_xy_l0") != 2 ||
         nlohmann::json::parse(std::ifstream(index)).at("snapshot_id") != 3)
       throw std::runtime_error("Invalid live checkpoint");
@@ -126,7 +129,8 @@ int main() {
     const auto last = nlohmann::json::parse(std::ifstream(index));
     TFile finalFile((path / last.at("file").get<std::string>()).c_str());
     auto* finalMap = finalFile.Get<TH2D>("hit_xy_l0");
-    if (last.at("snapshot_id") != 5 || fs::exists(live) || last.contains("map_base") ||
+    if (last.at("layer_count") != 7 || last.at("active_layer_mask") != 127 ||
+        last.at("snapshot_id") != 5 || fs::exists(live) || last.contains("map_base") ||
         !finalMap || finalMap->GetBinContent(5) != 2)
       throw std::runtime_error("Missing final complete map");
     finalFile.Close();

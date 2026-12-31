@@ -93,6 +93,8 @@ void TimeframeSplitter::buildPhysicsEventMap(const JEvent& parent) {
   const auto* tf=parent.GetSingle<Info>();
   const auto* raws=m_rawTrackerHits_inCol();
   const auto* recs=m_trackerHits_inCol();
+  if (!tf->activeLayerMask || (tf->activeLayerMask >> m_config.nLayers))
+    throw std::runtime_error("MOSAIX readout mask exceeds the physical layer layout");
   if (m_trackingLayerMask() & ~unsigned(tf->activeLayerMask))
     throw std::runtime_error("MOSAIX tracking requested a layer outside the readout mask");
   if(tf->index!=parent.GetEventNumber() || tf->hits.size()!=raws->size())

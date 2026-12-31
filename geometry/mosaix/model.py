@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 
 from geometry.placements import xml_number
 from geometry.transforms import RigidTransform, axis_rotation, rotation_exp, transpose
-from .cellid import COLUMNS, DESCRIPTOR, LAYERS, ROWS, SYSTEM, TILES, encode, volume_id, decode
+from .cellid import COLUMNS, DESCRIPTOR, MAX_LAYERS, MIN_LAYERS, ROWS, SYSTEM, TILES, encode, decode
 
 REPO = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG = Path(__file__).with_name("development.json")
@@ -35,20 +35,24 @@ def validate_config(config):
     if not isinstance(config, dict) or required - config.keys() or config.keys() - required - optional:
         raise ValueError("Unexpected MOSAIX geometry configuration fields")
     config = copy.deepcopy(config)
+    centers = config["layer_x_mm"]
+    if not isinstance(centers, (list, tuple)) or not MIN_LAYERS <= len(centers) <= MAX_LAYERS:
+        raise ValueError(f"Expected {MIN_LAYERS} to {MAX_LAYERS} layer_x_mm entries")
+    count = len(centers)
+    finite_vector(centers, count, "layer_x_mm", positive=True)
     for key in ("flip_layers_x", "flip_tile_row_layers"):
         flips = config.get(key, [])
-        if not isinstance(flips, list) or any(type(i) is not int or not 0 <= i < LAYERS for i in flips):
-            raise ValueError(f"{key} must be an array of layer indices 0–{LAYERS - 1}")
+        if not isinstance(flips, list) or any(type(i) is not int or not 0 <= i < count for i in flips):
+            raise ValueError(f"{key} must be an array of layer indices 0–{count - 1}")
     if "daq_planes" in config:
         from .planes import PLANE06, plane_order
-        order = plane_order(config["daq_planes"])
+        order = plane_order(config["daq_planes"], count=count)
         if order == PLANE06 and "passive_plane05_x_mm" not in config:
             raise ValueError("The Plane 06 layout must retain passive Plane 05")
     if "passive_plane05_x_mm" in config:
         finite_vector([config["passive_plane05_x_mm"]], 1, "passive_plane05_x_mm", positive=True)
-        if 5 in config.get("daq_planes", range(6)):
+        if 5 in config.get("daq_planes", range(count)):
             raise ValueError("Plane 05 cannot be both active and passive")
-    finite_vector(config["layer_x_mm"], LAYERS, "layer_x_mm", positive=True)
     finite_vector(config["module_size_mm"], 3, "module_size_mm", positive=True)
     finite_vector(config["tube_radial_margins_mm"], 2, "tube_radial_margins_mm", positive=True)
     finite_vector([config["tube_length_mm"]], 1, "tube_length_mm", positive=True)
@@ -76,7 +80,7 @@ def validate_config(config):
         raise ValueError("Expected an ordered list of Layer update mappings")
     for batch in updates:
         for layer, update in batch.items():
-            if layer not in tuple(map(str, range(LAYERS))):
+            if layer not in tuple(map(str, range(count))):
                 raise ValueError(f"Invalid layer in update: {layer}")
             if not isinstance(update, dict) or set(update) != {"translation_mm", "rotation_vector_rad"}:
                 raise ValueError(f"Invalid update fields for layer {layer}")
@@ -86,7 +90,7 @@ def validate_config(config):
 
 
 def load_config(path=DEFAULT_CONFIG):
-    """Read the six-layer geometry settings from JSON and validate their schema."""
+    """Read MOSAIX geometry settings from JSON and validate their schema."""
     return validate_config(json.loads(Path(path).read_text()))
 
 
@@ -229,11 +233,12 @@ def render_compact(config, frames, *, name, detector_name, readout, acts_metadat
     root = ET.parse(REPO / "geometry/nominal/seven_layer_telescope.xml").getroot()
     root.find("info").set("name", detector_name)
     root.find("info").set("title", f"Synthetic MOSAIX geometry ({name})")
-    # Keep the downstream silicon in DD4hep, outside the six readout/ACTS layers.
-    if len(frames) == LAYERS and "passive_plane05_x_mm" in config:
+    # Retain downstream passive material without extending the sensitive ACTS layer range.
+    sensitive_count = len(frames)
+    if sensitive_count == len(config["layer_x_mm"]) and "passive_plane05_x_mm" in config:
         x = config["passive_plane05_x_mm"]
         config = dict(config, layer_x_mm=[*config["layer_x_mm"], x])
-        frames = [*frames, layer_frame(x, LAYERS)]
+        frames = [*frames, layer_frame(x, sensitive_count)]
     tiles_by_layer = [nominal_tiles(i, config) for i in range(len(frames))]
     placements = [module_placement(config["layer_x_mm"][i], i, frame, tiles_by_layer[i])
                   for i, frame in enumerate(frames)]
@@ -257,7 +262,7 @@ def render_compact(config, frames, *, name, detector_name, readout, acts_metadat
     inner_margin, outer_margin = config["tube_radial_margins_mm"]
     expected = []
     for layer, frame in enumerate(frames):
-        sensitive = layer < LAYERS
+        sensitive = layer < sensitive_count
         radius = config["layer_x_mm"][layer]
         module_name = "FixtureRSU" if len(frames) == 1 else f"FixtureRSUL{layer}"
         module = ET.SubElement(detector, "module", name=module_name)
@@ -307,7 +312,7 @@ def render_compact(config, frames, *, name, detector_name, readout, acts_metadat
     plugins = root.find("plugins")
     plugins.clear()
     if acts_metadata:
-        pattern = "^layer0$" if len(frames) == 1 else "^layer[0-5]$"
+        pattern = "^layer0$" if sensitive_count == 1 else f"^layer[0-{sensitive_count - 1}]$"
         for namespace, args in (
             ("TestbenchBarrelMetadata", (detector_name, "XYZ")),
             ("DD4hep_ParametersPlugin", (detector_name, f"layer_pattern: str={pattern}")),
@@ -320,13 +325,10 @@ def render_compact(config, frames, *, name, detector_name, readout, acts_metadat
 
 
 class Geometry:
-    """Six-layer geometry for development, with all physical values in mm."""
+    """MOSAIX detector geometry with all physical values in mm."""
 
     descriptor = DESCRIPTOR
     readout = READOUT
-    encode = staticmethod(encode)
-    decode = staticmethod(decode)
-    volume_id = staticmethod(volume_id)
 
     def __init__(self, config=None, *, pose="nominal"):
         config = load_config() if config is None else validate_config(config)
@@ -336,7 +338,28 @@ class Geometry:
         self._config = config
         self._poses = poses[pose]
         self._pose_name = pose
-        self._tiles = [nominal_tiles(layer, config) for layer in range(LAYERS)]
+        self._tiles = [nominal_tiles(layer, config) for layer in range(self.layer_count)]
+
+    @property
+    def layer_count(self):
+        return len(self._poses)
+
+    def _check_layer(self, layer):
+        if type(layer) is not int or not 0 <= layer < self.layer_count:
+            raise ValueError(f"Layer {layer} outside configured MOSAIX geometry")
+
+    def encode(self, layer, tile, column, row):
+        self._check_layer(layer)
+        return encode(layer, tile, column, row)
+
+    def decode(self, cellid):
+        address = decode(cellid)
+        self._check_layer(address[0])
+        return address
+
+    def volume_id(self, cellid):
+        layer, tile, _, _ = self.decode(cellid)
+        return encode(layer, tile, 0, 0)
 
     @property
     def config(self):
@@ -347,11 +370,11 @@ class Geometry:
         return tile_size(self._config)
 
     def layer_pose(self, layer):
-        encode(layer, 0, 0, 0)
+        self._check_layer(layer)
         return self._poses[layer]
 
     def tile_pose(self, layer, tile):
-        encode(layer, tile, 0, 0)
+        self.encode(layer, tile, 0, 0)
         return self._poses[layer] @ self._tiles[layer][tile]
 
     def pixel_local(self, column, row):

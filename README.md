@@ -22,7 +22,7 @@ live input and iterative track-set alignment. Start with
 `bash run.sh --config configs/run93.json --check` to reproduce the Run 93
 settings. For another run with the same KEK wiring, use
 `bash run.sh --config configs/kek_december.json --run NUMBER --check`.
-For a new setup, start from `configs/mosaix.json`.
+For a new setup with four to seven layers, use the [example configurations](configs/examples) and check the readout and tracking layers in the run guide.
 
 For five active planes with Plane 5 physically installed but not read out, see
 [Five-layer MXTF and alignment setup](docs/MOSAIX_FIVE_LAYER.md).

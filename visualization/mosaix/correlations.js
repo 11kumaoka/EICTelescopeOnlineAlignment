@@ -13,8 +13,8 @@ const spatialPairs = (() => {
     const names = Object.keys(meta.entries).filter(k => k.startsWith('corr_') && k.includes('_pair'));
     if (!names.length) return 0; // Older snapshots only support their configured reference.
     const expected = new Set();
-    for (let i = 0; i < 6; ++i) {
-      for (let j = i + 2; j < 6; ++j) {
+    for (let i = 0; i < (meta.layer_count ?? 6); ++i) {
+      for (let j = i + 2; j < (meta.layer_count ?? 6); ++j) {
         if (i === meta.reference_layer || j === meta.reference_layer) continue;
         for (const axis of ['x', 'y']) {
           for (const tag of windows ? ['', '_w0', '_w1', '_w2'] : [''])

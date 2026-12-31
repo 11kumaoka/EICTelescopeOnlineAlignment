@@ -1,6 +1,8 @@
 #pragma once
 
-#include <array>
+#include "../MosaixLayout.h"
+
+#include <vector>
 #include <cstdint>
 #include <map>
 #include <string>
@@ -22,7 +24,9 @@ struct Moments {
 struct TrackStatistics {
   std::uint64_t events = 0, tracks = 0, invalid_ndf = 0;
   Moments chi2_ndf;
-  std::array<Moments, 6> residual_x_um, residual_y_um;
+  explicit TrackStatistics(unsigned count = mosaix_layers::legacyCount)
+      : residual_x_um(count), residual_y_um(count) {}
+  std::vector<Moments> residual_x_um, residual_y_um;
 
   void addFit(double chi2, int ndf) {
     ++tracks;

@@ -182,14 +182,27 @@ class SetTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 set_windows(seconds, width)
 
-    def test_subset_cannot_enter_six_layer_set_replay(self):
+    def test_subset_uses_only_readout_layers_without_renumbering(self):
         path = self.source/"manifest.json"
         manifest = read(path)
-        manifest["config"]["tracking"] = dict(layers=list(range(5)))
+        active = [0, 1, 2, 4, 5]
+        manifest['config'].update(active_layers=active, tracking=dict(layers=[0, 1, 4, 5]))
+        manifest['expected_active_layer_mask'] = sum(1 << i for i in active)
         path.write_text(json.dumps(manifest))
-        with self.assertRaisesRegex(ValueError, "six MOSAIX"):
-            runner.Coordinator(self.source, self.output)
-        self.assertFalse(self.output.exists())
+        coordinator = runner.Coordinator(self.source, self.output)
+        self.assertEqual(coordinator.acquisition, manifest['config'])
+        self.assertEqual(coordinator.progress['layer_count'], 6)
+        self.assertEqual(len(runner._positions(coordinator.start)), 6)
+        manifest['config']['tracking'] = dict(layers=[0, 1, 3, 5])
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, 'tracking layers'):
+            runner.Coordinator(self.source, self.base/'bad')
+        manifest['config']['tracking'] = dict(layers=active)
+        manifest['expected_active_layer_mask'] = 63
+        path.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(ValueError, 'readout mask'):
+            runner.Coordinator(self.source, self.base/'bad')
+        self.assertFalse((self.base/'bad').exists())
 
     def test_final_cleanup_retries_only_transient_scratch_errors(self):
         remove = shutil.rmtree

@@ -159,9 +159,9 @@ class ConfigureTests(unittest.TestCase):
 
     def test_any_five_of_six(self):
         alignment = self.c["alignment"]
-        self.invalid("alignment", [dict(alignment, min_layers=x) for x in (4, 7, True, 5.0)])
+        self.invalid("alignment", [dict(alignment, min_layers=x) for x in (3, 7, True, 5.0)])
         self.c["alignment"] = dict(alignment, min_layers=5)
-        self.invalid("tracking", [dict(self.c["tracking"], layers=[0,1,2,4,5])])
+        self.invalid("tracking", [dict(self.c["tracking"], layers=[0,1,2,4])])
         self.c["tracking"].pop("layers")
         self.write()
         saved = rc.configure(self.file)
@@ -179,12 +179,10 @@ class ConfigureTests(unittest.TestCase):
             rc._validate(self.c)
         self.invalid("tracking", [dict(tracking, recovery=mode) for mode in (True, 1, "unknown")])
         self.c["tracking"] = dict(tracking, recovery="1", layers=[0, 1, 2, 4, 5])
-        with self.assertRaisesRegex(ValueError, "six tracking layers"):
-            rc._validate(self.c)
+        rc._validate(self.c)
         self.c["tracking"].pop("layers")
         self.c["active_layers"] = list(range(5))
-        with self.assertRaisesRegex(ValueError, "six tracking layers"):
-            rc._validate(self.c)
+        rc._validate(self.c)
         self.c["tracking"]["recovery"] = "0"
         self.c["alignment"].update(accepted_tracks_per_batch=100, online=False)
         self.write()
@@ -312,8 +310,11 @@ class ConfigureTests(unittest.TestCase):
         self.c["geometry"]["config"] = str(path)
         self.c["active_layers"] = list(range(5))
         self.write()
-        with self.assertRaises(ValueError):
-            rc.configure(self.file)
+        subset = rc.configure(self.file)
+        self.assertEqual(subset["manifest"]["daq_planes"], [0, 1, 2, 6, 3, 4])
+        self.assertEqual(subset["manifest"]["expected_active_layer_mask"], 31)
+        rc._validate_frozen(self.root/subset["run_id"], subset)
+        self.c["run_number"] += 1
         self.c["active_layers"].append(5)
         self.write()
         state = rc.configure(self.file)
