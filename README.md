@@ -19,8 +19,10 @@ This is a bounded research workflow, not a real-time calibration service.
 
 Use the [configurable MOSAIX run guide](docs/MOSAIX_RUN.md) for MXCR replay,
 live input and iterative track-set alignment. Start with
-`bash run.sh --config configs/run93.json --check` for the measured six-layer
-preset, or edit `configs/mosaix.json` and specify your run with `--run`.
+`bash run.sh --config configs/run93.json --check` to reproduce the Run 93
+settings. For another run with the same KEK wiring, use
+`bash run.sh --config configs/kek_december.json --run NUMBER --check`.
+For a new setup, start from `configs/mosaix.json`.
 
 For five active planes with Plane 5 physically installed but not read out, see
 [Five-layer MXTF and alignment setup](docs/MOSAIX_FIVE_LAYER.md).

@@ -1,0 +1,23 @@
+{
+  "geometry": "../calibration/alignment/config/run93_nominal.json",
+  "inputs": {
+    "files": {
+      "00": "../result/run{run:06d}/first100000/00_run{run:06d}.mxcr",
+      "01": "../result/run{run:06d}/first100000/01_run{run:06d}.mxcr",
+      "02": "../result/run{run:06d}/first100000/02_run{run:06d}.mxcr",
+      "06": "../result/run{run:06d}/first100000/05_run{run:06d}.mxcr",
+      "03": "../result/run{run:06d}/first100000/03_run{run:06d}.mxcr",
+      "04": "../result/run{run:06d}/first100000/04_run{run:06d}.mxcr"
+    },
+    "chips": {
+      "00": "BAM00_L1W03_S4", "01": "BAM00_L1W01_S4", "02": "BAM04_L1W01_S4",
+      "06": "BAM03_L1W12_S5", "03": "BAM16_L1W11_S5", "04": "BAM05_L1W01_S4"
+    },
+    "endpoint": "tcp://127.0.0.1:560{plane}"
+  },
+  "workers": 4,
+  "max_raw_hits_per_tf": 1000,
+  "unfolder": {"max_residual": 5.0, "preferred_seed_residual_mm": 3.0},
+  "tracking": {"chi2_cut_off": 10000, "recovery": "1"},
+  "sets": {"tracks": 100, "iterations": 12, "jobs": 2}
+}

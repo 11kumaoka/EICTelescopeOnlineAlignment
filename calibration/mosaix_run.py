@@ -54,10 +54,28 @@ def fields(obj, keys, name):
         raise ValueError(f"Unknown {name} options: {sorted(unknown)}")
 
 
+def load_profile(path):
+    """Resolve at most one setup. Keep geometry and MXCR paths relative to its file."""
+    cfg = rc._read(path)
+    if "setup" not in cfg:
+        return cfg, path.parent
+    fields(cfg, "setup run mask monitoring", "run preset")
+    rc._integer(cfg.get("run"))
+    name = cfg.pop("setup")
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Expected a setup filename")
+    setup_path = (path.parent / Path(name).expanduser()).resolve()
+    setup = rc._read(setup_path)
+    reserved = setup.keys() & {"setup", "run", "mask", "monitoring"}
+    if reserved:
+        raise ValueError(f"Keep run-specific fields out of the shared setup: {sorted(reserved)}")
+    return {**setup, **cfg}, setup_path.parent
+
+
 def prepare(args, folder):
     """Freeze resolved inputs. Only the container paths differ from host preflight."""
     path = args.config.expanduser().resolve()
-    cfg = rc._read(path)
+    cfg, base = load_profile(path)
     fields(cfg, "run geometry mask monitoring active_layers inputs workers clustering max_raw_hits_per_tf "
            "unfolder tracking sets integration_window_ps sync_mode reference_layer tf_width_us "
            "skip_reversed_stf snapshot_interval_seconds snapshot_timing refresh_seconds full_snapshot_every", "run")
@@ -67,7 +85,6 @@ def prepare(args, folder):
     fields(intervals, " ".join(REFRESH_DEFAULTS), "refresh_seconds")
     if any(type(v) is not int or not 1 <= v <= 3600 for v in intervals.values()):
         raise ValueError("refresh_seconds values must be integers from 1 to 3600")
-    base = path.parent
     number = args.run if args.run is not None else cfg.get("run")
     if number is None:
         raise ValueError("Specify --run NUMBER or set run in the configuration")
@@ -142,7 +159,10 @@ def prepare(args, folder):
                          max_outliers=options.get("max_outliers", int(bool(endpoints))))
         write_json(folder/"policy.json", options.get("policy", {}))
 
-    mask = args.mask or (base / Path(cfg["mask"]).expanduser() if cfg.get("mask") else None)
+    same_run = cfg.get("run", number) == number
+    mask = args.mask
+    if mask is None and same_run and cfg.get("mask"):
+        mask = path.parent / Path(cfg["mask"]).expanduser()
     if mask:
         (folder/"pixel_mask.json").write_bytes(rc._pixel_mask(mask.expanduser().resolve()))
     else:
@@ -159,8 +179,7 @@ def prepare(args, folder):
                                   compact_diagnostics=not args.debug,
                                   full_snapshot_every=(args.full_snapshot_every if args.full_snapshot_every is not None
                                                        else cfg.get("full_snapshot_every", 10))))
-    # A --run override must not pin a different run's demo events.
-    if cfg.get("run", number) == number:
+    if same_run:
         config["monitoring"].update(monitoring)
     for key in ("snapshot_interval_seconds", "snapshot_timing"):
         if key in cfg:
@@ -208,6 +227,8 @@ def preflight(args):
         if sets:
             print("Set duration", "unlimited" if sets["seconds"] is None else f'{sets["seconds"]} s',
                   "· iterations", sets["iterations"], "· concurrent sets", sets["jobs"])
+        print("Masked pixels", len(read(folder/"pixel_mask.json")),
+              "· example events", len(config["monitoring"].get("example_events", [])))
         planes = read(folder/"inputs.json")
         for layer, row in zip(config["active_layers"], planes.get("sources", planes["layers"])):
             print(f"L{layer} · P{row.get('plane', layer):02d} ·", row.get("file", row["endpoint"]))

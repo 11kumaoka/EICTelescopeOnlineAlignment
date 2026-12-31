@@ -74,6 +74,59 @@ class RunTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 launcher.prepare(self.args(), folder)
 
+    def test_setup_paths_and_run_specific_mask(self):
+        self.files()
+        self.files(run=106)
+        run_dir = self.root/"presets"
+        run_dir.mkdir()
+        self.profile = run_dir/"run.json"
+        write_json(self.root/"setup.json", {k: v for k, v in self.cfg.items() if k != "run"})
+        pixels = [dict(layer=0, tile=1, column=2, row=3)]
+        write_json(run_dir/"mask.json", pixels)
+        self.cfg = dict(setup="../setup.json", run=105, mask="mask.json",
+                        monitoring=dict(example_events=[[3, 1]]))
+        for name, options, masked in (("preset", [], True),
+                                      ("other", ["--run", "106"], False),
+                                      ("explicit", ["--run", "106", "--mask", str(run_dir/"mask.json")], True)):
+            with self.subTest(name=name):
+                folder = self.folder/name
+                folder.mkdir()
+                c, _, _ = launcher.prepare(self.args(*options), folder)
+                self.assertEqual(launcher.read(folder/"pixel_mask.json"), pixels if masked else [])
+                self.assertEqual("example_events" in c["monitoring"], name == "preset")
+                self.assertEqual(launcher.read(folder/"geometry.json"), {**self.geometry, "updates": [{}]})
+                source = launcher.read(folder/"inputs.json")["sources"][0]
+                self.assertEqual(Path(source["file"]), self.root/f"00_{c['run_number']}.mxcr")
+
+    def test_setup_rejects_nested_or_ambiguous_profiles(self):
+        self.cfg = dict(setup="setup.json", run=105)
+        for extra in (dict(setup="config.json"), dict(run=106), dict(mask="other.json"), dict(monitoring={})):
+            (self.root/"setup.json").write_text(json.dumps(dict(geometry="geometry.json", **extra)))
+            with self.subTest(extra=extra), self.assertRaisesRegex(ValueError, "shared setup"):
+                launcher.prepare(self.args("--live"), self.folder)
+        for invalid in (dict(setup=""), dict(setup=None), dict(setup="setup.json", geometry="other.json")):
+            self.cfg = dict(run=105, **invalid)
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                launcher.prepare(self.args("--live"), self.folder)
+
+    def test_measured_setup_does_not_carry_run93_selection_into_another_run(self):
+        def freeze(profile, *options):
+            args = launcher.arguments(["--config", str(REPO/"configs"/profile), "--live", *options])
+            with tempfile.TemporaryDirectory() as tmp:
+                folder = Path(tmp)
+                c, workflow, _ = launcher.prepare(args, folder)
+                return (launcher.read(folder/"planes.json"), launcher.read(folder/"geometry.json"), workflow,
+                        launcher.read(folder/"pixel_mask.json"), c["monitoring"].get("example_events", []))
+
+        original = freeze("run93.json")
+        shared = freeze("kek_december.json", "--run", "106")
+        self.assertEqual(original[0]["daq_planes"], [1, 0, 2, 6, 3, 4])
+        self.assertEqual(original[:3], shared[:3])
+        self.assertEqual(original[3], launcher.read(REPO/"configs/run93_mask.json"))
+        self.assertEqual(len(original[4]), 14)
+        self.assertEqual(shared[3:], ([], []))
+        self.assertEqual(freeze("run93.json", "--run", "106"), shared)
+
     def test_refresh_intervals(self):
         self.files()
         self.cfg["refresh_seconds"] = {"quality": 7, "hits": 2}

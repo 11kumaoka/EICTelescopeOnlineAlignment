@@ -16,7 +16,8 @@ bash run.sh --config configs/run93.json
 | 設定 | 用途 |
 |---|---|
 | [configs/mosaix.json](../configs/mosaix.json) | 新しい6層構成のひな形。Run 番号は起動時に指定します。Geometry は開発用の例です。 |
-| [configs/run93.json](../configs/run93.json) | 実測6層。ビーム順は P01・00・02・06・03・04。ファイル名が 05 の入力は P06 です。対応する Chip 名とマスクを指定しています。 |
+| [configs/kek_december.json](../configs/kek_december.json) | 12月のKEKで使った6層構成。ビーム順は P01・00・02・06・03・04。ファイル名が 05 の入力は P06 です。Chip 名も照合します。 |
+| [configs/run93.json](../configs/run93.json) | 上記の装置設定に Run 番号、マスク3ピクセル、表示イベント14件を加えます。Run 93 の再現に使用します。 |
 | [configs/run70.json](../configs/run70.json) | 実測5層の入力例。L0〜4 の取得、Tracking、Monitoring、ROOT 出力を行う構成です。 |
 
 時間による Event Identification では `unfolder.recovery_min_layers` が Tracking 対象の層数を超えると、起動前にエラーになります。例えば4層で通常5層・救済4層の設定は使用できます。通常の再構成と各 Set の再 Tracking では、イベント識別、クラスタリング、Seed、CKF、採用条件の設定を共通の処理で生成します。再 Tracking は Set ごとの Geometry と出力先を使用します。
@@ -50,7 +51,30 @@ Track Set を使う通常実行では Acquisition と Final の CKF 試行履歴
 
 ## 別の Run を再生する
 
-同じ装置なら設定を再利用できます。以下は6層のファイル名が `00_run000123.mxcr` などの場合の例です。実際の配線と Geometry に合わせて変更してください。
+Run 93 と同じ配線・Chip・層位置・向きで取得した別の Run なら、装置設定を再利用できます。以下の 105 は例です。入力先は `result/run000105/first100000/` です。
+
+```bash
+bash run.sh --config configs/kek_december.json --run 105 --check
+```
+
+`kek_december.json` 単体では、どの Run 番号でもマスクと表示イベントは空です。Geometry のファイル名にある `run93_nominal` は初期配置を表し、補正結果を含みません。配線や層位置が違う場合は別の装置設定と Geometry を用意してください。
+
+Run 固有の値も保存する場合は、装置設定と同じディレクトリに次のような JSON を置き、`--config` に指定します。マスクも表示イベントも省略できます。
+
+```json
+{
+  "setup": "kek_december.json",
+  "run": 105,
+  "mask": "run105_mask.json",
+  "monitoring": {"example_events": [[20, 0]]}
+}
+```
+
+`setup` を指定するファイルでは上の4項目が使えます。装置設定は1段だけ参照でき、`setup`、`run`、`mask`、`monitoring` を含めません。入力と Geometry は装置設定の場所、マスクは Run 設定の場所を基準に解決します。従来どおり1ファイルにもまとめられます。
+
+**Run 番号を変更する場合**　設定内の `run` と異なる番号を `--run` で指定すると、マスクと表示イベントの両方を解除します。マスクを明示的に再利用する場合は `--mask` を指定してください。`--check` の `Masked pixels` と `example events` で適用件数を確認できます。
+
+新しい装置設定を作る場合は、以下の例を使えます。6層のファイル名が `00_run000123.mxcr` などの場合です。
 
 ```bash
 cp configs/mosaix.json configs/beam.json
