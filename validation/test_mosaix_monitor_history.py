@@ -55,6 +55,30 @@ class StatisticsCursorTest(unittest.TestCase):
         incoming.replace(self.path)
         self.assertEqual(self.history(), [[8]])
 
+    def test_same_size_rewrite_with_identical_timestamps(self):
+        self.path.write_text(line(1))
+        self.assertEqual(self.history(), [[1]])
+        # Rapid writes can share a timestamp on a container mount. Make the
+        # collision deterministic even on filesystems with a finer clock.
+        stamp = self.path.stat()
+        self.path.write_text(line(2))
+        self.assertEqual(self.path.stat().st_size, stamp.st_size)
+        with patch('visualization.mosaix.statistics_monitor.os.fstat', return_value=stamp):
+            self.assertEqual(self.history(), [[2]])
+            with patch('visualization.mosaix.statistics_monitor.json.loads') as parse:
+                self.assertEqual(self.history(), [[2]])
+                parse.assert_not_called()
+
+    def test_partial_line_completed_without_growth(self):
+        self.path.write_text(line(1) + line(2)[:-1] + ' ')
+        self.assertEqual(self.history(), [[1]])
+        stamp = self.path.stat()
+        self.path.write_text(line(1) + line(2))
+        with patch('visualization.mosaix.statistics_monitor.os.fstat', return_value=stamp), \
+                patch('visualization.mosaix.statistics_monitor.json.loads', wraps=json.loads) as parse:
+            self.assertEqual(self.history(), [[1, 2]])
+            self.assertEqual(parse.call_count, 1)
+
     def test_stride_and_last_rates_unchanged(self):
         first = 0
         for count in (1, 2, 30, 899, 900, 901, 1799, 1800, 2904, 7201):

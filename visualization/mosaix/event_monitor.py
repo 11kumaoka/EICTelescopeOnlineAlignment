@@ -73,10 +73,10 @@ def examples(path, pinned):
         stat = os.fstat(stream.fileno())
         state = _cursor(path, stat.st_dev, stat.st_ino, pinned)
         checkpoint = state['checkpoint']
-        if checkpoint and checkpoint.unchanged(stat):
-            return state['rows'].copy()
         if checkpoint is None or checkpoint.restarted(stream, stat):
             offset, rows = 0, {}
+        elif checkpoint.offset == stat.st_size:
+            return state['rows'].copy()
         else:
             offset, rows = checkpoint.offset, state['rows'].copy()
         stream.seek(offset)

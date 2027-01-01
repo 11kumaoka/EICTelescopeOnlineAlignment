@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 from geometry.mosaix import Geometry
 from visualization.mosaix.alignment_chi2 import TrackAudit
-from visualization.mosaix.event_monitor import event_monitor
+from visualization.mosaix.event_monitor import event_monitor, examples
 from visualization.mosaix.statistics_monitor import statistics_monitor
 from visualization.mosaix.subtf_monitor import FORMAT, WindowMonitor
 from visualization.mosaix.tracking_monitor import tracking_monitor
@@ -54,6 +54,16 @@ class JournalRestartTest(unittest.TestCase):
         self.assertEqual(event_monitor(self.root)['events'][0]['stage'], 'noSeed')
         write(self.tracks, dict(track, trackingDiagnostics=dict(seedCount=2)), dict(track, tfID=6372))
         self.assertEqual(event_monitor(self.root, compact=True)['events'][0]['stage'], 'ckf')
+
+    def test_pinned_example_rewritten_with_identical_stamp(self):
+        child = dict(run=93, tfID=1, eventID=0, alignmentVersion=0, recHits=[], rawHits=[])
+        pinned = ((1, 0),)
+        write(self.children, child)
+        self.assertEqual(examples(self.children, pinned)[1, 0]['version'], 0)
+        stamp = self.children.stat()
+        write(self.children, dict(child, alignmentVersion=1))
+        with patch('visualization.mosaix.event_monitor.os.fstat', return_value=stamp):
+            self.assertEqual(examples(self.children, pinned)[1, 0]['version'], 1)
 
     def test_chi2_totals_rebuilt_for_same_batch(self):
         audit = TrackAudit()

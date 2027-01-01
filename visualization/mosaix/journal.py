@@ -19,14 +19,13 @@ class JournalCheckpoint:
         self.offset = offset
         self.sample = _sample(stream, offset)
 
-    def unchanged(self, info):
-        return all(getattr(self.info, field) == getattr(info, field)
-                   for field in ('st_dev', 'st_ino', 'st_size', 'st_mtime_ns', 'st_ctime_ns'))
-
     def restarted(self, stream, info):
         old = self.info
-        if info.st_size <= old.st_size:
-            return not self.unchanged(info)
-        if (info.st_dev, info.st_ino) != (old.st_dev, old.st_ino):
+        if info.st_size < old.st_size or (info.st_dev, info.st_ino) != (old.st_dev, old.st_ino):
             return True
+        if (info.st_size == old.st_size and
+                (info.st_mtime_ns, info.st_ctime_ns) != (old.st_mtime_ns, old.st_ctime_ns)):
+            return True
+        # An in-place rewrite can preserve both size and timestamps. Validate
+        # the same bounded sample on idle polls as we do after an append.
         return _sample(stream, self.offset) != self.sample

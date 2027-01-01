@@ -63,10 +63,11 @@ class _Journal:
             if not stat.S_ISREG(info.st_mode):
                 return {}
             size = info.st_size
-            if self.checkpoint and self.checkpoint.unchanged(info):
-                return self.result
-            if self.checkpoint and self.checkpoint.restarted(stream, info):
-                self.reset()
+            if self.checkpoint:
+                if self.checkpoint.restarted(stream, info):
+                    self.reset()
+                elif self.offset == size:
+                    return self.result
             try:
                 stream.seek(self.offset)
                 while self.offset < size:
