@@ -24,6 +24,9 @@ settings. For another run with the same KEK wiring, use
 `bash run.sh --config configs/kek_december.json --run NUMBER --check`.
 For a new setup with four to seven layers, use the [example configurations](configs/examples) and check the readout and tracking layers in the run guide.
 
+For saved data, see the [offline alignment study](studies/offline_alignment/README.md).
+Use `--debug` for a replayable capture. Normal runs release verified MXTF segments.
+
 For five active planes with Plane 5 physically installed but not read out, see
 [Five-layer MXTF and alignment setup](docs/MOSAIX_FIVE_LAYER.md).
 

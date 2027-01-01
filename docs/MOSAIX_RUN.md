@@ -2,6 +2,8 @@
 
 リポジトリのルートで `bash run.sh` を使います。通常は装置の設定を一度作り、取得ごとに `--run` だけを変えます。過去の Run の出力、補正結果、比較用イベントは不要です。
 
+保存した入力で再 Tracking やフィットの比較を行う場合は、取得時に `--debug` を指定し、完了後に [Offline Alignment](../studies/offline_alignment/README.md) を使います。通常の取得では、確認済み区間の MXTF が順次解放されます。
+
 ## 最初に確認すること
 
 ホストの Python 3.10 以降と NumPy を使います。必要に応じて `MOSAIX_PYTHON` に Python のパスを指定してください。実行時には [初回準備](MOSAIX_TESTBEAM.md#初回準備) の Docker、Millepede、tracking provider、JSROOT が必要です。
